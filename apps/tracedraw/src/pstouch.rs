@@ -1187,14 +1187,18 @@ pub struct PSTouchApp {
     smart_sel_athena_ready: bool,
     /// 调节界面撤销栈（每笔前保存当前软 alpha）
     smart_sel_adjust_undo: Vec<Vec<u8>>,
-    /// 当前 Athena 笔画的文档像素包围盒 (x0,y0,x1,y1)，用于局部合并
-    smart_sel_stroke_bbox: Option<(usize, usize, usize, usize)>,
+    /// 原版 MaskDisplay 反相开关 f21157i（默认 false = 红色盖在人物主体上）
+    smart_sel_invert_mask: bool,
+    /// 当前笔画的圆头覆盖强度层（ALPHA_8 手绘蒙版的等效实现，幂等无方形）
+    smart_sel_stroke_mask: Vec<u8>,
     /// 自动分割失败后停止每帧重试（点「重选」才重新尝试），避免提示闪烁
     smart_sel_failed: bool,
     /// 原版 Athena 引擎失败原因（常驻显示在底栏，便于真机排查，无需 logcat）
     smart_sel_error: Option<String>,
     /// 智能抠图后台结果槽：SeedAlpha(软alpha) / Cutout
     smart_sel_job: Option<std::sync::Arc<std::sync::Mutex<Option<Result<crate::pstouch_smart_select::JobResult, String>>>>>,
+    /// 自动分割启动时刻（用于日志面板显示真实耗时）
+    smart_sel_auto_t0: Option<std::time::Instant>,
     /// 当前笔迹的仿制偏移（落笔点 - 源点），finish 时给 apply_clone 用
     stroke_clone_off: Option<Pos2>,
     /// 镜头光晕模式：true 表示下一次画布点击为光晕中心
@@ -1475,10 +1479,12 @@ impl PSTouchApp {
             smart_sel_adjust: false,
             smart_sel_athena_ready: false,
             smart_sel_adjust_undo: Vec::new(),
-            smart_sel_stroke_bbox: None,
+            smart_sel_invert_mask: false,
+            smart_sel_stroke_mask: Vec::new(),
             smart_sel_failed: false,
             smart_sel_error: None,
             smart_sel_job: None,
+            smart_sel_auto_t0: None,
             stroke_clone_off: None,
             flare_pick: false,
             text_open: false,
@@ -1814,11 +1820,13 @@ impl PSTouchApp {
         self.smart_sel_mask_tex = None;
         self.smart_sel_tex_dirty = true;
         self.smart_sel_job = None;
+        self.smart_sel_auto_t0 = None;
         self.smart_sel_busy = false;
         self.smart_sel_adjust = false;
         self.smart_sel_athena_ready = false;
         self.smart_sel_adjust_undo.clear();
-        self.smart_sel_stroke_bbox = None;
+        self.smart_sel_invert_mask = false;
+        self.smart_sel_stroke_mask.clear();
         self.smart_sel_failed = false;
         self.smart_sel_error = None;
     }
@@ -10120,11 +10128,18 @@ impl PSTouchApp {
         self.smart_sel_busy = true;
         self.smart_sel_job = Some(slot);
         self.smart_sel_error = None;
+        self.smart_sel_auto_t0 = Some(std::time::Instant::now());
         std::thread::spawn(move || {
             use crate::pstouch_smart_select as ss;
-            let res = ss::segment_salient(&rgb, w, h)
-                .and_then(|mask513| ss::clair_guided_feather(&rgb, &mask513, w, h))
-                .map(ss::JobResult::SeedAlpha);
+            let t0 = std::time::Instant::now();
+            let res = ss::segment_salient(&rgb, w, h).and_then(|mask513| {
+                let t1 = std::time::Instant::now();
+                let alpha = ss::clair_guided_feather(&rgb, &mask513, w, h)?;
+                eprintln!("[CLAIR] segment={}ms guided_feather={}ms size={}x{}",
+                    t1.duration_since(t0).as_millis(), t1.elapsed().as_millis(), w, h);
+                Ok(alpha)
+            }).map(ss::JobResult::SeedAlpha);
+            eprintln!("[CLAIR] total={}ms", t0.elapsed().as_millis());
             if let Ok(mut g) = slot2.lock() { *g = Some(res); }
         });
         self.log("[CLAIR] 原版 SalientObjSeg + ResizeByGuidedFeather(16,0.90) 已启动");
@@ -10154,6 +10169,7 @@ impl PSTouchApp {
         match ss::athena_init(&rgba, w, h) {
             Ok(()) => {
                 self.smart_sel_athena_ready = true;
+                ss::athena_clear_history(); // 原版 m.i1()：initialize 后 V0().d() 清笔画历史
                 self.log("[Athena] 原版 CUIAthena 引擎初始化成功");
             }
             Err(e) => {
@@ -10191,24 +10207,34 @@ impl PSTouchApp {
             ss::athena_clear_history();
             self.smart_sel_adjust_undo.clear();
             self.smart_sel_strokes.clear();
-            self.smart_sel_stroke_bbox = None;
+            self.smart_sel_stroke_mask.clear();
             self.smart_sel_tex_dirty = true;
             self.say("已退出调节，返回抠图结果");
         } else {
             if !self.smart_sel_athena_ready {
                 self.smart_sel_init_athena();
             }
-            if !self.smart_sel_athena_ready {
-                self.say("原版 Athena 引擎未就绪，无法进入调节");
-                return;
-            }
             self.smart_sel_adjust = true;
+            self.smart_sel_brush = false;             // 原版 x0()：默认选中画笔 f21161m=true
+            self.smart_sel_invert_mask = false;       // 原版 f21157i=false：红色默认盖人物主体
             self.smart_sel_adjust_undo.clear();
             self.smart_sel_strokes.clear();
-            self.smart_sel_stroke_bbox = None;
+            self.smart_sel_stroke_mask.clear();
             self.smart_sel_tex_dirty = true;
-            self.say("已进入调节：画笔加前景、橡皮去背景，按颜色自动推进");
+            self.say(if self.smart_sel_athena_ready {
+                "已进入调节：画笔加前景、橡皮去背景，按颜色自动推进"
+            } else {
+                "已进入调节：圆头画笔/橡皮可用（原版 Athena 引擎未就绪）"
+            });
         }
+    }
+
+    /// 原版 `CutoutBrushPanel.b0()`：
+    /// `f21161m` = 画笔按钮选中，`f21157i` = 遮罩反相开关；
+    /// 返回 true → DARKEN/加前景，false → CLEAR/擦除。
+    fn smart_sel_darken(&self) -> bool {
+        (self.smart_sel_brush && !self.smart_sel_invert_mask)
+            || (!self.smart_sel_brush && self.smart_sel_invert_mask)
     }
 
     /// 文档中心坐标 → 归一化图像坐标（0..1，原版 CUIAthena::addStrokePoint 的入参）
@@ -10216,109 +10242,118 @@ impl PSTouchApp {
         ((d.x + w as f32 * 0.5) / w as f32, (d.y + h as f32 * 0.5) / h as f32)
     }
 
-    /// 文档中心坐标 → 文档像素坐标
-    fn smart_sel_pixel(d: Pos2, w: usize, h: usize) -> (usize, usize) {
-        (
-            (d.x + w as f32 * 0.5).round().clamp(0.0, w as f32 - 1.0) as usize,
-            (d.y + h as f32 * 0.5).round().clamp(0.0, h as f32 - 1.0) as usize,
-        )
-    }
-
-    /// 落笔：原版 `CUIAthena_beginStroke(ATN_FOREGROUND/ATN_ERASER, radius)` + `addStrokePoint`
+    /// 落笔：原版 `onPointDown`——先向 ALPHA_8 手绘蒙版画圆头笔触（`Paint.ROUND` +
+    /// `DARKEN`/`CLEAR`），再按 `f21161m` 向 Athena 声明前景/背景约束并加入首点。
     fn smart_sel_begin_stroke(&mut self, d: Pos2) -> bool {
         use crate::pstouch_smart_select as ss;
         let (w, h) = (doc_w(), doc_h());
-        if self.smart_sel_busy || !self.smart_sel_adjust || !self.smart_sel_athena_ready
+        if self.smart_sel_busy || !self.smart_sel_adjust
             || self.smart_sel_trimap.len() != w * h || w == 0 || h == 0
         {
             return false;
         }
         let radius = (self.smart_sel_size * 0.5).max(2.0);
-        let foreground = !self.smart_sel_brush;
-        if !ss::athena_begin_stroke(foreground, radius) {
-            self.log("[Athena] beginStroke 失败");
-            return false;
+        let foreground = !self.smart_sel_brush; // 原版：f21161m ? ATN_FOREGROUND : ATN_ERASER
+        if self.smart_sel_athena_ready {
+            if !ss::athena_begin_stroke(foreground, radius) {
+                self.log("[Athena] beginStroke 失败，仅使用圆头手绘蒙版");
+                self.smart_sel_athena_ready = false;
+            } else {
+                let (nx, ny) = Self::smart_sel_norm(d, w, h);
+                ss::athena_add_point(nx, ny);
+            }
         }
-        let (nx, ny) = Self::smart_sel_norm(d, w, h);
-        ss::athena_add_point(nx, ny);
-        let (px, py) = Self::smart_sel_pixel(d, w, h);
-        self.smart_sel_stroke_bbox = Some((px, py, px, py));
         self.smart_sel_adjust_undo.push(self.smart_sel_trimap.clone());
+        self.smart_sel_stroke_mask = vec![0u8; w * h];
+        ss::dab_soft_segment(&mut self.smart_sel_stroke_mask, w, h, radius, 0.85, (d.x, d.y), (d.x, d.y));
+        let base = self.smart_sel_adjust_undo.last().unwrap().clone();
+        let add = self.smart_sel_darken();
+        ss::compose_stroke_mask(&mut self.smart_sel_trimap, &base, &self.smart_sel_stroke_mask, add);
         self.smart_sel_strokes.push((self.smart_sel_size, self.smart_sel_brush, vec![d]));
         self.ai_erase_focus = Some(d);
+        self.smart_sel_tex_dirty = true;
         true
     }
 
-    /// 拖动：连续 `CUIAthena_addStrokePoint`，由原版 GrabCut 沿笔画自动推进颜色
+    /// 拖动：圆头胶囊线段增量写入本笔覆盖层（幂等）+ 连续 `CUIAthena_addStrokePoint`
     fn smart_sel_move_stroke(&mut self, d: Pos2) {
         use crate::pstouch_smart_select as ss;
         let (w, h) = (doc_w(), doc_h());
+        let radius = (self.smart_sel_size * 0.5).max(2.0);
+        let mut prev = None;
+        let mut changed = false;
         if let Some((_, _, pts)) = self.smart_sel_strokes.last_mut() {
-            if pts.last().map_or(true, |q| q.distance(d) >= 2.0) {
+            if pts.last().map_or(true, |q| q.distance(d) >= 1.5) {
+                prev = pts.last().copied();
                 pts.push(d);
-                let (nx, ny) = Self::smart_sel_norm(d, w, h);
-                ss::athena_add_point(nx, ny);
-                let (px, py) = Self::smart_sel_pixel(d, w, h);
-                if let Some((x0, y0, x1, y1)) = self.smart_sel_stroke_bbox.as_mut() {
-                    *x0 = (*x0).min(px); *y0 = (*y0).min(py);
-                    *x1 = (*x1).max(px); *y1 = (*y1).max(py);
-                }
-                self.ai_erase_focus = Some(d);
+                changed = true;
             }
         }
+        if !changed || self.smart_sel_stroke_mask.len() != w * h { return; }
+        ss::dab_soft_segment(&mut self.smart_sel_stroke_mask, w, h, radius, 0.85,
+            prev.map_or((d.x, d.y), |p| (p.x, p.y)), (d.x, d.y));
+        if let Some(base) = self.smart_sel_adjust_undo.last() {
+            let add = self.smart_sel_darken();
+            ss::compose_stroke_mask(&mut self.smart_sel_trimap, base, &self.smart_sel_stroke_mask, add);
+        }
+        if self.smart_sel_athena_ready {
+            let (nx, ny) = Self::smart_sel_norm(d, w, h);
+            ss::athena_add_point(nx, ny);
+        }
+        self.ai_erase_focus = Some(d);
+        self.smart_sel_tex_dirty = true;
     }
 
-    /// 抬指：原版 `CUIAthena_endStroke()` + `getMask(false)`，把软 alpha 合并进当前蒙版
+    /// 抬指：严格对齐原版 `CutoutBrushPanel.onPointOut`：
+    ///   `endStroke()` → 仅画笔模式 (`z0` 的 `f21170v && f21161m`) 取 `getMask(false)`
+    ///   按 `w0()` 以 `b0()` 决定的 DARKEN / DST_OUT 合进手绘蒙版 → `V0().i()`（undo 清约束）。
+    /// DARKEN 对 ALPHA_8 蒙版的 alpha 通道是并集 `a + b*(1-a)`，不是逐通道 `min`；
+    /// 只有并集才会保留 Athena GrabCut 沿颜色相似扩展出来的前景增量。
     fn smart_sel_end_stroke(&mut self) {
         use crate::pstouch_smart_select as ss;
         let (w, h) = (doc_w(), doc_h());
-        if !ss::athena_end_stroke() {
-            self.log("[Athena] endStroke 失败");
-            return;
-        }
-        let Some(mask) = self.athena_mask_pixels(w, h) else {
-            self.log("[Athena] getMask 未返回有效蒙版");
-            return;
-        };
-        let Some((bx0, by0, bx1, by1)) = self.smart_sel_stroke_bbox.take() else { return; };
-        let pad = ((self.smart_sel_size * 6.0).max(96.0)) as usize;
-        let x0 = bx0.saturating_sub(pad).min(w);
-        let y0 = by0.saturating_sub(pad).min(h);
-        let x1 = (bx1 + 1 + pad).min(w);
-        let y1 = (by1 + 1 + pad).min(h);
-        let erase = self.smart_sel_brush;
-        let mut sum = 0u64;
-        let mut cnt = 0u64;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let i = y * w + x;
-                let m = mask[i];
-                sum += m as u64; cnt += 1;
-                let cur = self.smart_sel_trimap[i];
-                self.smart_sel_trimap[i] = if erase { cur.min(m) } else { cur.max(m) };
+        if self.smart_sel_strokes.is_empty() { return; }
+        if self.smart_sel_athena_ready {
+            if !ss::athena_end_stroke() {
+                self.log("[Athena] endStroke 失败");
+            } else if !self.smart_sel_brush {
+                if let Some(mask) = self.athena_mask_pixels(w, h) {
+                    let add = self.smart_sel_darken();
+                    let n = (w * h).min(mask.len()).min(self.smart_sel_trimap.len());
+                    let before: u64 = self.smart_sel_trimap[..n].iter().map(|&v| v as u64).sum();
+                    ss::merge_athena_mask(&mut self.smart_sel_trimap[..n], &mask[..n], add);
+                    let after: u64 = self.smart_sel_trimap[..n].iter().map(|&v| v as u64).sum();
+                    self.log(format!(
+                        "[Athena] 按原版 z0/w0 合并 (mode={}, mean {:.1}→{:.1})",
+                        if add { "DARKEN" } else { "DST_OUT" },
+                        before as f64 / n.max(1) as f64,
+                        after as f64 / n.max(1) as f64
+                    ));
+                } else {
+                    self.log("[Athena] getMask 未返回有效蒙版");
+                }
             }
+            // 原版 onPointOut 274-276 行：z0 合并后调用 V0().i() 清掉本笔约束
+            ss::athena_undo();
         }
-        self.log(format!(
-            "[Athena] 笔画完成 mode={} bbox=({x0},{y0})-({x1},{y1}) mask_mean={:.1}",
-            if erase { "ERASER" } else { "FOREGROUND" },
-            if cnt > 0 { sum as f64 / cnt as f64 } else { 0.0 }
-        ));
+        self.smart_sel_stroke_mask.clear();
         self.smart_sel_tex_dirty = true;
     }
 
-    /// 双指缩放撤销刚落下的第一指笔画（原版 `CUIAthena_undo`）
+    /// 双指缩放撤销刚落下的第一指笔画（原版 `k0(STROKE)` 的手绘蒙版撤销；
+    /// Athena 本笔约束已在抬指时由 `V0().i()` 清掉，这里不再重复 undo）
     fn smart_sel_undo_stroke(&mut self) {
-        use crate::pstouch_smart_select as ss;
         if self.smart_sel_strokes.pop().is_none() { return; }
-        ss::athena_undo();
         if let Some(prev) = self.smart_sel_adjust_undo.pop() {
             self.smart_sel_trimap = prev;
         }
-        self.smart_sel_stroke_bbox = None;
+        self.smart_sel_stroke_mask.clear();
         self.smart_sel_tex_dirty = true;
     }
 
-    /// 确定：原版 `CUIAthena_getMask` 的写入语义——软 alpha 直接写进结果图层，
+    /// 确定：对齐原版 `CutoutBrushPanel.f.doInBackground`（401-411 行）：
+    /// 先把当前 ALPHA_8 蒙版 `y0()` 定稿，若 `f21157i`（遮罩反相）为真则按 `a0()`
+    /// 二值反相（alpha==0 → 255，其余 → 0），再交给 `B.z1(bitmap)` 写回图层；
     /// RGB 保持原图，不做额外去污染。
     fn smart_sel_apply(&mut self) {
         if self.smart_sel_busy { return; }
@@ -10332,7 +10367,14 @@ impl PSTouchApp {
             return;
         }
         let (rgb, _, _) = self.active_layer_rgb();
-        let rgba = Self::alpha_to_rgba(&rgb, &self.smart_sel_trimap, w, h);
+        let invert = self.smart_sel_invert_mask;
+        let alpha: Vec<u8> = if invert {
+            // 原版 a0()：Color.alpha(i12) == 0 ? 255 : 0
+            self.smart_sel_trimap.iter().map(|&v| if v == 0 { 255 } else { 0 }).collect()
+        } else {
+            self.smart_sel_trimap.clone()
+        };
+        let rgba = Self::alpha_to_rgba(&rgb, &alpha, w, h);
         let before = self.capture();
         let li = self.current_layer;
         self.layers[li].strokes.clear();
@@ -10343,7 +10385,11 @@ impl PSTouchApp {
         self.push_undo("智能抠图", before);
         self.clear_smart_sel_state();
         self.sub_per_tool[2] = 0; // 回到魔棒，恢复常规底栏
-        self.say("智能抠图完成，已生成透明背景前景");
+        self.say(if invert {
+            "智能抠图完成，已保留背景（反相蒙版）"
+        } else {
+            "智能抠图完成，已生成透明背景前景"
+        });
     }
 
     /// 每帧检查智能抠图后台结果（原版 libclair.so 引导羽化输出）
@@ -10364,8 +10410,10 @@ impl PSTouchApp {
                         self.smart_sel_tex_dirty = true;
                         self.smart_sel_error = None;
                         self.smart_sel_failed = false;
-                        self.log("[CLAIR] 原版引导羽化完成，软 alpha 已生成");
-                        self.smart_sel_init_athena();
+                        let ms = self.smart_sel_auto_t0.take()
+                            .map_or(0, |t| t.elapsed().as_millis());
+                        self.log(format!("[CLAIR] 原版引导羽化完成，耗时 {ms}ms，软 alpha 已生成"));
+                        // 原版 Athena 初始化延迟到首次进入「调节」，避免阻塞自动抠图出图
                         self.say("已自动选中主体，点「调节」可用画笔/橡皮微调");
                     } else {
                         self.smart_sel_failed = true;
@@ -10409,12 +10457,18 @@ impl PSTouchApp {
             egui::ColorImage::from_rgba_unmultiplied([w, h], &acc),
             egui::TextureOptions::LINEAR,
         ));
-        // 原版 MaskDisplay = {1,0,0,0.5}：调节界面下把待删除背景以红色半透明叠加
+        // 原版 MaskDisplay = {1,0,0,0.5} + f21157i：默认（invert=false）红色盖在
+        // 人物主体（alpha 的值）上；点「切换遮罩」后翻转为 1-alpha，盖在背景上。
         if self.smart_sel_adjust {
             let mut mask = vec![0u8; w * h * 4];
             for i in 0..w * h {
+                let v = if self.smart_sel_invert_mask {
+                    255 - self.smart_sel_trimap[i]
+                } else {
+                    self.smart_sel_trimap[i]
+                };
                 mask[i * 4] = 255;
-                mask[i * 4 + 3] = ((255 - self.smart_sel_trimap[i]) as u16 / 2) as u8;
+                mask[i * 4 + 3] = (v as u16 / 2) as u8;
             }
             self.smart_sel_mask_tex = Some(ctx.load_texture(
                 "smart_sel_mask",
@@ -10488,13 +10542,29 @@ impl PSTouchApp {
             });
             ui.horizontal(|ui| {
                 if self.smart_sel_adjust {
-                    // 原版 brushSizeSlider：进入调节才出现笔刷大小
+                    // 原版 brushSizeSlider + tabInvertMask：进入调节才出现
                     if ui.add(egui::Button::new(egui::RichText::new("← 返回").size(12.0))
                         .min_size(vec2(58.0, 28.0))).clicked()
                     {
                         self.smart_sel_toggle_adjust();
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
+                    // 明确显示「点击后红罩切到哪」，避免把当前状态与目标混淆
+                    let mask_label = if self.smart_sel_invert_mask { "⇄ 切主体" } else { "⇄ 切背景" };
+                    if ui.add(egui::Button::new(egui::RichText::new(mask_label).size(12.0))
+                        .min_size(vec2(self.sw(76.0), 28.0))
+                        .fill(if self.smart_sel_invert_mask {
+                            Color32::from_rgb(60, 128, 220)
+                        } else {
+                            Color32::from_gray(60)
+                        })).clicked()
+                    {
+                        // 原版 m.k1() → CutoutBrushPanel.n0() / A0()：翻转 f21157i，
+                        // 同时改变红色遮罩对象与画笔/橡皮的 DARKEN/CLEAR 语义
+                        self.smart_sel_invert_mask = !self.smart_sel_invert_mask;
+                        self.smart_sel_tex_dirty = true;
+                    }
+                    ui.add_space(6.0);
                 } else {
                     if ui.add(egui::Button::new(egui::RichText::new("重选").size(12.0))
                         .min_size(vec2(46.0, 28.0))).clicked()

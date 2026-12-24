@@ -737,6 +737,75 @@ pub fn stroke_soft_alpha(
     }
 }
 
+/// 原版 `CutoutBrushPanel` 的圆头笔触（Paint.Style.STROKE + Cap.ROUND + Join.ROUND）：
+/// 对「一整段」从前一点到当前点的胶囊形距离场取 max 写入 `stroke_mask`（0..255），
+/// 因此同一像素被相邻片段反复覆盖时结果幂等，不会出现矩形包围盒或叠涂加深。
+/// `from`/`to` 为文档中心原点坐标，`radius` 为笔刷半径（像素）。
+pub fn dab_soft_segment(
+    stroke_mask: &mut [u8], w: usize, h: usize,
+    radius: f32, sharpness: f32,
+    from: (f32, f32), to: (f32, f32),
+) {
+    if stroke_mask.len() != w * h { return; }
+    let r = radius.max(1.0);
+    let sharp = sharpness.clamp(0.05, 0.99);
+    let solid = r * sharp;
+    let inv = 1.0 / (r * (1.0 - sharp)).max(1e-4);
+    let hw = w as f32 * 0.5;
+    let hh = h as f32 * 0.5;
+    let ax = from.0 + hw; let ay = from.1 + hh;
+    let bx = to.0 + hw;   let by = to.1 + hh;
+    let x0 = (ax.min(bx) - r).floor().max(0.0) as usize;
+    let x1 = (ax.max(bx) + r).ceil().min(w as f32) as usize;
+    let y0 = (ay.min(by) - r).floor().max(0.0) as usize;
+    let y1 = (ay.max(by) + r).ceil().min(h as f32) as usize;
+    let dx = bx - ax; let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    for py in y0..y1 {
+        let cy = py as f32 + 0.5;
+        for px in x0..x1 {
+            let cx = px as f32 + 0.5;
+            let d = if len2 < 1e-6 {
+                (cx - ax).hypot(cy - ay)
+            } else {
+                let t = (((cx - ax) * dx + (cy - ay) * dy) / len2).clamp(0.0, 1.0);
+                (cx - (ax + dx * t)).hypot(cy - (ay + dy * t))
+            };
+            if d > r { continue; }
+            let strength = if d <= solid { 1.0 } else { ((r - d) * inv).clamp(0.0, 1.0) };
+            let v = (strength * 255.0 + 0.5) as u8;
+            let i = py * w + px;
+            if v > stroke_mask[i] { stroke_mask[i] = v; }
+        }
+    }
+}
+
+/// 按原版 `A0()`/`b0()` 的手绘蒙版语义把本笔覆盖强度合成进当前 alpha：
+/// `add=true` → PorterDuff DARKEN（白色，加前景）；`add=false` → CLEAR（擦除）。
+pub fn compose_stroke_mask(alpha: &mut [u8], base: &[u8], stroke_mask: &[u8], add: bool) {
+    if alpha.len() != base.len() || alpha.len() != stroke_mask.len() { return; }
+    for i in 0..alpha.len() {
+        let a = stroke_mask[i] as f32 / 255.0;
+        let b = base[i] as f32 / 255.0;
+        let v = if add { b + a * (1.0 - b) } else { b * (1.0 - a) };
+        alpha[i] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+}
+
+/// 原版 `CutoutBrushPanel.w0()`：把 Athena `getMask(false)` 的整图软 alpha 合进
+/// ALPHA_8 手绘蒙版，`b0()` 决定 `PorterDuff.Mode.DARKEN`（add=true）或 `DST_OUT`。
+/// 对 ALPHA_8 位图，DARKEN 的 alpha 通道是并集 `a + b*(1-a)`，不是逐通道 `min`；
+/// 若是 `min`，Athena 沿颜色相似扩展出来的前景增量会被全部压掉。
+pub fn merge_athena_mask(alpha: &mut [u8], mask: &[u8], add: bool) {
+    let n = alpha.len().min(mask.len());
+    for i in 0..n {
+        let a = mask[i] as f32 / 255.0;
+        let b = alpha[i] as f32 / 255.0;
+        let v = if add { b + a * (1.0 - b) } else { b * (1.0 - a) };
+        alpha[i] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+}
+
 /// 涂抹微调后的软 alpha 精修：软边加减 + 原图引导滤波羽化，始终保持 0..255 过渡。
 pub fn refine_soft_alpha(
     rgb: &[u8], alpha: &[u8], w: usize, h: usize,
@@ -1025,5 +1094,46 @@ mod tests {
         assert!(mid > 0 && mid < 255, "笔刷边缘保留软过渡，实际 {mid}");
         stroke_soft_alpha(&mut a, w, h, 6.0, 0.6, true, &[(0.0, 0.0)]);
         assert_eq!(a[16 * w + 16], 0, "橡皮中心擦回背景");
+    }
+    #[test]
+    fn dab_soft_segment_is_round_and_idempotent() {
+        let (w, h) = (64, 64);
+        let mut m = vec![0u8; w * h];
+        let r = 10.0;
+        dab_soft_segment(&mut m, w, h, r, 0.85, (0.0, 0.0), (0.0, 0.0));
+        assert_eq!(m[32 * w + 32], 255, "圆心完全覆盖");
+        assert_eq!(m[32 * w + 43], 0, "半径外无覆盖");
+        assert_eq!(m[(32 + 8) * w + (32 + 8)], 0, "bbox 角落不被覆盖（圆头而非方形）");
+        // 圆头：对角线 45° 处距离 r/sqrt(2) < r，应有覆盖
+        let diag = m[(32 + 6) * w + (32 + 6)];
+        assert!(diag > 0 && diag < 255, "对角边缘呈圆形软过渡，实际 {diag}");
+        let before = m.clone();
+        dab_soft_segment(&mut m, w, h, r, 0.85, (0.0, 0.0), (0.0, 0.0));
+        assert_eq!(m, before, "重复覆盖同一笔必须幂等");
+        // 橡皮语义（compose_stroke_mask add=false）只擦圆形区域，不产生方形
+        let base = vec![255u8; w * h];
+        let mut alpha = vec![0u8; w * h];
+        compose_stroke_mask(&mut alpha, &base, &m, false);
+        assert_eq!(alpha[32 * w + 32], 0, "橡皮圆心擦净");
+        assert_eq!(alpha[32 * w + 43], 255, "橡皮半径外保持原样");
+    }
+    #[test]
+    fn merge_athena_mask_uses_union_not_min() {
+        // 原版 w0() 的 DARKEN 是并集：必须保留 Athena 沿颜色扩展出来的前景增量
+        let mut a = vec![60u8, 0, 255, 128];
+        let m = vec![200u8, 255, 0, 128];
+        merge_athena_mask(&mut a, &m, true);
+        assert_eq!(a[0], 213, "cur=60,m=200 → 并集 213，而非 min 的 60");
+        assert_eq!(a[1], 255, "手绘 0 处 Athena 扩展为前景");
+        assert_eq!(a[2], 255, "手绘已 255 处不回退");
+        assert_eq!(a[3], 192, "软边并集保持过渡（非 min 的 128）");
+
+        // DST_OUT（反相 + 画笔，或 w0 的 b0=false）
+        let mut b = vec![200u8, 0, 255];
+        let m2 = vec![60u8, 255, 0];
+        merge_athena_mask(&mut b, &m2, false);
+        assert_eq!(b[0], 153, "cur=200,m=60 → DST_OUT 153");
+        assert_eq!(b[1], 0, "Athena 前景 255 处被减净");
+        assert_eq!(b[2], 255, "Athena 0 处保持不变");
     }
 }
