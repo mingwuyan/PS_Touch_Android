@@ -161,6 +161,16 @@ public class AthenaBridge {
         }
     }
 
+    public static boolean clearHistory() {
+        if (sAthenaPtr == 0L) return false;
+        try {
+            return UIAthenaJNI.CUIAthena_clearStrokeHistory(sAthenaPtr, null);
+        } catch (Throwable e) {
+            android.util.Log.e("AthenaBridge", "clearHistory failed", e);
+            return false;
+        }
+    }
+
     /** 返回 w*h 字节的软 alpha 掩码（0 背景 .. 255 前景） */
     public static byte[] getMask() {
         if (sAthenaPtr == 0L) return null;

@@ -316,6 +316,12 @@ pub fn athena_undo() -> bool {
     }).unwrap_or(false)
 }
 
+pub fn athena_clear_history() -> bool {
+    with_activity("athena clearStrokeHistory", |env, activity| {
+        env.call_method(activity, jni_str!("athenaClearHistory"), jni_sig!("()Z"), &[])?.z()
+    }).unwrap_or(false)
+}
+
 pub fn athena_release() {
     let _ = with_activity("athena release", |env, activity| {
         env.call_method(activity, jni_str!("athenaRelease"), jni_sig!("()V"), &[])?.v()

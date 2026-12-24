@@ -15,5 +15,6 @@ public class UIAthenaJNI {
     public static final native boolean CUIAthena_addStrokePoint(long j10, Object obj, float f10, float f11);
     public static final native boolean CUIAthena_endStroke(long j10, Object obj);
     public static final native boolean CUIAthena_undo(long j10, Object obj);
+    public static final native boolean CUIAthena_clearStrokeHistory(long j10, Object obj);
     public static final native Object CUIAthena_getMask(long j10, Object obj, boolean z10);
 }

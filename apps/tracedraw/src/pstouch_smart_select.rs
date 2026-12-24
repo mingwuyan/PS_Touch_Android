@@ -185,27 +185,11 @@ pub fn segment_salient(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String
             return Err("输出张量读取失败".into());
         }
     }
-    let mut mask = vec![0u8; w * h];
-    let sx_scale = SEG as f32 / w as f32;
-    let sy_scale = SEG as f32 / h as f32;
-    for y in 0..h {
-        let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (SEG - 1) as f32);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(SEG - 1);
-        let wy = fy - y0 as f32;
-        for x in 0..w {
-            let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (SEG - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(SEG - 1);
-            let wx = fx - x0 as f32;
-            let v00 = e.buf_out[y0 * SEG + x0] as f32;
-            let v10 = e.buf_out[y0 * SEG + x1] as f32;
-            let v01 = e.buf_out[y1 * SEG + x0] as f32;
-            let v11 = e.buf_out[y1 * SEG + x1] as f32;
-            let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
-                  + (v01 * (1.0 - wx) + v11 * wx) * wy;
-            mask[y * w + x] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
+    // 与反编译原版一致：直接取模型原始 513×513 二值输出（不在此处上采样/插值），
+    // 后续交给 libclair.so 的 ApplyCvResize_8u + ResizeByGuidedFeather 完成上采样与羽化。
+    let mut mask = vec![0u8; SEG * SEG];
+    for i in 0..SEG * SEG {
+        mask[i] = if e.buf_out[i] > 0 { 255 } else { 0 };
     }
     Ok(mask)
 }
@@ -765,6 +749,173 @@ pub fn refine_soft_alpha(
     guided_filter_alpha(rgb, &prior, w, h, 6, 0.01)
 }
 
+// ---- 原版 libclair.so 引导羽化（SalientObjSeg → ResizeByGuidedFeather）----
+//
+// 与反编译原版 ClairAIDetectHelper 完全一致的处理链：
+//   513×513 二值 mask → ApplyCvResize_8u 放大到原图尺寸 →
+//   SalientObjSeg::RemoveSmallRegion(h, w) → ApplyCvDilate_8u(3) →
+//   ApplyCvBlur_8u(3) → SalientObjSeg::ResizeByGuidedFeather(16, 0.90, 2)
+// 参数 16 / 0.90 由原版相片大师结果逐像素标定，直接输出 0..255 软 alpha。
+
+#[repr(C)]
+struct ClairSbd {
+    p_data: *mut u8,
+    ctrl: *mut c_void,
+    w: i32,
+    h: i32,
+    stride: i32,
+    step: i32,
+    fmt: i32,
+    pad: i32,
+}
+#[repr(C)]
+struct ClairBd {
+    p_data: *mut u8,
+    w: i32,
+    h: i32,
+    stride: i32,
+    step: i32,
+    fmt: i32,
+    pad: i32,
+}
+type ClairSbdCtor = unsafe extern "C" fn(*mut ClairSbd, i32, i32, i32, i32, i32);
+type ClairCreateBd = unsafe extern "C" fn(*mut ClairBd, i32, i32, i32) -> i32;
+type ClairResize8u = unsafe extern "C" fn(*mut ClairSbd, *const ClairSbd) -> i32;
+type ClairDilate8u = unsafe extern "C" fn(*mut ClairSbd, i32) -> i32;
+type ClairBlur8u = unsafe extern "C" fn(*mut ClairSbd, i32) -> i32;
+type ClairRemoveSmall = unsafe extern "C" fn(*mut c_void, *mut u8, i32, i32) -> i32;
+type ClairGuided = unsafe extern "C" fn(
+    *mut c_void, *mut ClairSbd, *mut ClairSbd, *const ClairBd, *mut ClairBd, i32, f32, i32,
+) -> i32;
+
+struct ClairFeather {
+    _lib: *mut c_void,
+    ctor: ClairSbdCtor,
+    create_bd: ClairCreateBd,
+    resize8: ClairResize8u,
+    dilate8: ClairDilate8u,
+    blur8: ClairBlur8u,
+    remove_small: ClairRemoveSmall,
+    guided: ClairGuided,
+    w: usize,
+    h: usize,
+    bdrgb: ClairBd,
+    bdmask: ClairBd,
+    srgba: ClairSbd,
+    s513: ClairSbd,
+    mask_wh: ClairSbd,
+    mask_proc: ClairSbd,
+}
+unsafe impl Send for ClairFeather {}
+
+static CLAIR_FEATHER: OnceLock<Mutex<Option<ClairFeather>>> = OnceLock::new();
+
+/// 调用原版 libclair.so 得到与原版相片大师一致的 0..255 软 alpha。
+/// 仅 Android 可用；桌面端返回可读错误。
+pub fn clair_guided_feather(rgb: &[u8], mask513: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (rgb, mask513, w, h);
+        return Err("libclair.so 仅 Android 可用".into());
+    }
+    #[cfg(target_os = "android")]
+    {
+        use std::ptr::{copy_nonoverlapping, null_mut, write_bytes};
+        use std::slice;
+        let n = w * h;
+        if rgb.len() != n * 3 || mask513.len() != SEG * SEG || w == 0 || h == 0 {
+            return Err("libclair 引导羽化输入尺寸不匹配".into());
+        }
+        let lock = CLAIR_FEATHER.get_or_init(|| Mutex::new(None));
+        let mut guard = lock.lock().map_err(|_| "libclair 引擎锁失败".to_string())?;
+        if guard.is_none() {
+            let lib = unsafe { dlopen(CString::new("libclair.so").unwrap().as_ptr(), 2) };
+            if lib.is_null() { return Err("未能加载 libclair.so".into()); }
+            macro_rules! get { ($n:literal, $t:ty) => { sym::<$t>(lib, $n)? }; }
+            let eng = ClairFeather {
+                _lib: lib,
+                ctor: get!("_ZN5CLAIR15SmartBufferDataC2EiiiiNS_12PIXEL_FORMATE", ClairSbdCtor),
+                create_bd: get!("_ZN5CLAIR16CreateBufferDataERNS_10BufferDataEiiNS_12PIXEL_FORMATE", ClairCreateBd),
+                resize8: get!("_Z16ApplyCvResize_8uRN5CLAIR15SmartBufferDataERKS0_", ClairResize8u),
+                dilate8: get!("_Z16ApplyCvDilate_8uRN5CLAIR15SmartBufferDataEi", ClairDilate8u),
+                blur8: get!("_Z14ApplyCvBlur_8uRN5CLAIR15SmartBufferDataEi", ClairBlur8u),
+                remove_small: get!("_ZN5CLAIR13SalientObjSeg17RemoveSmallRegionEPhii", ClairRemoveSmall),
+                guided: get!(
+                    "_ZN5CLAIR13SalientObjSeg21ResizeByGuidedFeatherERNS_15SmartBufferDataES2_RKNS_10BufferDataERS3_ifi",
+                    ClairGuided
+                ),
+                w: 0, h: 0,
+                bdrgb: unsafe { std::mem::zeroed() },
+                bdmask: unsafe { std::mem::zeroed() },
+                srgba: unsafe { std::mem::zeroed() },
+                s513: unsafe { std::mem::zeroed() },
+                mask_wh: unsafe { std::mem::zeroed() },
+                mask_proc: unsafe { std::mem::zeroed() },
+            };
+            *guard = Some(eng);
+        }
+        let eng = guard.as_mut().unwrap();
+        if eng.w != w || eng.h != h || eng.bdrgb.p_data.is_null() || eng.bdmask.p_data.is_null() {
+            eng.bdrgb = unsafe { std::mem::zeroed() };
+            eng.bdmask = unsafe { std::mem::zeroed() };
+            unsafe {
+                if (eng.create_bd)(&mut eng.bdrgb, w as i32, h as i32, 0) != 0
+                    || eng.bdrgb.p_data.is_null()
+                {
+                    return Err("CLAIR CreateBufferData(RGBA) 失败".into());
+                }
+                if (eng.create_bd)(&mut eng.bdmask, w as i32, h as i32, 4) != 0
+                    || eng.bdmask.p_data.is_null()
+                {
+                    return Err("CLAIR CreateBufferData(ALPHA) 失败".into());
+                }
+                eng.srgba = std::mem::zeroed();
+                eng.s513 = std::mem::zeroed();
+                eng.mask_wh = std::mem::zeroed();
+                eng.mask_proc = std::mem::zeroed();
+                (eng.ctor)(&mut eng.srgba, w as i32, h as i32, 4, (w * 4) as i32, 0);
+                (eng.ctor)(&mut eng.s513, SEG as i32, SEG as i32, 1, SEG as i32, 4);
+                (eng.ctor)(&mut eng.mask_wh, w as i32, h as i32, 1, w as i32, 4);
+                (eng.ctor)(&mut eng.mask_proc, w as i32, h as i32, 1, w as i32, 4);
+            }
+            if eng.srgba.p_data.is_null() || eng.s513.p_data.is_null()
+                || eng.mask_wh.p_data.is_null() || eng.mask_proc.p_data.is_null()
+            {
+                return Err("CLAIR SmartBufferData 分配失败".into());
+            }
+            eng.w = w;
+            eng.h = h;
+        }
+        unsafe {
+            let rgba = slice::from_raw_parts_mut(eng.bdrgb.p_data, n * 4);
+            for i in 0..n {
+                rgba[i * 4] = rgb[i * 3];
+                rgba[i * 4 + 1] = rgb[i * 3 + 1];
+                rgba[i * 4 + 2] = rgb[i * 3 + 2];
+                rgba[i * 4 + 3] = 255;
+            }
+            copy_nonoverlapping(eng.bdrgb.p_data, eng.srgba.p_data, n * 4);
+            let m = slice::from_raw_parts_mut(eng.s513.p_data, SEG * SEG);
+            for i in 0..SEG * SEG {
+                m[i] = if mask513[i] > 0 { 255 } else { 0 };
+            }
+            (eng.resize8)(&mut eng.mask_wh, &eng.s513);
+            copy_nonoverlapping(eng.mask_wh.p_data, eng.mask_proc.p_data, n);
+            // 注意原版 RemoveSmallRegion 的宽高顺序是 (h, w)
+            (eng.remove_small)(null_mut(), eng.mask_proc.p_data, h as i32, w as i32);
+            (eng.dilate8)(&mut eng.mask_proc, 3);
+            (eng.blur8)(&mut eng.mask_proc, 3);
+            write_bytes(eng.bdmask.p_data, 0, n);
+            let r = (eng.guided)(
+                null_mut(), &mut eng.mask_proc, &mut eng.srgba,
+                &eng.bdrgb, &mut eng.bdmask, 16, 0.90, 2,
+            );
+            if r != 0 { return Err(format!("CLAIR ResizeByGuidedFeather 返回 {r}")); }
+            Ok(slice::from_raw_parts(eng.bdmask.p_data, n).to_vec())
+        }
+    }
+}
+
 /// 原版 Athena GrabCut 桥接（仅 Android 可用；桌面端返回空/失败）
 pub fn athena_init(rgba: &[u8], w: usize, h: usize) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -811,6 +962,13 @@ pub fn athena_mask() -> Option<Vec<u8>> {
 pub fn athena_undo() -> bool {
     #[cfg(target_os = "android")]
     { crate::android::athena_undo() }
+    #[cfg(not(target_os = "android"))]
+    { false }
+}
+
+pub fn athena_clear_history() -> bool {
+    #[cfg(target_os = "android")]
+    { crate::android::athena_clear_history() }
     #[cfg(not(target_os = "android"))]
     { false }
 }

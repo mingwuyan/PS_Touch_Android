@@ -1107,6 +1107,7 @@ public class TraceDrawActivity extends NativeActivity {
     public boolean athenaEndStroke() { return AthenaBridge.endStroke(); }
     public byte[] athenaGetMask() { return AthenaBridge.getMask(); }
     public boolean athenaUndo() { return AthenaBridge.undo(); }
+    public boolean athenaClearHistory() { return AthenaBridge.clearHistory(); }
     public void athenaRelease() { AthenaBridge.release(); }
 
     private <T> T onUiThread(Callable<T> task, T fallback) {
