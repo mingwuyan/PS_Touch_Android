@@ -328,6 +328,38 @@ pub fn athena_release() {
     });
 }
 
+/// PhotoDirector 原版一步到位显著目标分割（libUIImageCodec.so → libclair.so）。
+/// 输入 [w,h] RGBA8888，输出 [w,h] 0..255 软 alpha；可在工作线程调用。
+pub fn clair_detect(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    use jni::objects::JValue;
+    let res = with_activity("clair detect", |env, activity| {
+        let data = env.byte_array_from_slice(rgba)?;
+        let obj = env.call_method(
+            activity, jni_str!("clairDetect"), jni_sig!("([BII)[B"),
+            &[JValue::Object(&data), JValue::Int(w as i32), JValue::Int(h as i32)],
+        )?.l()?;
+        if obj.is_null() { return Ok(None); }
+        let array: jni::objects::JByteArray = env.cast_local::<jni::objects::JByteArray>(obj)?;
+        Ok(Some(env.convert_byte_array(&array)?))
+    });
+    match res {
+        None => Err("JNI 调用失败（见日志面板）".into()),
+        Some(None) => Err("原版 ClairObject 分割失败（见 ClairBridge 日志）".into()),
+        Some(Some(alpha)) => Ok(alpha),
+    }
+}
+
+/// 取回 ClairBridge 的分步诊断日志（含原生库加载、模型拷贝与各阶段耗时）
+pub fn clair_report() -> Option<String> {
+    with_activity("clair report", |env, activity| {
+        let obj = env.call_method(activity, jni_str!("clairReport"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if obj.is_null() { return Ok(None); }
+        let s: jni::objects::JString = env.cast_local::<jni::objects::JString>(obj)?;
+        let msg: String = env.get_string(&s)?.into();
+        Ok(Some(msg))
+    }).flatten()
+}
+
 /// A Java string as a Rust one (`None` for null).
 fn string_of(env: &jni::Env, s: &jni::objects::JString) -> Option<String> {
     if s.is_null() {

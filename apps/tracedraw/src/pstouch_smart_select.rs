@@ -1,12 +1,10 @@
 //! 「智能抠图」端侧推理与精修桥（PhotoDirector 原版资产/算法）。
 //!
-//! 1. 自动选区：`SalientObjSeg.tflite`（APK 内置 8.87MB，20 字节私有头后为标准 TFLite），
-//!    输入 [1,513,513,3] FLOAT32 = RGB/127.5-1，输出 [1,513,513,1] INT32 = 0/1 显著目标。
-//! 2. 原版引导羽化：直接 dlopen `libclair.so`，按反编译原版链调用
-//!    `ApplyCvResize_8u` → `SalientObjSeg::RemoveSmallRegion(h,w)` →
-//!    `ApplyCvDilate_8u(3)` → `ApplyCvBlur_8u(3)` →
-//!    `SalientObjSeg::ResizeByGuidedFeather(16, 0.90, 2)`，直接输出 0..255 软 alpha。
-//! 3. 手动「调节」：dlopen `libUIAthena.so` / `libathena.so` 的原版
+//! 1. 自动选区：按原版 `ClairAIDetectHelper.A0()`，通过 `libUIImageCodec.so` 的
+//!    `ClairObject`（InitSalientObjectDetection → SetSource → Apply__SWIG_2）一步到位，
+//!    在渲染缓冲尺寸（≤1280）上完成分割与羽化，再双线性放大回文档尺寸；
+//!    内部 `libclair.so` 读取 `SalientObjectModel/SalientObjSeg.clalite` 并自动把 `.cla` 路径解析为 `.clalite`。
+//! 2. 手动「调节」：dlopen `libUIAthena.so` / `libathena.so` 的原版
 //!    `CUIAthena_beginStroke / addStrokePoint / endStroke / getMask / undo / clearStrokeHistory`，
 //!    按颜色相似度自动推进前景/背景。
 //! 4. 文件下半部分的 Rust 近似 trimap / 引导滤波函数为保留的参考实现，运行时不再调用。
@@ -1050,6 +1048,80 @@ pub fn athena_release() {
     { crate::android::athena_release(); }
 }
 
+/// 原版 ClairObject 一步到位显著目标分割：输入 [w,h] RGBA8888，输出 [w,h] 0..255 软 alpha
+pub fn clair_detect(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "android")]
+    { crate::android::clair_detect(rgba, w, h) }
+    #[cfg(not(target_os = "android"))]
+    { let _ = (rgba, w, h); Err("仅 Android 支持原版 ClairObject 分割".into()) }
+}
+
+pub fn clair_report() -> Option<String> {
+    #[cfg(target_os = "android")]
+    { crate::android::clair_report() }
+    #[cfg(not(target_os = "android"))]
+    { None }
+}
+
+/// 按原版渲染缓冲尺寸等比缩小 RGB，避免在全尺寸照片上跑引导滤波
+pub fn resize_rgb_bilinear(rgb: &[u8], w: usize, h: usize, max_edge: usize) -> (Vec<u8>, usize, usize) {
+    if w == 0 || h == 0 || rgb.len() < w * h * 3 { return (Vec::new(), 0, 0); }
+    let scale = (max_edge as f32 / w.max(h) as f32).min(1.0);
+    let sw = ((w as f32 * scale).round() as usize).max(1);
+    let sh = ((h as f32 * scale).round() as usize).max(1);
+    if sw == w && sh == h { return (rgb[..w * h * 3].to_vec(), w, h); }
+    let mut out = vec![0u8; sw * sh * 3];
+    for y in 0..sh {
+        let fy = ((y as f32 + 0.5) * h as f32 / sh as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..sw {
+            let fx = ((x as f32 + 0.5) * w as f32 / sw as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let wx = fx - x0 as f32;
+            for c in 0..3 {
+                let v00 = rgb[(y0 * w + x0) * 3 + c] as f32;
+                let v10 = rgb[(y0 * w + x1) * 3 + c] as f32;
+                let v01 = rgb[(y1 * w + x0) * 3 + c] as f32;
+                let v11 = rgb[(y1 * w + x1) * 3 + c] as f32;
+                let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
+                      + (v01 * (1.0 - wx) + v11 * wx) * wy;
+                out[(y * sw + x) * 3 + c] = v.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    (out, sw, sh)
+}
+
+/// 把原版缓冲尺寸的软 alpha 双线性放大回文档全尺寸
+pub fn resize_alpha_bilinear(alpha: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw == 0 || sh == 0 || alpha.len() < sw * sh { return Vec::new(); }
+    if sw == dw && sh == dh { return alpha[..sw * sh].to_vec(); }
+    let mut out = vec![0u8; dw * dh];
+    for y in 0..dh {
+        let fy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..dw {
+            let fx = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+            let v00 = alpha[y0 * sw + x0] as f32;
+            let v10 = alpha[y0 * sw + x1] as f32;
+            let v01 = alpha[y1 * sw + x0] as f32;
+            let v11 = alpha[y1 * sw + x1] as f32;
+            let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
+                  + (v01 * (1.0 - wx) + v11 * wx) * wy;
+            out[y * dw + x] = v.clamp(0.0, 255.0).round() as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1135,5 +1207,26 @@ mod tests {
         assert_eq!(b[0], 153, "cur=200,m=60 → DST_OUT 153");
         assert_eq!(b[1], 0, "Athena 前景 255 处被减净");
         assert_eq!(b[2], 255, "Athena 0 处保持不变");
+    }
+    #[test]
+    fn resize_rgb_and_alpha_keep_buffer_size_and_soft_edge() {
+        let (w, h) = (64, 48);
+        let rgb = vec![120u8; w * h * 3];
+        let (small, sw, sh) = resize_rgb_bilinear(&rgb, w, h, 32);
+        assert_eq!((sw, sh), (32, 24), "按长边等比缩到渲染缓冲尺寸");
+        assert_eq!(small.len(), sw * sh * 3);
+        let mut a = vec![0u8; sw * sh];
+        for y in 0..sh { for x in 0..sw {
+            if x >= 8 && x < 24 && y >= 6 && y < 18 { a[y * sw + x] = 255; }
+        }}
+        let full = resize_alpha_bilinear(&a, sw, sh, w, h);
+        assert_eq!(full.len(), w * h);
+        assert_eq!(full[24 * w + 32], 255, "前景放大后仍为不透明");
+        assert_eq!(full[0], 0, "背景放大后仍为透明");
+        let edge = full[12 * w + 16];
+        assert!(edge > 0 && edge < 255, "边界放大仍保留软过渡，实际 {edge}");
+        let (same, w2, h2) = resize_rgb_bilinear(&rgb, w, h, 128);
+        assert_eq!((w2, h2), (w, h), "不超过上限时保持原尺寸");
+        assert_eq!(same.len(), rgb.len());
     }
 }

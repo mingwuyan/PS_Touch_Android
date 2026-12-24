@@ -144,6 +144,7 @@ public class TraceDrawActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         AthenaBridge.setContext(this);
+        ClairBridge.setContext(this);
         // Android 13+ 预测性返回：侧边滑动返回不会调用 onBackPressed()，
         // 必须注册平台回调才能接管手势（PRIORITY_DEFAULT 表示由应用自行处理返回）。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1109,6 +1110,10 @@ public class TraceDrawActivity extends NativeActivity {
     public boolean athenaUndo() { return AthenaBridge.undo(); }
     public boolean athenaClearHistory() { return AthenaBridge.clearHistory(); }
     public void athenaRelease() { AthenaBridge.release(); }
+
+    // PhotoDirector 原版 ClairObject 一步到位显著目标分割桥接
+    public byte[] clairDetect(byte[] rgba, int w, int h) { return ClairBridge.detect(rgba, w, h); }
+    public String clairReport() { return ClairBridge.getReport(); }
 
     private <T> T onUiThread(Callable<T> task, T fallback) {
         FutureTask<T> future = new FutureTask<T>(task);

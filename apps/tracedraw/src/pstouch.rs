@@ -10132,17 +10132,26 @@ impl PSTouchApp {
         std::thread::spawn(move || {
             use crate::pstouch_smart_select as ss;
             let t0 = std::time::Instant::now();
-            let res = ss::segment_salient(&rgb, w, h).and_then(|mask513| {
+            let res = (|| -> Result<Vec<u8>, String> {
+                // 与原版 m.i1()/O0() 一致：在渲染缓冲尺寸上跑 ClairObject，再放大回文档尺寸
+                let (small_rgb, sw, sh) = ss::resize_rgb_bilinear(&rgb, w, h, 1280);
+                if sw == 0 || sh == 0 { return Err("缩放后的图像为空".into()); }
+                let mut rgba = Vec::with_capacity(sw * sh * 4);
+                for i in 0..sw * sh {
+                    rgba.extend_from_slice(&small_rgb[i * 3..i * 3 + 3]);
+                    rgba.push(255);
+                }
                 let t1 = std::time::Instant::now();
-                let alpha = ss::clair_guided_feather(&rgb, &mask513, w, h)?;
-                eprintln!("[CLAIR] segment={}ms guided_feather={}ms size={}x{}",
-                    t1.duration_since(t0).as_millis(), t1.elapsed().as_millis(), w, h);
-                Ok(alpha)
-            }).map(ss::JobResult::SeedAlpha);
+                let small_alpha = ss::clair_detect(&rgba, sw, sh)?;
+                if small_alpha.len() != sw * sh { return Err("原版 ClairObject 输出尺寸不符".into()); }
+                eprintln!("[CLAIR] ClairObject apply={}ms small={}x{} full={}x{}",
+                    t1.elapsed().as_millis(), sw, sh, w, h);
+                Ok(ss::resize_alpha_bilinear(&small_alpha, sw, sh, w, h))
+            })().map(ss::JobResult::SeedAlpha);
             eprintln!("[CLAIR] total={}ms", t0.elapsed().as_millis());
             if let Ok(mut g) = slot2.lock() { *g = Some(res); }
         });
-        self.log("[CLAIR] 原版 SalientObjSeg + ResizeByGuidedFeather(16,0.90) 已启动");
+        self.log("[CLAIR] 原版 ClairObject 一步到位分割已启动（渲染缓冲 ≤1280）");
     }
 
     /// 从原版 Athena 取回软 alpha：兼容 w*h 单通道与 w*h*4 RGBA（取 alpha 通道）
@@ -10392,7 +10401,7 @@ impl PSTouchApp {
         });
     }
 
-    /// 每帧检查智能抠图后台结果（原版 libclair.so 引导羽化输出）
+    /// 每帧检查智能抠图后台结果（原版 ClairObject 一步到位输出）
     fn poll_smart_sel(&mut self) {
         if !self.smart_sel_busy { return; }
         let done = self.smart_sel_job.as_ref()
@@ -10400,6 +10409,11 @@ impl PSTouchApp {
         if let Some(res) = done {
             self.smart_sel_busy = false;
             self.smart_sel_job = None;
+            if let Some(report) = crate::pstouch_smart_select::clair_report() {
+                for line in report.lines().filter(|l| !l.trim().is_empty()) {
+                    self.log(format!("[ClairBridge] {line}"));
+                }
+            }
             match res {
                 Ok(crate::pstouch_smart_select::JobResult::SeedAlpha(alpha)) => {
                     let (w, h) = (doc_w(), doc_h());
@@ -10412,7 +10426,7 @@ impl PSTouchApp {
                         self.smart_sel_failed = false;
                         let ms = self.smart_sel_auto_t0.take()
                             .map_or(0, |t| t.elapsed().as_millis());
-                        self.log(format!("[CLAIR] 原版引导羽化完成，耗时 {ms}ms，软 alpha 已生成"));
+                        self.log(format!("[CLAIR] 原版 ClairObject 分割完成，耗时 {ms}ms，软 alpha 已生成"));
                         // 原版 Athena 初始化延迟到首次进入「调节」，避免阻塞自动抠图出图
                         self.say("已自动选中主体，点「调节」可用画笔/橡皮微调");
                     } else {

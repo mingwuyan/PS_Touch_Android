@@ -59,7 +59,7 @@ PSTOUCH=1 PSTOUCH_WIN=412x915 cargo run -p tracedraw --bin tracedraw
 cargo test -p tracedraw --lib
 ```
 
-模型和原生库已随仓库放在 `packaging/android/assets/`（`inpaint.tflite`、`SalientObjSeg.tflite`）与 `packaging/android/libs/arm64-v8a/`（7 个 `.so`），构建脚本自动打进 APK，无需额外下载。
+模型和原生库已随仓库放在 `packaging/android/assets/`（`inpaint.tflite`、`SalientObjSeg.tflite`、`SalientObjSeg.clalite`）与 `packaging/android/libs/arm64-v8a/`（8 个 `.so`），构建脚本自动打进 APK，无需额外下载。
 
 ---
 
@@ -88,7 +88,7 @@ cargo test -p tracedraw --lib
 | 选框 | 矩形、椭圆、套索、多边形 |
 
 - **AI 消除**：涂抹 / 橡皮 / 点选三种方式，10× 放大镜跟随手指，512×512 重叠分块 + 羽化本地推理，双指缩放不留下误涂抹。
-- **智能抠图**：全链路直调反编译原版库——`SalientObjSeg.tflite` 513×513 原始输出 → `libclair.so` 的 `ApplyCvResize_8u` + `RemoveSmallRegion(h,w)` + `ApplyCvDilate_8u(3)` + `ApplyCvBlur_8u(3)` + `ResizeByGuidedFeather(16, 0.90, 2)` 直接得到 0..255 软 alpha，**进入即显示抠图结果**（无红色遮罩中转）；点「调节」才进入二级界面，叠加原版红色半透明蒙版，画笔/橡皮走原版 `CUIAthena_beginStroke / addStrokePoint / endStroke / getMask / undo` 按颜色自动推进前景/背景；「确定」才写入图层且可撤销。
+- **智能抠图**：自动分割直接调用相片大师原版 `ClairObject` 一步到位链——`InitSalientObjectDetection` → `SetSource` → `Apply(..., SalientObjSeg.cla)`，库内一次完成 TFLite 推理、去小区域、膨胀/模糊与 `ResizeByGuidedFeather(16, 0.90, 2)`，再通过 `CImageBuffer_CopyToAndroidAlphaBitmap` 取出 0..255 软 alpha，**进入即显示抠图结果**（无红色遮罩中转，长边 ≤1280）；点「调节」才进入二级界面，叠加原版红色半透明蒙版，画笔/橡皮走原版 `CUIAthena_beginStroke / addStrokePoint / endStroke / getMask / undo` 按颜色自动推进前景/背景，支持「⇄ 切背景 / ⇄ 切主体」；「确定」才写入图层且可撤销。
 
 ### 选区、调整、滤镜与更多
 
@@ -117,7 +117,7 @@ cargo test -p tracedraw --lib
 | `apps/tracedraw/src/pstouch.rs` | 手机端 UI、工具与手势状态机、选区/图层/调整/滤镜/操控变形 |
 | `apps/tracedraw/src/pstouch_inpaint.rs` | AI 消除 TFLite 推理、512 分块与羽化 |
 | `apps/tracedraw/src/pstouch_point_select.rs` | AI 消除点选算法（LineMaskSelector 移植 + 外扩） |
-| `apps/tracedraw/src/pstouch_smart_select.rs` | 智能抠图：SalientObjSeg + libclair.so 原版引导羽化、Athena GrabCut 笔画调节桥接 |
+| `apps/tracedraw/src/pstouch_smart_select.rs` | 智能抠图：原版 ClairObject 一步分割、软 alpha 合并、Athena GrabCut 笔画调节桥接 |
 | `apps/tracedraw/src/pstouch_puppet.rs` | 操控变形：轮廓贴合网格、ARAP、带状 Cholesky |
 | `apps/tracedraw/src/pstouch_io.rs` | 图片 / PSD / PSDX 导入导出与图库文档管理 |
 | `apps/tracedraw/src/icon_map.rs`、`touch_modifiers.rs` | PS Touch 图标映射与触摸修饰状态 |
