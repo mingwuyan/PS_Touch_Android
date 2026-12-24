@@ -7624,7 +7624,7 @@ impl PSTouchApp {
                             // 淡化模式：本次按下为淡出起点，拖拽松开即应用
                             self.fade_drag = Some(self.to_doc(pos));
                             self.gesture = Gesture::Select { id };
-                        } else if self.main_tool == 2 && self.sub_per_tool[2] == 3 {
+                        } else if !self.overlay_mode_active() && self.main_tool == 2 && self.sub_per_tool[2] == 3 {
                             // 智能抠图：原版两段式——必须先点「调节」进入二级界面才允许涂抹
                             if self.smart_sel_busy {
                                 self.say("智能抠图处理中，请稍候");
@@ -7648,7 +7648,7 @@ impl PSTouchApp {
                                 self.gesture = Gesture::Locked;
                                 self.multi_lock = true;
                             }
-                        } else if self.main_tool == 0 && self.sub_per_tool[0] == 3 {
+                        } else if !self.overlay_mode_active() && self.main_tool == 0 && self.sub_per_tool[0] == 3 {
                             // AI 消除：采集涂抹掩码笔画（画笔加选、橡皮减选），点「处理」才推理
                             if self.ai_erase_busy {
                                 self.say("AI 消除处理中，请稍候");
@@ -8907,10 +8907,11 @@ impl PSTouchApp {
 
         // 合成纹理（仅脏时重建）
         self.rebuild_doc(&ctx);
-        if self.main_tool == 0 && self.sub_per_tool[0] == 3 {
+        let ai_smart_sel_visible = !self.overlay_mode_active();
+        if ai_smart_sel_visible && self.main_tool == 0 && self.sub_per_tool[0] == 3 {
             self.rebuild_ai_mask_tex(&ctx);
         }
-        if self.main_tool == 2 && self.sub_per_tool[2] == 3 {
+        if ai_smart_sel_visible && self.main_tool == 2 && self.sub_per_tool[2] == 3 {
             self.rebuild_smart_sel_tex(&ctx);
         }
         // 文字实时预览：编辑面板打开时随参数重算（应用才落盘）
@@ -8954,7 +8955,8 @@ impl PSTouchApp {
         // 而不是删除"；点应用后重建 doc_tex 才露出下层/棋盘，造成预览≠落盘。
         let replace_preview_active = self.adjust_item == Some("替换颜色")
             && self.replace_preview_tex.is_some();
-        let smart_sel_preview_active = self.main_tool == 2 && self.sub_per_tool[2] == 3
+        let smart_sel_preview_active = ai_smart_sel_visible
+            && self.main_tool == 2 && self.sub_per_tool[2] == 3
             && self.smart_sel_tex.is_some();
         if !replace_preview_active {
             let tex = if smart_sel_preview_active { self.smart_sel_tex.as_ref() } else { self.doc_tex.as_ref() };
@@ -9167,7 +9169,7 @@ impl PSTouchApp {
         }
 
         // AI 消除涂抹预览：单层半透明红纹理，固定 alpha，重复涂抹不会叠加变深
-        if self.main_tool == 0 && self.sub_per_tool[0] == 3 {
+        if ai_smart_sel_visible && self.main_tool == 0 && self.sub_per_tool[0] == 3 {
             if let Some(tex) = &self.ai_mask_tex {
                 ui.painter().with_clip_rect(doc_rect).image(
                     tex.id(), doc_rect,
@@ -9412,8 +9414,9 @@ impl PSTouchApp {
 
         // AI 消除左上角普通大小指示窗（1:1，不放大）：显示当前涂抹位置周围像素与红色掩码，
         // 只确认「涂在哪里」，不挡画布。
-        if (self.main_tool == 0 && self.sub_per_tool[0] == 3)
-            || (self.main_tool == 2 && self.sub_per_tool[2] == 3)
+        if ai_smart_sel_visible
+            && ((self.main_tool == 0 && self.sub_per_tool[0] == 3)
+                || (self.main_tool == 2 && self.sub_per_tool[2] == 3))
         {
             if let Some(focus) = self.ai_erase_focus.or(self.pointer_pos) {
                 let size = 96.0f32;
@@ -10618,17 +10621,26 @@ impl PSTouchApp {
         });
     }
 
+    /// 是否有其他底栏工作模式占用界面（调节/滤镜/变换/扭曲/操控变形/文字等）。
+    /// AI 消除与智能抠图属于「工具态」底栏，优先级最低：一旦开启上述任一
+    /// 后续工作模式，就让位给新模式的底栏、画布预览与触摸语义，不再霸占界面。
+    fn overlay_mode_active(&self) -> bool {
+        self.adjust_item.is_some()
+            || self.fx_param_open.is_some()
+            || self.transform.is_some()
+            || self.sel_transform_buf.is_some()
+            || self.warp_active
+            || self.puppet_active
+            || self.sel_feather_open
+            || self.sel_refine_open
+            || self.sel_size_open
+            || self.fill_stroke_open
+            || self.grad_drag.is_some()
+            || self.text_open
+            || self.layer_info_open
+    }
+
     fn bottom_bar(&mut self, ui: &mut Ui) {
-        // AI 消除（仿制图章组 → AI消除）：画笔/橡皮 + 大小 + 处理按钮
-        if self.main_tool == 0 && self.sub_per_tool[0] == 3 {
-            self.ai_erase_bar(ui);
-            return;
-        }
-        // 智能抠图（魔棒组 → 智能抠图）：自动选区 + 软边微调 + 确定
-        if self.main_tool == 2 && self.sub_per_tool[2] == 3 {
-            self.smart_sel_bar(ui);
-            return;
-        }
         // 调节模式：底栏切换为控件条，不画常规工具格、不弹窗
         // 替换颜色（对齐反编译 replaceColorProcessor 的 controlBarFilterModule，底部控件条不挡画布）
         if self.adjust_item == Some("替换颜色") {
@@ -10691,6 +10703,20 @@ impl PSTouchApp {
         if self.layer_info_open {
             self.layer_info_bar(ui);
             return;
+        }
+        // AI 消除 / 智能抠图：工具态底栏，优先级最低——
+        // 任何后续工作模式都由上面先行返回，不会再由这两个工具霸占底栏。
+        if !self.overlay_mode_active() {
+            // AI 消除（仿制图章组 → AI消除）：画笔/橡皮 + 大小 + 处理按钮
+            if self.main_tool == 0 && self.sub_per_tool[0] == 3 {
+                self.ai_erase_bar(ui);
+                return;
+            }
+            // 智能抠图（魔棒组 → 智能抠图）：自动选区 + 软边微调 + 确定
+            if self.main_tool == 2 && self.sub_per_tool[2] == 3 {
+                self.smart_sel_bar(ui);
+                return;
+            }
         }
         ui.horizontal(|ui| {
             let tool = MAIN_TOOLS[self.main_tool];
@@ -12235,8 +12261,14 @@ impl PSTouchApp {
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_ai_erase();
+        // 其他工作模式占用界面期间，智能抠图/AI 消除让位；标记抠图预览待重建，
+        // 避免后续模式（如操控变形）改动文档后回到抠图时仍显示旧画面。
+        if self.overlay_mode_active() {
+            self.smart_sel_tex_dirty = true;
+        }
         // 智能抠图：进入工具自动跑一次分割；轮询后台结果
         if self.screen == Screen::Editor
+            && !self.overlay_mode_active()
             && self.main_tool == 2 && self.sub_per_tool[2] == 3
             && !self.smart_sel_busy && self.smart_sel_job.is_none() && !self.smart_sel_failed
             && (self.smart_sel_auto.len() != doc_w() * doc_h())
@@ -16808,5 +16840,37 @@ mod selection_alpha_tests {
         app.warp_apply();
         let a = px_alpha(&rasterize_layer(&app.layers[0]), 132, 62);
         assert!((250..=255).contains(&a), "无位移扭曲应用后应还原完整 alpha，实际 {a}");
+    }
+
+    #[test]
+    fn ai_and_smart_sel_tool_bars_yield_to_later_modes() {
+        let mut app = setup_with_alpha(&[]);
+        app.main_tool = 2;
+        app.sub_per_tool[2] = 3; // 智能抠图
+        assert!(!app.overlay_mode_active());
+
+        // 从智能抠图进入「更多 → 操控变形」：工具态必须让位，底栏显示操控变形控件
+        app.puppet_enter();
+        assert!(app.overlay_mode_active(), "操控变形应让智能抠图工具态让位");
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| app.bottom_bar(ui));
+        let texts: Vec<String> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape { Some(t.galley.job.text.to_string()) } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        assert!(texts.iter().any(|t| t.contains("模式")), "应显示操控变形底栏: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("调节")), "不应继续显示智能抠图底栏: {texts:?}");
+        app.puppet_cancel();
+        assert!(!app.overlay_mode_active());
+
+        // AI 消除同理：后续工作模式打开时应让位
+        app.main_tool = 0;
+        app.sub_per_tool[0] = 3;
+        app.adjust_item = Some("亮度".into());
+        assert!(app.overlay_mode_active(), "调节应让 AI 消除工具态让位");
+        app.adjust_item = None;
+        assert!(!app.overlay_mode_active());
     }
 }
