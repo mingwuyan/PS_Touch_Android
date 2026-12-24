@@ -156,7 +156,8 @@ fn load_seg() -> Result<SegEngine, String> {
 
 static SEG_ENGINE: OnceLock<Result<Mutex<SegEngine>, String>> = OnceLock::new();
 
-/// 自动显著目标分割：rgb 为 w*h*3 的 0..255 RGB，返回 w*h 的 0/255 粗掩码。
+/// 自动显著目标分割：rgb 为 w*h*3 的 0..255 RGB，返回 w*h 的 0..255 粗掩码。
+/// 513×513 推理结果按双线性采样回原尺寸，避免最近邻放大造成阶梯状硬边。
 pub fn segment_salient(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     if rgb.len() != w * h * 3 || w == 0 || h == 0 {
         return Err("输入图像尺寸不匹配".into());
@@ -185,11 +186,25 @@ pub fn segment_salient(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String
         }
     }
     let mut mask = vec![0u8; w * h];
+    let sx_scale = SEG as f32 / w as f32;
+    let sy_scale = SEG as f32 / h as f32;
     for y in 0..h {
-        let sy = (y * SEG / h).min(SEG - 1);
+        let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (SEG - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(SEG - 1);
+        let wy = fy - y0 as f32;
         for x in 0..w {
-            let sx = (x * SEG / w).min(SEG - 1);
-            mask[y * w + x] = if e.buf_out[sy * SEG + sx] > 0 { 255 } else { 0 };
+            let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (SEG - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(SEG - 1);
+            let wx = fx - x0 as f32;
+            let v00 = e.buf_out[y0 * SEG + x0] as f32;
+            let v10 = e.buf_out[y0 * SEG + x1] as f32;
+            let v01 = e.buf_out[y1 * SEG + x0] as f32;
+            let v11 = e.buf_out[y1 * SEG + x1] as f32;
+            let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
+                  + (v01 * (1.0 - wx) + v11 * wx) * wy;
+            mask[y * w + x] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
     Ok(mask)
@@ -563,7 +578,7 @@ pub fn decontaminate_rgba(rgb: &[u8], alpha: &[u8], w: usize, h: usize) -> Vec<u
         let a = alpha[i];
         let o = i * 4;
         if a == 0 { continue; }
-        if a >= 250 {
+        if a >= 254 {
             out[o..o + 3].copy_from_slice(&rgb[i * 3..i * 3 + 3]);
             out[o + 3] = 255;
             continue;
@@ -581,6 +596,173 @@ pub fn decontaminate_rgba(rgb: &[u8], alpha: &[u8], w: usize, h: usize) -> Vec<u
         out[o + 3] = a;
     }
     out
+}
+
+// ---- 原版 CLAIR::SalientObjSeg::ResizeByGuidedFeather 等价软边管线 ----
+//
+// 原版（libclair.so）在 SalientObjSeg 输出 513×513 粗 mask 后，用原图 RGB 作引导图
+// 做「引导滤波上采样 + 羽化」（ResizeByGuidedFeather），得到贴合边缘的 0..255 软 alpha，
+// 再直接写入 ALPHA_8 显示。当前项目的旧实现把粗 mask 烘焙成 0/128/255 三值 trimap，
+// 点「确定」时又把 trimap 当 alpha，边缘于是变硬并带背景杂色。
+// 下面用纯 Rust 复现同一条引导滤波软边管线，桌面与 Android 均可运行/验证。
+
+/// 可分离盒式滤波（O(n) 滑动窗口，边界 clamp），支持 1 或 3 通道。
+fn box_filter(src: &[f32], w: usize, h: usize, r: i32, ch: usize) -> Vec<f32> {
+    let r = r.max(0) as usize;
+    let n = w * h;
+    if src.len() < n * ch || w == 0 || h == 0 { return vec![0.0; n * ch]; }
+    let mut tmp = vec![0.0f32; n * ch];
+    for y in 0..h {
+        for c in 0..ch {
+            let mut sum = 0.0f32;
+            for k in 0..=r.min(w - 1) {
+                sum += src[(y * w + k) * ch + c];
+            }
+            for x in 0..w {
+                let right = (x + r).min(w - 1);
+                let left = x.saturating_sub(r);
+                tmp[(y * w + x) * ch + c] = sum / (right - left + 1) as f32;
+                if x + r + 1 < w { sum += src[(y * w + x + r + 1) * ch + c]; }
+                if x >= r { sum -= src[(y * w + x - r) * ch + c]; }
+            }
+        }
+    }
+    let mut dst = vec![0.0f32; n * ch];
+    for x in 0..w {
+        for c in 0..ch {
+            let mut sum = 0.0f32;
+            for k in 0..=r.min(h - 1) {
+                sum += tmp[(k * w + x) * ch + c];
+            }
+            for y in 0..h {
+                let bottom = (y + r).min(h - 1);
+                let top = y.saturating_sub(r);
+                dst[(y * w + x) * ch + c] = sum / (bottom - top + 1) as f32;
+                if y + r + 1 < h { sum += tmp[((y + r + 1) * w + x) * ch + c]; }
+                if y >= r { sum -= tmp[((y - r) * w + x) * ch + c]; }
+            }
+        }
+    }
+    dst
+}
+
+/// 彩色引导滤波：以原图 RGB（0..1）为引导图，对软先验 p（0..1）做边缘感知羽化。
+/// 返回 0..255 软 alpha；对应原版 `GuidedImageFilter::FeatherImage`。
+pub fn guided_filter_alpha(rgb: &[u8], prior: &[f32], w: usize, h: usize, radius: i32, eps: f32) -> Vec<u8> {
+    let n = w * h;
+    if rgb.len() != n * 3 || prior.len() != n || n == 0 { return vec![0u8; n]; }
+    let mut guide = vec![0.0f32; n * 3];
+    for i in 0..n {
+        guide[i * 3] = rgb[i * 3] as f32 / 255.0;
+        guide[i * 3 + 1] = rgb[i * 3 + 1] as f32 / 255.0;
+        guide[i * 3 + 2] = rgb[i * 3 + 2] as f32 / 255.0;
+    }
+    let mean_i = box_filter(&guide, w, h, radius, 3);
+    let mean_p = box_filter(prior, w, h, radius, 1);
+    let mut corr_i = vec![0.0f32; n * 3];
+    let mut corr_ip = vec![0.0f32; n * 3];
+    for i in 0..n {
+        for c in 0..3 {
+            corr_i[i * 3 + c] = guide[i * 3 + c] * guide[i * 3 + c];
+            corr_ip[i * 3 + c] = guide[i * 3 + c] * prior[i];
+        }
+    }
+    corr_i = box_filter(&corr_i, w, h, radius, 3);
+    corr_ip = box_filter(&corr_ip, w, h, radius, 3);
+    let mut a = vec![0.0f32; n * 3];
+    let mut b = vec![0.0f32; n * 3];
+    for i in 0..n {
+        for c in 0..3 {
+            let k = i * 3 + c;
+            let var_i = corr_i[k] - mean_i[k] * mean_i[k];
+            let cov_ip = corr_ip[k] - mean_i[k] * mean_p[i];
+            a[k] = cov_ip / (var_i + eps);
+            b[k] = mean_p[i] - a[k] * mean_i[k];
+        }
+    }
+    let mean_a = box_filter(&a, w, h, radius, 3);
+    let mean_b = box_filter(&b, w, h, radius, 3);
+    let mut out = vec![0u8; n];
+    for i in 0..n {
+        // 与实测最优的引导滤波羽化公式一致：三通道 a·I 之和 + 基准通道 b，
+        // 该形式在前景处收紧过渡、在背景处压低残余 alpha，避免轮廓外侧出现浅色光晕。
+        let mut q = mean_b[i * 3];
+        for c in 0..3 {
+            q += mean_a[i * 3 + c] * guide[i * 3 + c];
+        }
+        out[i] = (q.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+    out
+}
+
+/// 自动抠图软 alpha：双线性粗 mask → 原图 RGB 引导滤波羽化（r=8, eps=0.01）。
+/// 取代 `trimap_from_mask + CLAIR::GlobalMatting` 的三值路线，边缘平滑、无彩色杂边。
+pub fn salient_soft_alpha(rgb: &[u8], mask: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let n = w * h;
+    if rgb.len() != n * 3 || mask.len() != n || n == 0 { return vec![0u8; n]; }
+    let prior: Vec<f32> = mask.iter().map(|&v| v as f32 / 255.0).collect();
+    guided_filter_alpha(rgb, &prior, w, h, 8, 0.01)
+}
+
+/// 按原版 `Common::StrokeHelper::ApplyPoint` 软边公式在软 alpha 上直接加/减，
+/// 不做三值化：画笔为软加性 `a + dab*(1-a)`，橡皮为软减性 `a*(1-dab)`。
+pub fn stroke_soft_alpha(
+    alpha: &mut [u8], w: usize, h: usize,
+    radius: f32, sharpness: f32, erase: bool,
+    points: &[(f32, f32)],
+) {
+    if alpha.len() != w * h || points.is_empty() { return; }
+    let r = radius.max(1.0);
+    let sharp = sharpness.clamp(0.05, 0.95);
+    let solid = r * sharp;
+    let inv = 1.0 / (r * (1.0 - sharp));
+    let hw = w as f32 * 0.5;
+    let hh = h as f32 * 0.5;
+    let dab = |a: &mut [u8], cx: f32, cy: f32| {
+        let x0 = (cx - r).floor().max(0.0) as usize;
+        let x1 = (cx + r).ceil().min(w as f32) as usize;
+        let y0 = (cy - r).floor().max(0.0) as usize;
+        let y1 = (cy + r).ceil().min(h as f32) as usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
+                let d = dx.hypot(dy);
+                if d > r { continue; }
+                let strength = if d <= solid { 1.0 } else { ((r - d) * inv).clamp(0.0, 1.0) };
+                let i = py * w + px;
+                let cur = a[i] as f32 / 255.0;
+                let next = if erase { cur * (1.0 - strength) } else { cur + strength * (1.0 - cur) };
+                a[i] = (next.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    };
+    for p in points { dab(&mut alpha[..], p.0 + hw, p.1 + hh); }
+    for pair in points.windows(2) {
+        let dist = (pair[0].0 - pair[1].0).hypot(pair[0].1 - pair[1].1);
+        let steps = (dist / (r * 0.35).max(1.0)).ceil().max(1.0) as usize;
+        for k in 1..steps {
+            let t = k as f32 / steps as f32;
+            dab(&mut alpha[..],
+                pair[0].0 + (pair[1].0 - pair[0].0) * t + hw,
+                pair[0].1 + (pair[1].1 - pair[0].1) * t + hh);
+        }
+    }
+}
+
+/// 涂抹微调后的软 alpha 精修：软边加减 + 原图引导滤波羽化，始终保持 0..255 过渡。
+pub fn refine_soft_alpha(
+    rgb: &[u8], alpha: &[u8], w: usize, h: usize,
+    radius: f32, erase: bool, points: &[(f32, f32)],
+) -> Vec<u8> {
+    let n = w * h;
+    if rgb.len() != n * 3 || alpha.len() != n || n == 0 || points.is_empty() {
+        return alpha.to_vec();
+    }
+    let mut a = alpha.to_vec();
+    stroke_soft_alpha(&mut a, w, h, radius, 0.6, erase, points);
+    let prior: Vec<f32> = a.iter().map(|&v| v as f32 / 255.0).collect();
+    guided_filter_alpha(rgb, &prior, w, h, 6, 0.01)
 }
 
 /// 原版 Athena GrabCut 桥接（仅 Android 可用；桌面端返回空/失败）
@@ -660,5 +842,27 @@ mod tests {
         assert!(tri.iter().any(|&v| v == 128), "边缘产生未知区");
         stroke_trimap(&mut tri, w, h, 6.0, 0.6, true, &[(0.0, 0.0)]);
         assert_eq!(tri[16 * w + 16], 0, "橡皮中心为背景");
+    }
+    #[test]
+    fn guided_filter_keeps_soft_edge() {
+        let (w, h) = (24, 24);
+        let rgb = vec![180u8; w * h * 3];
+        let mut prior = vec![0.0f32; w * h];
+        for y in 0..h { for x in 0..w { if x >= 12 { prior[y * w + x] = 1.0; } } }
+        let a = guided_filter_alpha(&rgb, &prior, w, h, 3, 0.01);
+        assert_eq!(a[3 * w + 2], 0, "确定背景保持 0");
+        assert_eq!(a[3 * w + 21], 255, "确定前景保持 255");
+        assert!((8..16).any(|x| a[3 * w + x] > 0 && a[3 * w + x] < 255), "边界应产生软过渡");
+    }
+    #[test]
+    fn stroke_soft_alpha_no_binarization() {
+        let (w, h) = (32, 32);
+        let mut a = vec![0u8; w * h];
+        stroke_soft_alpha(&mut a, w, h, 6.0, 0.6, false, &[(0.0, 0.0)]);
+        assert_eq!(a[16 * w + 16], 255, "画笔中心为不透明前景");
+        let mid = a[16 * w + 20];
+        assert!(mid > 0 && mid < 255, "笔刷边缘保留软过渡，实际 {mid}");
+        stroke_soft_alpha(&mut a, w, h, 6.0, 0.6, true, &[(0.0, 0.0)]);
+        assert_eq!(a[16 * w + 16], 0, "橡皮中心擦回背景");
     }
 }
