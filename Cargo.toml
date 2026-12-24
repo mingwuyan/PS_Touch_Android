@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+# Patched copies of dependencies, not workspace members (vendor/README.md).
+exclude = ["vendor"]
+members = [
+    "crates/core",
+    "crates/cdr-format",
+    "crates/cdr",
+    "crates/io",
+    "crates/text",
+    "crates/render",
+    "crates/vba",
+    "crates/vba-project",
+    "crates/tracecut",
+    "apps/tracedraw",
+    "apps/tracedraw-cli",
+]
+
+[workspace.package]
+version = "0.53.0"
+edition = "2021"
+authors = ["TraceDraw members and contributors"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tracedraw/tracedraw"
+homepage = "https://github.com/tracedraw/tracedraw"
+rust-version = "1.89"
+
+[workspace.dependencies]
+tracedraw-core = { path = "crates/core" }
+tracedraw-cdr-format = { path = "crates/cdr-format" }
+tracedraw-cdr = { path = "crates/cdr" }
+tracedraw-io = { path = "crates/io" }
+tracedraw-text = { path = "crates/text" }
+tracedraw-render = { path = "crates/render" }
+tracedraw-vba = { path = "crates/vba" }
+tracedraw-vba-project = { path = "crates/vba-project" }
+tracedraw-tracecut = { path = "crates/tracecut" }
+
+kurbo = { version = "0.13", features = ["serde"] }
+tiny-skia = "0.12"
+fontdb = "0.24"
+ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
+rustybuzz = "0.20"
+unicode-general-category = "1.1"
+serde = { version = "1", features = ["derive"] }
+# `unbounded_depth` lets the `.tdraw` reader lift the JSON reader's
+# 128-level nesting limit (see `Document::from_json`).
+serde_json = { version = "1", features = ["unbounded_depth"] }
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+encoding_rs = "0.8"
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.36"
+rfd = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+# The browser build (wasm32): size matters more than the last percent of speed.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# eframe 0.36.2 with the OpenGL context fallback of eframe 0.37 (an
+# OpenGL 2.1 driver gets a compatibility context, #616); see
+# vendor/README.md. Drop it when moving to egui 0.37 or later.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
+# winit 0.30.13 reporting a graphics tablet's pen pressure on X11 and
+# macOS as a touch with a force (#850); see vendor/README.md. Drop it
+# when a winit release carries pen pressure on those platforms.
+winit = { path = "vendor/winit" }
