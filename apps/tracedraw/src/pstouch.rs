@@ -2957,13 +2957,17 @@ impl PSTouchApp {
     /// [8]=旋转点（右中外 60px）、[9]=斜X点（上中外 60px）、[10]=斜Y点（左中外 60px）
     /// 坐标用 view_canvas.center()+canvas_pan（=画布 doc_rect.center()），保证绘制与拾取一致。
     fn sel_transform_handle_positions(&self) -> Option<[Pos2; 11]> {
+        self.sel_transform_handle_positions_with(self.sel_transform_skew_x, self.sel_transform_skew_y)
+    }
+
+    fn sel_transform_handle_positions_with(&self, skew_x: f32, skew_y: f32) -> Option<[Pos2; 11]> {
         let (x0, y0, x1, y1) = self.sel_transform_bbox?;
         let (w, h) = (doc_w(), doc_h());
         let cx = w as f32 * 0.5; let cy = h as f32 * 0.5;
         let a = self.sel_transform_rotation.to_radians();
         let (c, s) = (a.cos(), a.sin());
-        let skx = self.sel_transform_skew_x.to_radians().tan();
-        let sky = self.sel_transform_skew_y.to_radians().tan();
+        let skx = skew_x.to_radians().tan();
+        let sky = skew_y.to_radians().tan();
         let sc = self.sel_transform_scale.max(0.05);
         // 相对文档中心的坐标 → 斜切 → 缩放 → 旋转 → 位移（与 canvas 预览、apply 一致）
         let xf = |px: f32, py: f32| -> Pos2 {
@@ -6551,32 +6555,75 @@ impl PSTouchApp {
         });
     }
 
+    /// 反解斜切角度：让斜切手柄的指定屏幕分量严格跟随手指位移 1:1。
+    /// 手柄屏幕位移 = tan(θ) × 手柄到变换轴的屏幕距离，会随画布缩放、选区尺寸、
+    /// 缩放倍率与旋转变化；固定 °/px 灵敏度必然失真（大图缩小后手柄跑得比手指快数倍）。
+    /// 这里对手柄位置函数做牛顿迭代求根，使 Δ手柄屏幕分量 == Δ手指屏幕分量。
+    fn solve_skew_angle(current: f32, delta_screen: f32, handle_at: impl Fn(f32) -> f32) -> f32 {
+        let target = handle_at(current) + delta_screen;
+        let mut x = current.clamp(-60.0, 60.0);
+        for _ in 0..8 {
+            let err = handle_at(x) - target;
+            if err.abs() < 0.02 { break; }
+            let eps = 0.05f32;
+            let hi = (x + eps).clamp(-60.0, 60.0);
+            let lo = (x - eps).clamp(-60.0, 60.0);
+            let span = hi - lo;
+            if span.abs() < 1e-6 { break; }
+            let deriv = (handle_at(hi) - handle_at(lo)) / span;
+            if deriv.abs() < 1e-5 { break; }
+            let next = (x - err / deriv).clamp(-60.0, 60.0);
+            if (next - x).abs() < 1e-4 { x = next; break; }
+            x = next;
+        }
+        x
+    }
+
     /// 由位移/缩放/旋转/倾斜算出变换后内容的四角（文档中心原点系）
-    fn transform_corners(t: &Transform) -> [Pos2; 4] {
+    fn transform_corners_with(
+        bw: usize, bh: usize, scale: f32,
+        skew_x: f32, skew_y: f32, rotation: f32,
+        bbox: (i32, i32, i32, i32), dx: f32, dy: f32,
+    ) -> [Pos2; 4] {
         // 用变换缓冲的实际尺寸（=内容包围盒），不再是整幅文档
-        let hw = t.bw as f32 * t.scale * 0.5;
-        let hh = t.bh as f32 * t.scale * 0.5;
-        let (skx, sky) = (t.skew_x.to_radians().tan(), t.skew_y.to_radians().tan());
-        let a = t.rotation.to_radians();
+        let hw = bw as f32 * scale * 0.5;
+        let hh = bh as f32 * scale * 0.5;
+        let (skx, sky) = (skew_x.to_radians().tan(), skew_y.to_radians().tan());
+        let a = rotation.to_radians();
         let (c, s) = (a.cos(), a.sin());
         // 包围盒中心（文档中心原点系）
-        let (x0, y0, x1, y1) = t.bbox;
+        let (x0, y0, x1, y1) = bbox;
         let cx = (x0 + x1) as f32 * 0.5 - doc_w() as f32 * 0.5;
         let cy = (y0 + y1) as f32 * 0.5 - doc_h() as f32 * 0.5;
         [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(|[x, y]| {
             let x1 = x + skx * y;
             let y1 = y + sky * x;
-            Pos2::new(cx + t.dx + x1 * c - y1 * s, cy + t.dy + x1 * s + y1 * c)
+            Pos2::new(cx + dx + x1 * c - y1 * s, cy + dy + x1 * s + y1 * c)
         })
+    }
+
+    fn transform_corners(t: &Transform) -> [Pos2; 4] {
+        Self::transform_corners_with(
+            t.bw, t.bh, t.scale, t.skew_x, t.skew_y, t.rotation, t.bbox, t.dx, t.dy,
+        )
     }
 
     /// 图像变换手柄屏幕坐标：[0..8]=8 缩放点（4角+4边中点，顺序同选区变换），
     /// [8]=旋转(右中外)、[9]=斜X(上中外)、[10]=斜Y(左中外)。绘制与拾取共用。
     fn transform_handle_positions(&self) -> Option<[Pos2; 11]> {
         let t = self.transform.as_ref()?;
-        let cs = Self::transform_corners(t);
-        let dc = self.view_canvas.center() + self.canvas_pan;
-        let z = self.canvas_zoom;
+        Some(Self::transform_handle_positions_with(
+            t, t.skew_x, t.skew_y,
+            self.view_canvas.center() + self.canvas_pan, self.canvas_zoom,
+        ))
+    }
+
+    fn transform_handle_positions_with(
+        t: &Transform, skew_x: f32, skew_y: f32, dc: Pos2, z: f32,
+    ) -> [Pos2; 11] {
+        let cs = Self::transform_corners_with(
+            t.bw, t.bh, t.scale, skew_x, skew_y, t.rotation, t.bbox, t.dx, t.dy,
+        );
         let scr = |p: Pos2| dc + p.to_vec2() * z;
         let s: Vec<Pos2> = cs.iter().map(|p| scr(*p)).collect();
         // 四角 s[0]=TL s[1]=TR s[2]=BR s[3]=BL；边中点 = 相邻角中点
@@ -6598,7 +6645,7 @@ impl PSTouchApp {
         hs[8] = rot_p;
         hs[9] = skewx_p;
         hs[10] = skewy_p;
-        Some(hs)
+        hs
     }
 
     fn pick_transform_handle(&self, pos: Pos2) -> Option<u8> {
@@ -7907,17 +7954,23 @@ impl PSTouchApp {
                                         }
                                     }
                                     10 => {
-                                        // 斜X手柄（上中外）：水平位移 → 斜 X 角度。
-                                        // 斜切矩阵 x' = x + skx·y（y 向下为正），手柄在 y<0 的
-                                        // 上方——必须取反方向，手柄往右拖顶端才往右（真机反馈反了）。
-                                        // 灵敏度 0.25°/px（原 0.5 太陡，拉一点走一大截，无法精细调）。
-                                        self.sel_transform_skew_x = (self.sel_transform_skew_x - delta.x * 0.25).clamp(-60.0, 60.0);
+                                        // 斜X手柄（上中外）：手柄屏幕 x 严格 1:1 跟随手指，
+                                        // 反解角度自动处理画布缩放/选区尺寸/缩放/旋转。
+                                        let (cur_x, cur_y) = (self.sel_transform_skew_x, self.sel_transform_skew_y);
+                                        let next = Self::solve_skew_angle(cur_x, pos.x - start.x, |sk| {
+                                            self.sel_transform_handle_positions_with(sk, cur_y)
+                                                .map_or(0.0, |hs| hs[9].x)
+                                        });
+                                        self.sel_transform_skew_x = next;
                                     }
                                     11 => {
-                                        // 斜Y手柄（左中外）：垂直位移 → 斜 Y 角度。
-                                        // 斜切矩阵 y' = y + sky·x（x 向右为正），手柄在 x<0 的
-                                        // 左侧——同样取反：手柄往下拖左边才往下。
-                                        self.sel_transform_skew_y = (self.sel_transform_skew_y - delta.y * 0.25).clamp(-60.0, 60.0);
+                                        // 斜Y手柄（左中外）：手柄屏幕 y 严格 1:1 跟随手指。
+                                        let (cur_x, cur_y) = (self.sel_transform_skew_x, self.sel_transform_skew_y);
+                                        let next = Self::solve_skew_angle(cur_y, pos.y - start.y, |sk| {
+                                            self.sel_transform_handle_positions_with(cur_x, sk)
+                                                .map_or(0.0, |hs| hs[10].y)
+                                        });
+                                        self.sel_transform_skew_y = next;
                                     }
                                     1..=8 => {
                                         // 缩放手柄：角点(1,3,5,7)等比缩放，边中点(2,4,6,8)单向缩放
@@ -7955,15 +8008,33 @@ impl PSTouchApp {
                                     }
                                 }
                                 10 => {
-                                    if let Some(t) = &mut self.transform {
-                                        // 取反+降灵敏度，理由同选区变换（斜切矩阵 y 向下为正）
-                                        t.skew_x = (t.skew_x - delta.x * 0.25).clamp(-60.0, 60.0);
-                                    }
+                                    // 斜X手柄（上中外）：手柄屏幕 x 严格 1:1 跟随手指，
+                                    // 反解角度不受画布缩放/内容尺寸/缩放/旋转影响。
+                                    let start_pos = self.transform_drag.unwrap_or(pos);
+                                    let sx = pos.x - start_pos.x;
+                                    let dc = self.view_canvas.center() + self.canvas_pan;
+                                    let z = self.canvas_zoom;
+                                    let next = self.transform.as_ref().map(|t| {
+                                        let (cur_x, cur_y) = (t.skew_x, t.skew_y);
+                                        Self::solve_skew_angle(cur_x, sx, |sk| {
+                                            Self::transform_handle_positions_with(t, sk, cur_y, dc, z)[9].x
+                                        })
+                                    });
+                                    if let (Some(next), Some(t)) = (next, &mut self.transform) { t.skew_x = next; }
                                 }
                                 11 => {
-                                    if let Some(t) = &mut self.transform {
-                                        t.skew_y = (t.skew_y - delta.y * 0.25).clamp(-60.0, 60.0);
-                                    }
+                                    // 斜Y手柄（左中外）：手柄屏幕 y 严格 1:1 跟随手指。
+                                    let start_pos = self.transform_drag.unwrap_or(pos);
+                                    let sy = pos.y - start_pos.y;
+                                    let dc = self.view_canvas.center() + self.canvas_pan;
+                                    let z = self.canvas_zoom;
+                                    let next = self.transform.as_ref().map(|t| {
+                                        let (cur_x, cur_y) = (t.skew_x, t.skew_y);
+                                        Self::solve_skew_angle(cur_y, sy, |sk| {
+                                            Self::transform_handle_positions_with(t, cur_x, sk, dc, z)[10].y
+                                        })
+                                    });
+                                    if let (Some(next), Some(t)) = (next, &mut self.transform) { t.skew_y = next; }
                                 }
                                 1..=8 => {
                                     // 缩放：角点等比，边中点单向（用中心距离比）
@@ -15289,72 +15360,121 @@ mod layer_panel_toggle_tests {
     }
 }
 
-/// 斜切手柄方向与灵敏度回归（真机反馈：上/左斜切手柄方向反了且太灵敏）。
+/// 斜切手柄方向与 1:1 跟手回归（真机反馈：上/左斜切手柄跑得比手指快约 4 倍）。
 #[cfg(test)]
 mod skew_handle_tests {
     use super::*;
 
-    fn app() -> PSTouchApp {
+    fn app_with_zoom(z: f32) -> PSTouchApp {
         let mut app = PSTouchApp::new();
         app.screen = Screen::Editor;
         app.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
-        // 画布中心=原点：文档坐标==屏幕坐标
-        app.view_canvas = Rect::from_center_size(Pos2::ZERO, vec2(doc_w() as f32, doc_h() as f32));
-        app.canvas_zoom = 1.0;
+        app.view_canvas = Rect::from_center_size(
+            Pos2::ZERO, vec2(doc_w() as f32 / z, doc_h() as f32 / z),
+        );
+        app.canvas_zoom = z;
         app
     }
 
-    /// 图像变换：上中斜切手柄向右拖 → 顶端应向右移（skew_x 取负）；
-    /// 且灵敏度 0.25°/px（拖 100px ≈ 25°，不是旧版 50°）。
+    fn drag(app: &mut PSTouchApp, start: Pos2, end: Pos2) {
+        app.on_touch(7, egui::TouchPhase::Start, start, Some(0.5), 0.0);
+        app.on_touch(7, egui::TouchPhase::Move, end, Some(0.5), 0.1);
+    }
+
+    /// 图像变换：上中斜切手柄向右拖 → 手柄严格 1:1 跟手，且顶端右移（skew_x 取负）。
+    /// z=1 与 z=0.25 两种画布缩放下均不得出现数倍速偏差。
     #[test]
     fn skew_x_handle_drags_with_direction() {
-        let mut app = app();
-        app.transform_enter();
-        let hs = app.transform_handle_positions().expect("应有手柄");
-        let start = hs[9]; // 斜X（上中外）
-        app.on_touch(7, egui::TouchPhase::Start, start, Some(0.5), 0.0);
-        // 向右拖 40 屏幕像素
-        let end = Pos2::new(start.x + 40.0, start.y);
-        app.on_touch(7, egui::TouchPhase::Move, end, Some(0.5), 0.1);
-        let skew = app.transform.as_ref().unwrap().skew_x;
-        assert!(skew < 0.0, "向右拖上斜切手柄，skew_x 应为负（顶端右移），实际 {skew}");
-        assert!((skew + 10.0).abs() < 0.5, "灵敏度 0.25°/px：40px → -10°，实际 {skew}");
-        // 几何验证：顶端（y<0 的角点）相对中心右移
-        let cs = PSTouchApp::transform_corners(app.transform.as_ref().unwrap());
-        // cs[0]=TL cs[1]=TR：顶端两角 x 均应大于未变换时的对称位置
-        let top_shift = (cs[0].x + cs[1].x) * 0.5;
-        assert!(top_shift > -20.0, "顶端应右移（中心 {top_shift} 应明显大于 -hw）");
+        for z in [1.0f32, 0.25f32] {
+            let mut app = app_with_zoom(z);
+            app.transform_enter();
+            let cs0 = PSTouchApp::transform_corners(app.transform.as_ref().unwrap());
+            let top_before = (cs0[0].x + cs0[1].x) * 0.5;
+            let start = app.transform_handle_positions().expect("应有手柄")[9];
+            let end = Pos2::new(start.x + 40.0, start.y);
+            drag(&mut app, start, end);
+            let skew = app.transform.as_ref().unwrap().skew_x;
+            assert!(skew < 0.0, "向右拖上斜切手柄，skew_x 应为负（顶端右移），实际 {skew}");
+            let after = app.transform_handle_positions().unwrap()[9];
+            assert!((after.x - end.x).abs() < 1.0,
+                "z={z}：手柄应 1:1 跟手到 {:.1}，实际 {:.1}（skew={skew}）", end.x, after.x);
+            let cs = PSTouchApp::transform_corners(app.transform.as_ref().unwrap());
+            assert!((cs[0].x + cs[1].x) * 0.5 > top_before, "顶端应右移");
+        }
     }
 
-    /// 图像变换：左中斜切手柄向下拖 → 左边应向下移（skew_y 取负）。
+    /// 图像变换：左中斜切手柄向下拖 → 手柄 1:1 跟手，左边下移（skew_y 取负）。
     #[test]
     fn skew_y_handle_drags_with_direction() {
-        let mut app = app();
-        app.transform_enter();
-        let hs = app.transform_handle_positions().expect("应有手柄");
-        let start = hs[10]; // 斜Y（左中外）
-        app.on_touch(7, egui::TouchPhase::Start, start, Some(0.5), 0.0);
-        let end = Pos2::new(start.x, start.y + 40.0);
-        app.on_touch(7, egui::TouchPhase::Move, end, Some(0.5), 0.1);
-        let skew = app.transform.as_ref().unwrap().skew_y;
-        assert!(skew < 0.0, "向下拖左斜切手柄，skew_y 应为负（左边下移），实际 {skew}");
+        for z in [1.0f32, 0.25f32] {
+            let mut app = app_with_zoom(z);
+            app.transform_enter();
+            let start = app.transform_handle_positions().expect("应有手柄")[10];
+            let end = Pos2::new(start.x, start.y + 40.0);
+            drag(&mut app, start, end);
+            let skew = app.transform.as_ref().unwrap().skew_y;
+            assert!(skew < 0.0, "向下拖左斜切手柄，skew_y 应为负（左边下移），实际 {skew}");
+            let after = app.transform_handle_positions().unwrap()[10];
+            assert!((after.y - end.y).abs() < 1.0,
+                "z={z}：手柄应 1:1 跟手到 {:.1}，实际 {:.1}（skew={skew}）", end.y, after.y);
+        }
     }
 
-    /// 选区变换：同样语义（两条路径一致）。
+    /// 选区变换：上/左斜切手柄同样 1:1 跟手（不再随画布缩放放大数倍）。
     #[test]
     fn sel_transform_skew_same_direction() {
-        let mut app = app();
-        // 造一个选区
+        for z in [1.0f32, 0.25f32] {
+            let mut app = app_with_zoom(z);
+            let (w, h) = (doc_w(), doc_h());
+            app.selection = Some(vec![255u8; w * h]);
+            app.begin_sel_transform();
+            assert!(app.sel_transform_buf.is_some());
+            let start = app.sel_transform_handle_positions().expect("应有手柄")[9];
+            let end = Pos2::new(start.x + 40.0, start.y);
+            drag(&mut app, start, end);
+            assert!(app.sel_transform_skew_x < 0.0, "选区变换向右拖应为负，实际 {}", app.sel_transform_skew_x);
+            let after = app.sel_transform_handle_positions().unwrap()[9];
+            assert!((after.x - end.x).abs() < 1.0,
+                "z={z}：选区斜X手柄应 1:1 跟手到 {:.1}，实际 {:.1}", end.x, after.x);
+
+            let mut app = app_with_zoom(z);
+            app.selection = Some(vec![255u8; w * h]);
+            app.begin_sel_transform();
+            let start = app.sel_transform_handle_positions().expect("应有手柄")[10];
+            let end = Pos2::new(start.x, start.y + 40.0);
+            drag(&mut app, start, end);
+            assert!(app.sel_transform_skew_y < 0.0, "选区变换向下拖应为负，实际 {}", app.sel_transform_skew_y);
+            let after = app.sel_transform_handle_positions().unwrap()[10];
+            assert!((after.y - end.y).abs() < 1.0,
+                "z={z}：选区斜Y手柄应 1:1 跟手到 {:.1}，实际 {:.1}", end.y, after.y);
+        }
+    }
+
+    /// 已旋转+缩放后再斜切：两种变换的手柄仍须 1:1 跟手（导数随姿态变化）。
+    #[test]
+    fn skew_handle_follows_finger_after_rotate_and_scale() {
+        let mut app = app_with_zoom(0.25);
+        app.transform_enter();
+        if let Some(t) = &mut app.transform { t.rotation = 20.0; t.scale = 1.3; }
+        let start = app.transform_handle_positions().unwrap()[9];
+        let end = Pos2::new(start.x + 30.0, start.y);
+        drag(&mut app, start, end);
+        let after = app.transform_handle_positions().unwrap()[9];
+        assert!((after.x - end.x).abs() < 1.0,
+            "图像变换旋转缩放后斜X手柄应 1:1 跟手，实际 {:.1} vs {:.1}", after.x, end.x);
+
+        let mut app = app_with_zoom(0.25);
         let (w, h) = (doc_w(), doc_h());
-        let sel = vec![255u8; w * h];
-        app.selection = Some(sel);
+        app.selection = Some(vec![255u8; w * h]);
         app.begin_sel_transform();
-        assert!(app.sel_transform_buf.is_some());
-        let hs = app.sel_transform_handle_positions().expect("应有手柄");
-        let start = hs[9];
-        app.on_touch(7, egui::TouchPhase::Start, start, Some(0.5), 0.0);
-        app.on_touch(7, egui::TouchPhase::Move, Pos2::new(start.x + 40.0, start.y), Some(0.5), 0.1);
-        assert!(app.sel_transform_skew_x < 0.0, "选区变换向右拖应为负，实际 {}", app.sel_transform_skew_x);
+        app.sel_transform_rotation = 20.0;
+        app.sel_transform_scale = 1.3;
+        let start = app.sel_transform_handle_positions().unwrap()[10];
+        let end = Pos2::new(start.x, start.y + 30.0);
+        drag(&mut app, start, end);
+        let after = app.sel_transform_handle_positions().unwrap()[10];
+        assert!((after.y - end.y).abs() < 1.0,
+            "选区变换旋转缩放后斜Y手柄应 1:1 跟手，实际 {:.1} vs {:.1}", after.y, end.y);
     }
 }
 
