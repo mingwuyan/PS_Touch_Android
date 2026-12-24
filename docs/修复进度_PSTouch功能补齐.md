@@ -1049,3 +1049,13 @@
   - **几何 / 变换 / 扭曲 / 操控变形**：`transform_enter`、`warp_enter`、`warp_apply`、`puppet_split_active_layer` 改为按 `sel/255` 取出内容、图层保留 `(1 - sel/255)`；新增 `alpha_add_rgba()` 互补拆分加性合成，用于 `warp_apply` 与 `transform_finish`，避免半透明选区无位移贴回时 source-over 造成 alpha 衰减；
   - **已确认灰度正确、无需改动**：`sel_apply`（ADD=max、REMOVE=乘 1-n/255）、`sel_invert`、`sel_feather`、`enter_quick_mask`/`exit_quick_mask`、`op_extract`、`op_fill`、`op_copy_cut`、`op_selection_layer`、`apply_gradient`、`apply_pixel_map_ext`、`apply_pixel_blend`、`replace_color_ext`、`draw_disc`、`clone_stamp`、`rasterize_layer`、PSDX 选区读写、以及各内容包围盒/裁切（对齐原版 `getColorBoundsRect`/`hasSelectionAtPoint` 的非零判定）；
   - 新增 `selection_alpha_tests` 5 项回归测试（选择像素灰度保真、清除/复制合并按比例、蚂蚁线 50% 阈值、变换/操控变形按比例取出、扭曲无位移还原），5/5 通过。
+- **智能抠图对齐相片大师软边与「直接出抠图结果」流程**：
+  用户对比实测发现原版相片大师边界柔和、有半透明过渡，而当前版本边缘生硬、带实心背景杂色，且先铺红色遮罩、点确定才出结果。反编译 `libclair.so` 与 `cutoutpanel/m.java` 找到根因：
+  - 原版 `ClairAIDetectHelper` → `ClairObject_Apply__SWIG_2` 调 `CLAIR::SalientObjSeg::ResizeByGuidedFeather`，把 513×513 粗 mask 用原图 RGB 做**引导滤波上采样羽化**，输出 `ALPHA_8` 单通道软 mask，交给 `CLCutOutWithStrokeFilter` 直接作为图层 alpha 渲染（背景透明），所以进入即看到抠图结果、边缘柔和；
+  - 当前实现把粗 mask 烘焙成 0/128/255 三值 trimap，`expand_and_refine()` 又把 CLAIR 精细 alpha 重新量化回三值，最致命的是 `smart_sel_apply()` 直接把 trimap 当 alpha 传给 `decontaminate_rgba`，完全绕过软 alpha，导致边缘变成实心色块与彩色杂边。红色遮罩只是 UI 覆盖层，**并不修改原始图层像素**（只有点「确定」才写入一次且有撤销快照），但三值化流程使结果本身失真。
+  修复方案（用用户提供的原图 + QEMU 跑原版 `SalientObjSeg.tflite` + Rust 实测输出与相片大师对比验证）：
+  - `segment_salient()` 输出由最近邻 0/255 改为双线性 0..255 粗 mask；
+  - `pstouch_smart_select.rs` 新增 O(n) 可分离盒式滤波 `box_filter`、彩色引导滤波 `guided_filter_alpha`、原版等价软边管线 `salient_soft_alpha`（r=8, eps=0.01）、软边笔刷 `stroke_soft_alpha` 与 `refine_soft_alpha`；
+  - `pstouch.rs` 全程以 0..255 软 alpha 流转（自动选区 → 软边加减 → 引导滤波 → 局部背景色去污染），彻底移除三值 trimap 烘焙；`decontaminate_rgba` 保留原色阈值收紧至 254；
+  - 预览改为「取代 doc_tex」的完整合成 RGBA（当前层用软 alpha 去污染结果替换，其余可见层照常合成），进入即显示抠图后的样子，与「确定」落盘结果完全一致，未确定前不改原始图层数据，放大镜同步显示预览；
+  - 用原图实测：Rust 输出软边像素 40,878（2.49%），与相片大师 4.13% 同量级，人物发髻/衣领边缘平滑无浅色光晕、无彩色杂边；新增 `guided_filter_keeps_soft_edge`、`stroke_soft_alpha_no_binarization` 测试，`pstouch` 相关 145/145 通过。
