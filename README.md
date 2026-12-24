@@ -88,7 +88,7 @@ cargo test -p tracedraw --lib
 | 选框 | 矩形、椭圆、套索、多边形 |
 
 - **AI 消除**：涂抹 / 橡皮 / 点选三种方式，10× 放大镜跟随手指，512×512 重叠分块 + 羽化本地推理，双指缩放不留下误涂抹。
-- **智能抠图**：对齐原版 `CLAIR::SalientObjSeg::ResizeByGuidedFeather`——进入即对当前活动图层分割（SalientObjSeg 513×513 双线性上采样）并以原图 RGB 引导滤波羽化出 0..255 软 alpha，**直接显示抠图后的样子**（无红色遮罩中转），画笔/橡皮软边微调 + 局部背景色去污染，全程保持软边；「确定」才写入图层且可撤销。
+- **智能抠图**：全链路直调反编译原版库——`SalientObjSeg.tflite` 513×513 原始输出 → `libclair.so` 的 `ApplyCvResize_8u` + `RemoveSmallRegion(h,w)` + `ApplyCvDilate_8u(3)` + `ApplyCvBlur_8u(3)` + `ResizeByGuidedFeather(16, 0.90, 2)` 直接得到 0..255 软 alpha，**进入即显示抠图结果**（无红色遮罩中转）；点「调节」才进入二级界面，叠加原版红色半透明蒙版，画笔/橡皮走原版 `CUIAthena_beginStroke / addStrokePoint / endStroke / getMask / undo` 按颜色自动推进前景/背景；「确定」才写入图层且可撤销。
 
 ### 选区、调整、滤镜与更多
 
@@ -117,7 +117,7 @@ cargo test -p tracedraw --lib
 | `apps/tracedraw/src/pstouch.rs` | 手机端 UI、工具与手势状态机、选区/图层/调整/滤镜/操控变形 |
 | `apps/tracedraw/src/pstouch_inpaint.rs` | AI 消除 TFLite 推理、512 分块与羽化 |
 | `apps/tracedraw/src/pstouch_point_select.rs` | AI 消除点选算法（LineMaskSelector 移植 + 外扩） |
-| `apps/tracedraw/src/pstouch_smart_select.rs` | 智能抠图：SalientObjSeg 分割、trimap、CLAIR/Athena 精修与去污染 |
+| `apps/tracedraw/src/pstouch_smart_select.rs` | 智能抠图：SalientObjSeg + libclair.so 原版引导羽化、Athena GrabCut 笔画调节桥接 |
 | `apps/tracedraw/src/pstouch_puppet.rs` | 操控变形：轮廓贴合网格、ARAP、带状 Cholesky |
 | `apps/tracedraw/src/pstouch_io.rs` | 图片 / PSD / PSDX 导入导出与图库文档管理 |
 | `apps/tracedraw/src/icon_map.rs`、`touch_modifiers.rs` | PS Touch 图标映射与触摸修饰状态 |

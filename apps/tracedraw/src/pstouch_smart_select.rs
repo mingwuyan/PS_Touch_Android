@@ -2,11 +2,14 @@
 //!
 //! 1. 自动选区：`SalientObjSeg.tflite`（APK 内置 8.87MB，20 字节私有头后为标准 TFLite），
 //!    输入 [1,513,513,3] FLOAT32 = RGB/127.5-1，输出 [1,513,513,1] INT32 = 0/1 显著目标。
-//! 2. 手动微调：trimap 三值（0 背景 / 128 未知 / 255 前景）；
-//!    笔刷软边公式照搬 `libCommon.so` 的 `Common::StrokeHelper::ApplyPoint`
-//!    （solid = radius * sharpness，过渡按 255*(d-radius)/(radius*(sharpness-1))）。
-//! 3. 确认精修：直接 dlopen `libclair.so`，调用原版
-//!    `CLAIR::OptimizeTrimap` + `CLAIR::GlobalMatting`（颜色/边缘感知的 alpha matting）。
+//! 2. 原版引导羽化：直接 dlopen `libclair.so`，按反编译原版链调用
+//!    `ApplyCvResize_8u` → `SalientObjSeg::RemoveSmallRegion(h,w)` →
+//!    `ApplyCvDilate_8u(3)` → `ApplyCvBlur_8u(3)` →
+//!    `SalientObjSeg::ResizeByGuidedFeather(16, 0.90, 2)`，直接输出 0..255 软 alpha。
+//! 3. 手动「调节」：dlopen `libUIAthena.so` / `libathena.so` 的原版
+//!    `CUIAthena_beginStroke / addStrokePoint / endStroke / getMask / undo / clearStrokeHistory`，
+//!    按颜色相似度自动推进前景/背景。
+//! 4. 文件下半部分的 Rust 近似 trimap / 引导滤波函数为保留的参考实现，运行时不再调用。
 //!
 //! 运行时按需加载，桌面编译不依赖这些 arm64 原生库；缺失时返回可读错误。
 
