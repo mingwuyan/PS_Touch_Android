@@ -159,7 +159,7 @@ public class TraceDrawActivity extends NativeActivity {
         }
         // 首次启动把 AI 消除与智能抠图模型从 assets 解到私有 files 目录，Rust 侧按路径加载；
         // 已有文件则跳过，避免每次启动重复复制。
-        for (String model : new String[]{"inpaint.tflite", "SalientObjSeg.tflite"}) {
+        for (String model : new String[]{"inpaint.clalite", "SalientObjSeg.tflite"}) {
             java.io.File dst = new java.io.File(getFilesDir(), model);
             if (!dst.exists()) {
                 try (java.io.InputStream in = getAssets().open(model);

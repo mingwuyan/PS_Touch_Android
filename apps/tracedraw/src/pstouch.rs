@@ -19,6 +19,7 @@ use eframe::egui;
 use egui::{vec2, Color32, Pos2, Rect, Ui, Vec2};
 
 use super::pstouch_io::{self, ExportFormat};
+use crate::pstouch_liquify::{self as liquify, LiquifyMode, LiquifyStroke};
 use crate::pstouch_puppet as puppet;
 
 /// 内嵌中文字体（Noto Sans CJK SC 子集，含常用汉字与符号）
@@ -485,6 +486,45 @@ enum Gesture {
     PuppetPin { id: u64 },
 }
 
+/// 工作模式下第一指可能改动的标量参数快照（不含大缓冲，克隆极轻）
+#[derive(Clone)]
+struct ModeSnapshot {
+    transform_params: Option<(f32, f32, f32, f32, f32, f32, Option<[Pos2; 4]>)>,
+    sel_transform: (f32, f32, f32, f32, f32, f32),
+    warp_pts: [[Pos2; 4]; 4],
+    replace_src: Option<[u8; 3]>,
+    grad_drag: Option<Pos2>,
+    fade_drag: Option<Pos2>,
+    clone_src: Option<Pos2>,
+    flare_pick: bool,
+    color_picking: bool,
+}
+
+/// 本指事务（对齐 Android Ink API 的湿笔画/干笔画模型）：
+/// Start 只建立即时预览并留快照，End 才提交到图层/历史；第二指落下直接丢弃预览并恢复快照，
+/// 绝不触碰撤销栈，因此不会误撤上一次的老痕迹。
+#[derive(Clone)]
+enum TouchTxn {
+    /// 画笔 / 快速蒙版：临时笔画在 self.current，丢弃即清空
+    Brush,
+    /// 魔棒：按下前完整快照（Start 只出选区预览不记撤销，抬指才提交）
+    MagicWand { before: DocSnapshot },
+    /// 快速选择 / 画笔选择 / 选框 / 套索 / 多边形：按下前选区与轨迹长度
+    Selection { sel_before: Option<Vec<u8>>, quick_len: usize, poly_len: usize },
+    /// AI 消除：按下前笔画数、点选区域数、套索掩码、仿制源
+    AiErase { strokes_len: usize, point_regions: usize, lasso_mask: Vec<u8>, clone_src: Option<Pos2> },
+    /// 液化：按下前笔画长度与位移场/预览缓冲（双指落下时整笔回滚，零痕迹）
+    Liquify { strokes_len: usize, field: Vec<f32>, buf: Vec<u8> },
+    /// 智能抠图 Athena 调节：按下前 trimap 与笔画栈长度
+    SmartSel { trimap: Vec<u8>, adjust_undo_len: usize, strokes_len: usize },
+    /// 工作方式：按下前参数快照
+    Mode(Box<ModeSnapshot>),
+    /// 仿制图章设置源点
+    CloneSrc { before: Option<Pos2> },
+    /// 尚未落笔 / 锁定态
+    None,
+}
+
 /// 顶栏功能按钮
 struct TopBtn {
     name: &'static str,
@@ -540,7 +580,7 @@ struct MainTool {
 const MAIN_TOOLS: &[MainTool] = &[
     MainTool {
         name: "仿制图章工具", glyph: "♟", icon: "CloneStamp",
-        sub: &[("图章", "♟"), ("模糊", "◔"), ("涂抹", "☝"), ("AI消除", "✦")],
+        sub: &[("图章", "♟"), ("模糊", "◔"), ("涂抹", "☝"), ("AI消除", "✦"), ("液化", "液")],
     },
     MainTool {
         name: "画笔工具", glyph: "✒", icon: "Brush",
@@ -560,6 +600,7 @@ const MAIN_TOOLS: &[MainTool] = &[
 fn sub_icon(name: &str) -> &'static str {
     match name {
         "图章" => "CloneStamp", "模糊" => "Blur", "涂抹" => "Smudge", "AI消除" => "SelectionQuick",
+        "液化" => "WarpIcon",
         "画笔" => "Brush", "fx画笔" => "EffectBrush", "喷雾" => "Spray", "铅笔" => "Pencil", "橡皮擦" => "Eraser",
         "魔棒" => "MagicWand", "快速选择" => "SelectionQuick", "画笔选择" => "SelectionBrush", "智能抠图" => "SelectionQuick",
         "矩形" => "SelectionRect", "椭圆" => "SelectionCircle", "套索" => "SelectionLasso", "多边形" => "SelectionPolyLasso",
@@ -571,8 +612,9 @@ fn sub_icon(name: &str) -> &'static str {
 /// 快速选择与魔棒各自记忆）
 fn tool_params(main_tool: usize, sub: usize) -> &'static [(&'static str, &'static str)] {
     match (main_tool, sub) {
-        // AI 消除 / 智能抠图各有独立的底部控件条，不显示常规参数格
+        // AI 消除 / 液化 / 智能抠图各有独立的底部控件条，不显示常规参数格
         (0, 3) => &[],
+        (0, 4) => &[],
         (2, 4) => &[],
         (0, _) => &[("画笔", "✒"), ("源", "◉")],
         (1, _) => &[("画笔", "✒"), ("颜色", "●")],
@@ -581,6 +623,8 @@ fn tool_params(main_tool: usize, sub: usize) -> &'static [(&'static str, &'stati
         (2, 0) => &[("模式", "▢"), ("容差", "30"), ("连续", "✔")],
         // 快速选择（PD 引擎）：容差可调（设置弹层滑杆），加选/减选共用模式格
         (2, 1) => &[("画笔", "✒"), ("模式", "▢"), ("容差", "15"), ("连续", "✔")],
+        // 画笔选择：专用笔刷大小 + 模式（容差/连续对纯手绘扩选无意义）
+        (2, 2) => &[("画笔", "✒"), ("模式", "▢")],
         (2, _) => &[("模式", "▢"), ("容差", "30"), ("连续", "✔")],
         _ => &[("模式", "▢"), ("羽化", "☁")],
     }
@@ -709,6 +753,16 @@ struct PuppetPinHistory {
     selected: Option<usize>,
 }
 
+type AiEraseSlot = std::sync::Arc<std::sync::Mutex<Option<Result<Vec<u8>, String>>>>;
+
+/// AI 消除预览：原版 libclair.so 后台推理，出结果后显示预览，点「应用」才落盘
+struct AiErasePreview {
+    mask: Vec<u8>,
+    from_sel: bool,
+    result: Option<Vec<u8>>,
+    job: AiEraseSlot,
+}
+
 /// PS Touch 风格应用状态
 pub struct PSTouchApp {
     /// 当前屏幕：图库 / 编辑器
@@ -788,6 +842,8 @@ pub struct PSTouchApp {
     color_open: bool,
     /// 用户覆盖的笔刷大小（0=用工具默认半径）
     brush_size: f32,
+    /// 快速选择专用笔刷大小（与画笔工具隔离，控制涂鸦采样密度与选择外延）
+    quick_brush_size: f32,
     /// 用户覆盖的笔刷不透明度（1=不透明）
     brush_alpha: f32,
     /// 手写笔开关（ttstylussettings：Controls Size / Controls Opacity）
@@ -875,6 +931,8 @@ pub struct PSTouchApp {
     gesture: Gesture,
     /// 多指操作锁定（全部抬起前不触发工具）
     multi_lock: bool,
+    /// 本指事务：Start 建预览、End 提交、双指落下丢弃预览并恢复快照
+    touch_txn: Option<TouchTxn>,
     /// 正在画的笔迹
     current: Option<Stroke>,
     /// 笔迹平滑缓冲与上次采样状态
@@ -909,6 +967,12 @@ pub struct PSTouchApp {
     /// 选区叠加纹理（蚂蚁线 + 半透明蒙版）
     sel_tex: Option<egui::TextureHandle>,
     sel_tex_dirty: bool,
+    /// 选区叠加纹理 RGBA 复用缓冲（避免每帧分配整图内存）
+    sel_tex_rgba: Vec<u8>,
+    /// 画笔选择上一个落点（文档坐标），用于快速滑动时沿路径插值补圆，防止断线
+    sel_brush_last: Option<Pos2>,
+    /// 画笔选择专用笔刷半径（文档像素，与画笔工具/快速选择隔离）
+    sel_brush_size: f32,
     /// 二级弹层（羽化/调整边缘）实时预览用的临时选区掩码；Some 时覆盖 selection 显示
     sel_preview_mask: Option<Vec<u8>>,
     /// 快速蒙版红色叠加纹理
@@ -958,6 +1022,11 @@ pub struct PSTouchApp {
     show_pointer: bool,
     /// 指针位置（文档坐标，中心为原点）
     pointer_pos: Option<Pos2>,
+    /// 最近一次屏幕坐标指针位置（由 raw_input_hook 维护，供弹窗点外关闭防同按钮重开判定）
+    last_screen_pos: Pos2,
+    /// 因「点在弹窗外」于按下时收起的弹层：(弹层, 按下屏幕坐标, 剩余有效帧数)。
+    /// 若这次按压随后在同一开关按钮位置松开，toggle 触发 open_popup 时据此忽略重开。
+    popup_outside_dismissed: Vec<(Popup, Pos2, u8)>,
     /// 填充&描边参数窗口
     fill_stroke_open: bool,
     /// 填充&描边独立颜色（不依赖当前落笔工具，选区工具下也能用）
@@ -1164,12 +1233,38 @@ pub struct PSTouchApp {
     ai_point_select_mode: bool,
     /// 主按钮是否显示「点选」标签（进入过点选后，点橡皮使其变灰，再点恢复选中）
     ai_point_select_armed: bool,
+    /// AI 消除圈选模式：拖框圈出范围 → 原版 ClairObject 抠出带羽化软边的前景 → 消除掩码
+    ai_lasso_select_mode: bool,
+    ai_lasso_path: Vec<Pos2>,
+    ai_lasso_mask: Vec<u8>,
+    /// 从选区直接发起 AI 消除时，锁定本次使用的掩码（普通消除为 None）
+    ai_erase_sel_mask: Option<Vec<u8>>,
+    ai_lasso_busy: bool,
+    ai_lasso_job: Option<std::sync::Arc<std::sync::Mutex<Option<Result<(usize, usize, usize, usize, Vec<u8>), String>>>>>,
     /// AI 消除笔刷半径（文档像素）
     ai_erase_size: f32,
-    /// AI 消除后台推理进行中
+    /// AI 消除后台推理尚未完成
     ai_erase_busy: bool,
-    /// AI 消除后台推理结果槽（每帧由 poll_ai_erase 取回）
-    ai_erase_job: Option<std::sync::Arc<std::sync::Mutex<Option<Result<Vec<u8>, String>>>>>,
+    /// AI 消除预览状态（Some 即表示有预览可应用）
+    ai_erase_preview: Option<AiErasePreview>,
+    ai_erase_preview_tex: Option<egui::TextureHandle>,
+    ai_erase_preview_tex_dirty: bool,
+    /// 液化（独立工具：仿制图章组 → 液化，向前变形 / 瘦脸瘦身）：笔触模式（推 / 膨胀 / 收缩）
+    ai_liquify_kind: LiquifyMode,
+    /// 液化画笔半径（文档像素）与力度倍率
+    ai_liquify_radius: f32,
+    ai_liquify_strength: f32,
+    /// 液化笔画（文档中心原点坐标）与预览缓冲（基准图 + 位移场 + 结果）
+    ai_liquify_strokes: Vec<LiquifyStroke>,
+    ai_liquify_before: Option<DocSnapshot>,
+    /// 进入液化时锁定的活动图层：变形只作用于这一层，提交也写回这一层
+    ai_liquify_layer: usize,
+    ai_liquify_base: Vec<u8>,
+    ai_liquify_buf: Vec<u8>,
+    ai_liquify_field: Vec<f32>,
+    ai_liquify_active: bool,
+    ai_liquify_tex: Option<egui::TextureHandle>,
+    ai_liquify_tex_dirty: bool,
     /// 智能抠图（魔棒组 → 智能抠图）：0..255 软 alpha（libclair.so 原版引导羽化输出）
     smart_sel_trimap: Vec<u8>,
     smart_sel_auto: Vec<u8>,
@@ -1307,6 +1402,7 @@ impl PSTouchApp {
             touches: BTreeMap::new(),
             gesture: Gesture::Idle,
             multi_lock: false,
+            touch_txn: None,
             current: None,
             stroke_samples: [Pos2::ZERO; SMOOTH_WINDOW],
             stroke_n: 0,
@@ -1326,6 +1422,9 @@ impl PSTouchApp {
             doc_dirty: true,
             sel_tex: None,
             sel_tex_dirty: true,
+            sel_tex_rgba: Vec::new(),
+            sel_brush_last: None,
+            sel_brush_size: 20.0,
             sel_preview_mask: None,
             mask_tex: None,
             mask_tex_dirty: true,
@@ -1341,6 +1440,7 @@ impl PSTouchApp {
             sel_mode: SEL_MODE_NEW,
             wand_tolerance: WAND_TOLERANCE_DEFAULT,
             quick_tolerance: 15.0,
+            quick_brush_size: 12.0,
             wand_continuous: true,   // TTMagicWandTool.iContinuous = true
             wand_antialias: true,    // TTMagicWandTool.iAntiAlias = true
             wand_live: false,        // TTMagicWandTool.iLive = false
@@ -1353,6 +1453,8 @@ impl PSTouchApp {
             sel_before: None,
             show_pointer: false,
             pointer_pos: None,
+            last_screen_pos: Pos2::ZERO,
+            popup_outside_dismissed: Vec::new(),
             fill_stroke_open: false,
             fill_stroke_color: Color32::from_rgb(32, 34, 40),
             stroke_width: 2.0,
@@ -1464,9 +1566,29 @@ impl PSTouchApp {
             ai_point_selector: crate::pstouch_point_select::LineMaskSelector::default(),
             ai_point_select_mode: false,
             ai_point_select_armed: false,
-            ai_erase_size: 36.0,
+            ai_lasso_select_mode: false,
+            ai_lasso_path: Vec::new(),
+            ai_lasso_mask: Vec::new(),
+            ai_erase_sel_mask: None,
+            ai_lasso_busy: false,
+            ai_lasso_job: None,
+            ai_erase_size: 20.0,
             ai_erase_busy: false,
-            ai_erase_job: None,
+            ai_erase_preview: None,
+            ai_erase_preview_tex: None,
+            ai_erase_preview_tex_dirty: false,
+            ai_liquify_kind: LiquifyMode::Push,
+            ai_liquify_radius: 60.0,
+            ai_liquify_strength: 0.20,
+            ai_liquify_strokes: Vec::new(),
+            ai_liquify_before: None,
+            ai_liquify_layer: 0,
+            ai_liquify_base: Vec::new(),
+            ai_liquify_buf: Vec::new(),
+            ai_liquify_field: Vec::new(),
+            ai_liquify_active: false,
+            ai_liquify_tex: None,
+            ai_liquify_tex_dirty: false,
             smart_sel_trimap: Vec::new(),
             smart_sel_auto: Vec::new(),
             smart_sel_strokes: Vec::new(),
@@ -1765,6 +1887,7 @@ impl PSTouchApp {
         self.sel_size_open = false;
         self.sel_preview_mask = None;
         self.sel_tex_dirty = true;
+        self.sel_brush_last = None;
         self.open_panel = None;
         self.layer_info_open = false;
         self.add_layer_open = false;
@@ -1790,6 +1913,7 @@ impl PSTouchApp {
     /// 对齐 TTBasePanelModule.forceCloseChildren：结束编辑态时收起所有面板栈弹层，
     /// 工作模式按取消/应用收口（含选区变换，此前漏清导致选区变换被带到下一张图）
     fn force_close_children(&mut self) {
+        self.touch_txn = None;
         self.grad_drag = None;
         self.fade_drag = None;
         if self.warp_active { self.warp_apply(); }
@@ -1800,11 +1924,18 @@ impl PSTouchApp {
         self.ai_point_selector.clear();
         self.ai_point_select_mode = false;
         self.ai_point_select_armed = false;
+        self.ai_lasso_select_mode = false;
+        self.ai_lasso_path.clear();
+        self.ai_lasso_mask.clear();
+        self.ai_erase_sel_mask = None;
         self.ai_mask_cache.clear();
         self.ai_mask_tex = None;
         self.ai_mask_tex_dirty = true;
         self.ai_erase_focus = None;
-        self.ai_erase_job = None;
+        self.ai_erase_preview = None;
+        self.ai_erase_preview_tex = None;
+        self.ai_erase_preview_tex_dirty = false;
+        self.liquify_clear_state();
         self.ai_erase_busy = false;
         self.clear_smart_sel_state();
         self.dismiss_all_children();
@@ -1887,11 +2018,18 @@ impl PSTouchApp {
         self.ai_point_selector.clear();
         self.ai_point_select_mode = false;
         self.ai_point_select_armed = false;
+        self.ai_lasso_select_mode = false;
+        self.ai_lasso_path.clear();
+        self.ai_lasso_mask.clear();
+        self.ai_erase_sel_mask = None;
         self.ai_mask_cache.clear();
         self.ai_mask_tex = None;
         self.ai_mask_tex_dirty = true;
         self.ai_erase_focus = None;
-        self.ai_erase_job = None;
+        self.ai_erase_preview = None;
+        self.ai_erase_preview_tex = None;
+        self.ai_erase_preview_tex_dirty = false;
+        self.liquify_clear_state();
         self.ai_erase_busy = false;
         self.clear_smart_sel_state();
         self.stroke_clone_off = None;
@@ -1974,7 +2112,11 @@ impl PSTouchApp {
         }
         // AI 推理中先不打断
         if self.ai_erase_busy {
-            self.say("AI 消除处理中，请稍候");
+            return;
+        }
+        // 双方案预览已就绪：返回键先取消预览，不落盘
+        if self.ai_erase_preview.is_some() {
+            self.ai_erase_preview_cancel();
             return;
         }
         if self.smart_sel_busy {
@@ -2009,6 +2151,7 @@ impl PSTouchApp {
             || self.control_extra_open
             || !self.ai_erase_strokes.is_empty()
             || self.ai_point_selector.region_count() > 0
+            || self.ai_liquify_active
             || (self.main_tool == 2 && self.sub_per_tool[2] == 3);
         if has_mode {
             self.leave_working_modes();
@@ -2026,9 +2169,14 @@ impl PSTouchApp {
             self.adjust_preview_dirty = false;
             self.ai_erase_strokes.clear();
             self.ai_point_selector.clear();
+            self.ai_lasso_select_mode = false;
+            self.ai_lasso_path.clear();
+            self.ai_lasso_mask.clear();
             self.ai_mask_tex_dirty = true;
             self.ai_erase_focus = None;
+            self.liquify_clear_state();
             self.clear_smart_sel_state();
+            if self.liquify_tool_active() { self.sub_per_tool[0] = 0; }
             if self.main_tool == 2 && self.sub_per_tool[2] == 3 { self.sub_per_tool[2] = 0; }
             return;
         }
@@ -3141,6 +3289,29 @@ impl PSTouchApp {
         self.push_undo("反选", before);
     }
 
+    /// 选区单像素扩/缩：点一下向外扩大 1px（grow=true）或向内缩小 1px（grow=false），
+    /// 采用半径 1 的十字结构元，记一步撤销。
+    fn sel_grow_shrink_1px(&mut self, grow: bool) {
+        let Some(sel) = self.selection.clone() else {
+            self.say("请先建立选区");
+            return;
+        };
+        if !sel.iter().any(|&v| v > 0) {
+            self.say("当前选区为空");
+            return;
+        }
+        let before = self.capture();
+        let (w, h) = (doc_w(), doc_h());
+        let out = if grow {
+            crate::pstouch_point_select::dilate_alpha_circle(&sel, w, h, 1)
+        } else {
+            crate::pstouch_point_select::erode_alpha_circle(&sel, w, h, 1)
+        };
+        self.selection = Some(out);
+        self.sel_tex_dirty = true;
+        self.push_undo(if grow { "扩大选区" } else { "缩小选区" }, before);
+    }
+
     /// 羽化：对选区掩码做可分离盒式模糊（对齐 TTFeatherSelectionProcessor）
     fn sel_feather(&mut self, radius: f32) {
         let r = radius.round().max(0.0) as usize;
@@ -3271,11 +3442,26 @@ impl PSTouchApp {
                 }
                 if keep {
                     let i = y as usize * doc_w() + x as usize;
-                    sel[i] = 255;
+                    // 画笔选择必须遵守当前选区模式：加选写 255，减选清 0，替换由落笔时清空
+                    sel[i] = if self.sel_mode == SEL_MODE_REMOVE { 0 } else { 255 };
                 }
             }
         }
         self.sel_tex_dirty = true;
+    }
+
+    /// 画笔选择连续笔画：在相邻两个触摸点之间按半径 1/4 步长插值补圆。
+    /// 手滑得快时两个 Move 事件间距可能远大于笔刷直径，只画当前点会断线；
+    /// 补圆后轨迹连续，且不需要刻意慢滑。
+    fn sel_brush_stroke(&mut self, from: Pos2, to: Pos2, radius: f32, quick: bool) {
+        let r = radius.max(2.0);
+        let step = (r * 0.25).max(1.0);
+        let n = (from.distance(to) / step).ceil().max(1.0) as usize;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let p = Pos2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            self.sel_brush_paint(p, radius, quick);
+        }
     }
 
     /// 快速选择松手（**核心算法直接移植 PhotoDemon pdFloodFill 成熟引擎** + PS Touch
@@ -3327,24 +3513,25 @@ impl PSTouchApp {
         } else {
             full
         };
-        let brush = if self.brush_size > 0.0 { self.brush_size } else { 12.0 };
+        // 快速选择专用笔刷大小（不与画笔工具共用，避免画过粗笔刷后选择外延失控）
+        let brush = self.quick_brush_size.clamp(4.0, 120.0);
         let to_small = |px: f32, py: f32| -> (usize, usize) {
             (
                 ((px * factor) as usize).clamp(0, rw - 1),
                 ((py * factor) as usize).clamp(0, rh - 1),
             )
         };
-        // 种子点：**只用本笔涂鸦**——沿路径每隔约半支笔刷取一个。
-        // 此前复刻 QSBrushHits 跨笔累积种子：划的地方越多历史种子越多，之后每
-        // 轻点一下都从所有历史种子各自泛洪再取并集 → 选区"扩到扩不了为止"
-        // （真机反馈：前几下准、越划越失控）。加选的正确近似 = 本笔泛洪结果
-        // 与已有选区做**掩码并集**（sel_apply ADD），种子不需要跨笔累积。
+        // 种子点：**只用本笔涂鸦**——沿路径每隔约 1/4 支笔刷取一个，
+        // 调大笔刷后种子更密，零散色块各自有种子泛洪，复杂区域也能一次选全。
+        // 加选的正确近似 = 本笔泛洪结果与已有选区做掩码并集（sel_apply ADD），
+        // 种子不跨笔累积（此前跨笔累积导致越划越失控）。
         let mut seed_pts: Vec<(usize, usize)> = Vec::new();
         let mut last: Option<Pos2> = None;
         for p in &path {
             if let Some((px, py)) = Self::doc_to_pixel(*p) {
-                if last.map_or(true, |lp| p.distance(lp) >= brush * 0.5) {
-                    seed_pts.push(to_small(px as f32, py as f32));
+                if last.map_or(true, |lp| p.distance(lp) >= brush * 0.25) {
+                    let sp = to_small(px as f32, py as f32);
+                    if !seed_pts.contains(&sp) { seed_pts.push(sp); }
                     last = Some(*p);
                 }
             }
@@ -3357,12 +3544,9 @@ impl PSTouchApp {
             }
         }
         if seed_pts.is_empty() { self.say("请在画布内涂鸦"); return; }
-        // 距离限制掩码（PS Touch 原版只在涂鸦附近区域选择）：种子周边 150 文档
-        // 像素内才允许参与填充——预生成 O(1) 查表。
-        // **不随笔刷大小缩放**（旧实现 max(笔刷×12,150) 且笔刷大小全工具共用——
-        // 画过粗笔刷后快速选择外延巨大，真机"时好时坏"的根源）；笔刷大小只影响
-        // 涂鸦采样密度（原版同款语义）。
-        let reach = 150.0 * factor;
+        // 距离限制掩码（PS Touch 原版只在涂鸦附近区域选择）：默认笔刷 12 时
+        // 保持原版 150 文档像素；笔刷调大时按 6px/档适度放宽，上限 480 防外延失控。
+        let reach = (150.0 + (brush - 12.0) * 6.0).clamp(150.0, 480.0) * factor;
         let reach2 = reach * reach;
         let mut reach_mask = vec![0u8; rw * rh];
         for &(sx, sy) in &seed_pts {
@@ -3393,13 +3577,53 @@ impl PSTouchApp {
         } else {
             mask_small
         };
-        let mask = box_blur_mask(&mask, 1);
+        let mut mask = box_blur_mask(&mask, 1);
+        // 笔刷直接划过的区域无条件算选中：泛洪受容差/局部边缘/距离限制，
+        // 否则粗笔刷划过高对比区域时会出现"明明划过去了却没选中"的空洞。
+        let stroke = Self::quick_stroke_mask(&path, brush, w, h);
+        for (i, &v) in stroke.iter().enumerate() {
+            if v > mask[i] { mask[i] = v; }
+        }
         let mode = self.sel_mode;
         self.sel_apply(mask, mode, "快速选择");
         // 首次新选区后自动切「添加」（doEndPointTracking）
         if mode == SEL_MODE_NEW {
             self.sel_mode = SEL_MODE_ADD;
         }
+    }
+
+    /// 快速选择涂鸦路径按笔刷半径光栅化为实心选区掩码（文档中心原点 → 左上原点）
+    fn quick_stroke_mask(path: &[Pos2], brush: f32, w: usize, h: usize) -> Vec<u8> {
+        let mut m = vec![0u8; w * h];
+        let r = brush.max(2.0);
+        let r2 = r * r;
+        let step = (r * 0.25).max(1.0);
+        for i in 1..path.len() {
+            let (Some(a), Some(b)) = (
+                Self::doc_to_pixel(path[i - 1]),
+                Self::doc_to_pixel(path[i]),
+            ) else { continue; };
+            let dist = ((b.0 as f32 - a.0 as f32).powi(2)
+                + (b.1 as f32 - a.1 as f32).powi(2)).sqrt();
+            let n = (dist / step).ceil().max(1.0) as usize;
+            for s in 0..=n {
+                let t = s as f32 / n as f32;
+                let cx = a.0 as f32 + (b.0 as f32 - a.0 as f32) * t;
+                let cy = a.1 as f32 + (b.1 as f32 - a.1 as f32) * t;
+                let x0 = ((cx - r).floor().max(0.0) as usize).min(w - 1);
+                let x1 = ((cx + r).ceil().min(w as f32) as usize).max(x0).min(w - 1);
+                let y0 = ((cy - r).floor().max(0.0) as usize).min(h - 1);
+                let y1 = ((cy + r).ceil().min(h as f32) as usize).max(y0).min(h - 1);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let dx = x as f32 + 0.5 - cx;
+                        let dy = y as f32 + 0.5 - cy;
+                        if dx * dx + dy * dy <= r2 { m[y * w + x] = 255; }
+                    }
+                }
+            }
+        }
+        m
     }
 
     /// 选框：由拖拽矩形或采集多边形生成掩码（矩形/椭圆/套索/多边形）
@@ -3438,9 +3662,10 @@ impl PSTouchApp {
             for y in 0..doc_h() {
                 for x in 0..doc_w() {
                     let p = Pos2::new(x as f32 + 0.5 - doc_w() as f32 * 0.5, y as f32 + 0.5 - doc_h() as f32 * 0.5);
-                    if point_in_poly(p, &self.sel_poly) { m[y * doc_w() + x] = 255; }
+                    if winding_in_poly(p, &self.sel_poly) { m[y * doc_w() + x] = 255; }
                 }
             }
+            fill_poly_holes(&mut m, doc_w(), doc_h());
             self.sel_poly.clear();
             m
         };
@@ -3462,31 +3687,42 @@ impl PSTouchApp {
             self.sel_tex_dirty = false;
             return;
         };
-        let mut img = vec![0u8; doc_w() * doc_h() * 4];
-        for y in 0..doc_h() {
-            for x in 0..doc_w() {
-                let v = mask[y * doc_w() + x];
+        let (w, h) = (doc_w(), doc_h());
+        let need = w * h * 4;
+        if self.sel_tex_rgba.len() != need {
+            self.sel_tex_rgba = vec![0u8; need];
+        } else {
+            self.sel_tex_rgba.fill(0);
+        }
+        let img = &mut self.sel_tex_rgba;
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                let v = mask[p];
                 if v == 0 { continue; }
-                let i = (y * doc_w() + x) * 4;
+                let i = p * 4;
                 // 半透明蓝色蒙版：直接反映选区灰度（含部分选择）
                 img[i] = 0; img[i + 1] = 122; img[i + 2] = 255;
                 img[i + 3] = ((v as f32 / 255.0) * 42.0).round() as u8;
                 // 蚂蚁线只在 50% 灰度（>=128）与 <50% 的交界处绘制；
-                // 低于 50% 的羽化/半透明边缘仅显示蓝色蒙版，不画实线虚线（对齐桌面版）
-                let l = if x > 0 { mask[y * doc_w() + x - 1] } else { 0 };
-                let r = if x + 1 < doc_w() { mask[y * doc_w() + x + 1] } else { 0 };
-                let u = if y > 0 { mask[(y - 1) * doc_w() + x] } else { 0 };
-                let d = if y + 1 < doc_h() { mask[(y + 1) * doc_w() + x] } else { 0 };
-                if sel_marching_ant(v, l, r, u, d) {
-                    let dash = ((x + y) % 8) < 4;
-                    let c = if dash { 255 } else { 0 };
-                    img[i] = c; img[i + 1] = c; img[i + 2] = c; img[i + 3] = 255;
+                // 低于 50% 的羽化/半透明边缘仅显示蓝色蒙版（对齐桌面版），
+                // 且此时无需读 4 邻域，拖动画笔选择时可显著减少每帧开销
+                if v >= SEL_HALF {
+                    let l = if x > 0 { mask[p - 1] } else { 0 };
+                    let r = if x + 1 < w { mask[p + 1] } else { 0 };
+                    let u = if y > 0 { mask[p - w] } else { 0 };
+                    let d = if y + 1 < h { mask[p + w] } else { 0 };
+                    if sel_marching_ant(v, l, r, u, d) {
+                        let dash = ((x + y) % 8) < 4;
+                        let c = if dash { 255 } else { 0 };
+                        img[i] = c; img[i + 1] = c; img[i + 2] = c; img[i + 3] = 255;
+                    }
                 }
             }
         }
         self.sel_tex = Some(ctx.load_texture(
             "sel_overlay",
-            egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &img),
+            egui::ColorImage::from_rgba_unmultiplied([w, h], img),
             egui::TextureOptions::NEAREST,
         ));
         self.sel_tex_dirty = false;
@@ -5047,26 +5283,26 @@ impl PSTouchApp {
         {
                 match name {
                     "亮度/对比度" => {
-                        fine_slider(ui, "亮度", &mut self.adjust_a, -1.0, 1.0, 0.01);
-                        fine_slider(ui, "对比度", &mut self.adjust_b, 0.2, 2.5, 0.01);
+                        fine_slider(ui, "亮度", &mut self.adjust_a, -1.0, 1.0, 0.05);
+                        fine_slider(ui, "对比度", &mut self.adjust_b, 0.2, 2.5, 0.05);
                     }
                     "饱和度" => {
-                        fine_slider(ui, "饱和度", &mut self.adjust_a, 0.0, 2.0, 0.01);
+                        fine_slider(ui, "饱和度", &mut self.adjust_a, 0.0, 2.0, 0.05);
                     }
                     "色温" => {
-                        fine_slider(ui, "冷 ↔ 暖", &mut self.adjust_a, -1.0, 1.0, 0.01);
+                        fine_slider(ui, "冷 ↔ 暖", &mut self.adjust_a, -1.0, 1.0, 0.05);
                     }
                     "阴影/高光" => {
-                        fine_slider(ui, "阴影提亮", &mut self.adjust_a, 0.0, 1.0, 0.01);
-                        fine_slider(ui, "高光压暗", &mut self.adjust_b, 0.0, 1.0, 0.01);
+                        fine_slider(ui, "阴影提亮", &mut self.adjust_a, 0.0, 1.0, 0.05);
+                        fine_slider(ui, "高光压暗", &mut self.adjust_b, 0.0, 1.0, 0.05);
                     }
                     "色彩平衡" => {
-                        fine_slider(ui, "红 ↔ 青", &mut self.adjust_a, -1.0, 1.0, 0.01);
-                        fine_slider(ui, "绿 ↔ 品红", &mut self.adjust_b, -1.0, 1.0, 0.01);
-                        fine_slider(ui, "蓝 ↔ 黄", &mut self.adjust_c, -1.0, 1.0, 0.01);
+                        fine_slider(ui, "红 ↔ 青", &mut self.adjust_a, -1.0, 1.0, 0.05);
+                        fine_slider(ui, "绿 ↔ 品红", &mut self.adjust_b, -1.0, 1.0, 0.05);
+                        fine_slider(ui, "蓝 ↔ 黄", &mut self.adjust_c, -1.0, 1.0, 0.05);
                     }
                     "减少杂色" => {
-                        fine_slider(ui, "强度", &mut self.adjust_a, 0.0, 1.0, 0.01);
+                        fine_slider(ui, "强度", &mut self.adjust_a, 0.0, 1.0, 0.05);
                     }
                     "色阶" => {
                         // 直方图：当前图层 RGB 亮度分布（64 bins，三通道半透明叠加）
@@ -5184,7 +5420,7 @@ impl PSTouchApp {
                         });
                         ui.horizontal(|ui| {
                             ui.label("容差");
-                            ui.add(egui::Slider::new(&mut self.adjust_b, 4.0..=200.0));
+                            stepped_slider(ui, &mut self.adjust_b, 4.0, 200.0, 1.0, f32::INFINITY, true);
                         });
                         ui.horizontal(|ui| {
                             ui.label("新颜色");
@@ -5199,8 +5435,8 @@ impl PSTouchApp {
                         fine_slider(ui, "Gamma", &mut self.adjust_b, 0.2, 3.0, 0.05);
                     }
                     "自然饱和度" => {
-                        fine_slider(ui, "自然饱和度", &mut self.adjust_a, -1.0, 1.0, 0.01);
-                        fine_slider(ui, "饱和度", &mut self.adjust_b, -1.0, 1.0, 0.01);
+                        fine_slider(ui, "自然饱和度", &mut self.adjust_a, -1.0, 1.0, 0.05);
+                        fine_slider(ui, "饱和度", &mut self.adjust_b, -1.0, 1.0, 0.05);
                     }
                     "渐变映射" => {
                         ui.horizontal_wrapped(|ui| {
@@ -5212,7 +5448,7 @@ impl PSTouchApp {
                         });
                     }
                     "照片滤镜" => {
-                        fine_slider(ui, "浓度", &mut self.adjust_a, 0.0, 1.0, 0.01);
+                        fine_slider(ui, "浓度", &mut self.adjust_a, 0.0, 1.0, 0.05);
                         ui.horizontal(|ui| {
                             let [r, g, b, _] = self.brush_color.to_srgba_unmultiplied();
                             let (rect, _) = ui.allocate_exact_size(vec2(28.0, 20.0), egui::Sense::hover());
@@ -5223,21 +5459,21 @@ impl PSTouchApp {
                     }
                     "色相/饱和度" => {
                         fine_slider(ui, "色相(°)", &mut self.adjust_a, -180.0, 180.0, 1.0);
-                        fine_slider(ui, "饱和度", &mut self.adjust_b, -1.0, 1.0, 0.01);
-                        fine_slider(ui, "明度", &mut self.adjust_c, -1.0, 1.0, 0.01);
+                        fine_slider(ui, "饱和度", &mut self.adjust_b, -1.0, 1.0, 0.05);
+                        fine_slider(ui, "明度", &mut self.adjust_c, -1.0, 1.0, 0.05);
                     }
                     "通道混合器" => {
                         ui.label(egui::RichText::new("输出通道 ← 源通道权重").size(13.0));
                         for (row, label) in self.channel_mix.iter_mut().zip(["红输出", "绿输出", "蓝输出"]) {
                             ui.label(egui::RichText::new(label).size(12.0).color(Color32::from_rgb(120, 180, 255)));
-                            fine_slider(ui, "源红", &mut row[0], -2.0, 2.0, 0.01);
-                            fine_slider(ui, "源绿", &mut row[1], -2.0, 2.0, 0.01);
-                            fine_slider(ui, "源蓝", &mut row[2], -2.0, 2.0, 0.01);
+                            fine_slider(ui, "源红", &mut row[0], -2.0, 2.0, 0.05);
+                            fine_slider(ui, "源绿", &mut row[1], -2.0, 2.0, 0.05);
+                            fine_slider(ui, "源蓝", &mut row[2], -2.0, 2.0, 0.05);
                         }
                         ui.label(egui::RichText::new("常量偏置（row[3]）").size(12.0).color(Color32::from_rgb(120, 180, 255)));
-                        fine_slider(ui, "红偏置", &mut self.channel_offset[0], -1.0, 1.0, 0.01);
-                        fine_slider(ui, "绿偏置", &mut self.channel_offset[1], -1.0, 1.0, 0.01);
-                        fine_slider(ui, "蓝偏置", &mut self.channel_offset[2], -1.0, 1.0, 0.01);
+                        fine_slider(ui, "红偏置", &mut self.channel_offset[0], -1.0, 1.0, 0.05);
+                        fine_slider(ui, "绿偏置", &mut self.channel_offset[1], -1.0, 1.0, 0.05);
+                        fine_slider(ui, "蓝偏置", &mut self.channel_offset[2], -1.0, 1.0, 0.05);
                         ui.checkbox(&mut self.channel_mono, "单色（灰行 0.4/0.4/0.2）");
                         if ui.button("重置为单位矩阵").clicked() {
                             self.channel_mix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -5272,7 +5508,7 @@ impl PSTouchApp {
                             ui.label(egui::RichText::new(format!("已载入：{}（{}³）", if lut.title.is_empty() { "未命名" } else { &lut.title }, lut.size))
                                 .size(12.0).color(Color32::from_rgb(120, 200, 120)));
                         }
-                        fine_slider(ui, "强度", &mut self.adjust_a, 0.0, 1.0, 0.01);
+                        fine_slider(ui, "强度", &mut self.adjust_a, 0.0, 1.0, 0.05);
                     }
                     "选择性颜色" => {
                         ui.horizontal_wrapped(|ui| {
@@ -5283,17 +5519,17 @@ impl PSTouchApp {
                             }
                         });
                         let idx = self.gradient_preset % 9;
-                        fine_slider(ui, "青（减红）", &mut self.selective_adj[idx][0], -1.0, 1.0, 0.01);
-                        fine_slider(ui, "品红（减绿）", &mut self.selective_adj[idx][1], -1.0, 1.0, 0.01);
-                        fine_slider(ui, "黄（减蓝）", &mut self.selective_adj[idx][2], -1.0, 1.0, 0.01);
-                        fine_slider(ui, "黑（压暗）", &mut self.selective_adj[idx][3], -1.0, 1.0, 0.01);
+                        fine_slider(ui, "青（减红）", &mut self.selective_adj[idx][0], -1.0, 1.0, 0.05);
+                        fine_slider(ui, "品红（减绿）", &mut self.selective_adj[idx][1], -1.0, 1.0, 0.05);
+                        fine_slider(ui, "黄（减蓝）", &mut self.selective_adj[idx][2], -1.0, 1.0, 0.05);
+                        fine_slider(ui, "黑（压暗）", &mut self.selective_adj[idx][3], -1.0, 1.0, 0.05);
                         ui.checkbox(&mut self.selective_absolute, "绝对模式（不按 ink 缩放）");
                     }
                     "RAW显影" => {
                         fine_slider(ui, "曝光(EV)", &mut self.adjust_a, -3.0, 3.0, 0.05);
-                        fine_slider(ui, "对比", &mut self.adjust_b, -1.0, 2.0, 0.01);
-                        fine_slider(ui, "色温(冷↔暖)", &mut self.adjust_c, -1.0, 1.0, 0.01);
-                        fine_slider(ui, "色调(绿↔品红)", &mut self.adjust_d, -1.0, 1.0, 0.01);
+                        fine_slider(ui, "对比", &mut self.adjust_b, -1.0, 2.0, 0.05);
+                        fine_slider(ui, "色温(冷↔暖)", &mut self.adjust_c, -1.0, 1.0, 0.05);
+                        fine_slider(ui, "色调(绿↔品红)", &mut self.adjust_d, -1.0, 1.0, 0.05);
                         ui.label(egui::RichText::new("简化版：作用于已解码图层，非 RAW 传感器数据").size(12.0).color(Color32::from_gray(160)));
                     }
                     "反色" | "黑白" | "自动调整" => {
@@ -7373,24 +7609,21 @@ impl PSTouchApp {
                         }
                     });
                 ui.label("字号");
-                let sw_avail = (ui.available_width() - self.sw(36.0)).max(self.sw(60.0));
-                ui.add_sized([sw_avail, 20.0],
-                    egui::Slider::new(&mut self.text_size, 12.0..=200.0).show_value(true));
+                stepped_slider(ui, &mut self.text_size, 12.0, 200.0, 1.0, f32::INFINITY, true);
             });
-            // 行2b：行距 + 字距（两滑杆均分剩余宽度——旧行三滑杆 542px 直接溢出屏幕）
+            // 行2b：行距 + 字距（各带 -/+ 小步进，限宽不溢出）
             ui.horizontal(|ui| {
+                let w80 = self.sw(80.0);
                 ui.label("行距");
-                let half = ((ui.available_width() - self.sw(72.0)) * 0.5).max(self.sw(60.0));
-                ui.add_sized([half, 20.0],
-                    egui::Slider::new(&mut self.text_line_spacing, 0.6..=2.5).show_value(false));
+                stepped_slider(ui, &mut self.text_line_spacing, 0.6, 2.5, 0.05, w80, false);
                 ui.label("字距");
-                ui.add_sized([half, 20.0],
-                    egui::Slider::new(&mut self.text_letter_spacing, -0.1..=0.5).show_value(false));
+                stepped_slider(ui, &mut self.text_letter_spacing, -0.1, 0.5, 0.01, w80, false);
             });
             // 行3：描边 对齐 粗斜 变形
             ui.horizontal(|ui| {
                 ui.label("描边");
-                ui.add(egui::Slider::new(&mut self.text_stroke_w, 0.0..=6.0).show_value(false));
+                let tw_max = (ui.available_width() - self.sw(215.0)).max(36.0);
+                stepped_slider(ui, &mut self.text_stroke_w, 0.0, 6.0, 0.2, tw_max, false);
                 if self.text_stroke_w > 0.05 {
                     ui.color_edit_button_srgba(&mut self.text_stroke_color);
                 }
@@ -7432,8 +7665,8 @@ impl PSTouchApp {
                     }
                 }
                 if self.text_warp != 0 {
-                    ui.add_sized([self.sw(90.0), 20.0],
-                        egui::Slider::new(&mut self.text_warp_amp, 0.05..=0.8).show_value(false));
+                    let w80 = self.sw(80.0);
+                    stepped_slider(ui, &mut self.text_warp_amp, 0.05, 0.8, 0.05, w80, false);
                 }
             });
             // 行4b：＋字体 + 右对齐 应用/取消（操作按钮永远在屏幕内——
@@ -7561,6 +7794,175 @@ impl PSTouchApp {
         self.canvas_pan = mid - center - doc_pt * new_zoom;
     }
 
+    /// 单指按下时建立本指事务：只记录快照，不改任何状态；
+    /// 真正的效果在 End 分支提交，第二指落下时由 rollback_touch_txn 丢弃预览。
+    fn begin_touch_txn(&self) -> TouchTxn {
+        if self.warp_active || self.puppet_active || self.sel_transform_buf.is_some()
+            || self.transform.is_some() || self.color_picking || self.flare_pick
+            || self.grad_drag.is_some() || self.fade_drag.is_some()
+        {
+            return TouchTxn::Mode(Box::new(ModeSnapshot {
+                transform_params: self.transform.as_ref().map(|t| {
+                    (t.dx, t.dy, t.scale, t.rotation, t.skew_x, t.skew_y, t.corners)
+                }),
+                sel_transform: (
+                    self.sel_transform_dx, self.sel_transform_dy, self.sel_transform_scale,
+                    self.sel_transform_rotation, self.sel_transform_skew_x, self.sel_transform_skew_y,
+                ),
+                warp_pts: self.warp_pts,
+                replace_src: self.replace_src,
+                grad_drag: self.grad_drag,
+                fade_drag: self.fade_drag,
+                clone_src: self.clone_src,
+                flare_pick: self.flare_pick,
+                color_picking: self.color_picking,
+            }));
+        }
+        if self.main_tool == 2 && self.sub_per_tool[2] == 3 {
+            return TouchTxn::SmartSel {
+                trimap: self.smart_sel_trimap.clone(),
+                adjust_undo_len: self.smart_sel_adjust_undo.len(),
+                strokes_len: self.smart_sel_strokes.len(),
+            };
+        }
+        if self.liquify_tool_active() {
+            if self.ai_liquify_active {
+                return TouchTxn::Liquify {
+                    strokes_len: self.ai_liquify_strokes.len(),
+                    field: self.ai_liquify_field.clone(),
+                    buf: self.ai_liquify_buf.clone(),
+                };
+            }
+            return TouchTxn::None;
+        }
+        if self.main_tool == 0 && self.sub_per_tool[0] == 3 {
+            return TouchTxn::AiErase {
+                strokes_len: self.ai_erase_strokes.len(),
+                point_regions: self.ai_point_selector.region_count(),
+                lasso_mask: self.ai_lasso_mask.clone(),
+                clone_src: self.clone_src,
+            };
+        }
+        if (self.main_tool, self.sub_per_tool[0]) == (0, 0) && self.clone_src.is_none() {
+            return TouchTxn::CloneSrc { before: self.clone_src };
+        }
+        if self.main_tool == 2 && self.sub_per_tool[2] == 0 {
+            return TouchTxn::MagicWand { before: self.capture() };
+        }
+        if self.main_tool >= 2 {
+            return TouchTxn::Selection {
+                sel_before: self.selection.clone(),
+                quick_len: self.sel_quick_path.len(),
+                poly_len: self.sel_poly.len(),
+            };
+        }
+        TouchTxn::Brush
+    }
+
+    /// 第二指落下：丢弃本指尚未提交的临时预览，恢复到按下前快照。
+    /// 全程不触碰 Undo 栈，所以绝不会误撤上一次的老痕迹。
+    fn rollback_touch_txn(&mut self) {
+        let Some(txn) = self.touch_txn.take() else { return; };
+        match txn {
+            TouchTxn::Brush => {
+                self.current = None;
+            }
+            TouchTxn::MagicWand { before } => {
+                self.selection = before.selection;
+                self.wand_live = false;
+            }
+            TouchTxn::Selection { sel_before, quick_len, poly_len } => {
+                self.selection = sel_before;
+                self.sel_quick_path.truncate(quick_len);
+                self.sel_poly.truncate(poly_len);
+                self.sel_drag = None;
+                self.sel_before = None;
+                self.sel_quick_seed = None;
+                self.sel_brush_last = None;
+            }
+            TouchTxn::AiErase { strokes_len, point_regions, lasso_mask, clone_src } => {
+                self.ai_erase_strokes.truncate(strokes_len);
+                while self.ai_point_selector.region_count() > point_regions {
+                    self.ai_point_selector.undo();
+                }
+                self.ai_lasso_path.clear();
+                self.ai_lasso_mask = lasso_mask;
+                self.clone_src = clone_src;
+                self.ai_mask_tex_dirty = true;
+                self.ai_erase_focus = None;
+            }
+            TouchTxn::Liquify { strokes_len, field, buf } => {
+                self.ai_liquify_strokes.truncate(strokes_len);
+                self.ai_liquify_field = field;
+                self.ai_liquify_buf = buf;
+                self.ai_liquify_tex_dirty = true;
+                self.ai_erase_focus = None;
+            }
+            TouchTxn::SmartSel { trimap, adjust_undo_len, strokes_len } => {
+                if self.smart_sel_athena_ready {
+                    crate::pstouch_smart_select::athena_undo();
+                }
+                self.smart_sel_adjust_undo.truncate(adjust_undo_len);
+                self.smart_sel_trimap = trimap;
+                self.smart_sel_strokes.truncate(strokes_len);
+                self.smart_sel_stroke_mask.clear();
+                self.smart_sel_tex_dirty = true;
+                self.ai_erase_focus = None;
+            }
+            TouchTxn::Mode(m) => {
+                if let (Some((dx, dy, scale, rotation, skew_x, skew_y, corners)), Some(t)) =
+                    (m.transform_params, self.transform.as_mut())
+                {
+                    t.dx = dx; t.dy = dy; t.scale = scale; t.rotation = rotation;
+                    t.skew_x = skew_x; t.skew_y = skew_y; t.corners = corners;
+                    self.transform_tex_dirty = true;
+                }
+                self.sel_transform_dx = m.sel_transform.0;
+                self.sel_transform_dy = m.sel_transform.1;
+                self.sel_transform_scale = m.sel_transform.2;
+                self.sel_transform_rotation = m.sel_transform.3;
+                self.sel_transform_skew_x = m.sel_transform.4;
+                self.sel_transform_skew_y = m.sel_transform.5;
+                self.warp_pts = m.warp_pts;
+                self.replace_src = m.replace_src;
+                self.replace_preview_dirty = true;
+                self.grad_drag = m.grad_drag;
+                self.fade_drag = m.fade_drag;
+                self.clone_src = m.clone_src;
+                self.flare_pick = m.flare_pick;
+                self.color_picking = m.color_picking;
+                self.warp_drag = None;
+                self.distort_drag = None;
+                self.sel_transform_drag = None;
+                self.transform_drag = None;
+            }
+            TouchTxn::CloneSrc { before } => {
+                self.clone_src = before;
+            }
+            TouchTxn::None => {}
+        }
+    }
+
+    /// 帧内预扫描已登记两个触点后，直接进入 PanZoom 并丢弃第一指尚未提交的预览。
+    /// 与 on_touch 的 n==2 分支等价，但 occurs 在 Start 派发之前，零误绘。
+    fn start_panzoom_from_touches(&mut self) {
+        if self.touches.len() < 2 { return; }
+        if matches!(self.gesture, Gesture::PanZoom { .. } | Gesture::Reset) { return; }
+        self.rollback_touch_txn();
+        self.current = None;
+        self.multi_lock = true;
+        let mut it = self.touches.iter();
+        if let (Some((&id1, &(p1, _))), Some((&id2, &(p2, _)))) = (it.next(), it.next()) {
+            let mid = Pos2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
+            self.gesture = Gesture::PanZoom {
+                id1, id2, start_mid: mid,
+                start_dist: p1.distance(p2).max(1.0),
+                start_zoom: self.canvas_zoom,
+                start_pan: self.canvas_pan,
+            };
+        }
+    }
+
     /// 触摸/鼠标模拟触点事件
     fn on_touch(&mut self, id: u64, phase: egui::TouchPhase, pos: Pos2, force: Option<f32>, time: f64) {
         match phase {
@@ -7577,6 +7979,19 @@ impl PSTouchApp {
                     // 浏览态：单指不触发绘图/选区（仍允许双指平移缩放，对齐原版图库浏览）
                     if self.done_browse { return; }
                     if !self.multi_lock && !self.tool_picker_open {
+                        // 工作模式总闸：除下列明确需要画布交互的模式外，任何 overlay 模式
+                        // 点画布只锁定、不落到画笔/选区/仿制图章分支；双指缩放仍由 n==2 接管。
+                        let canvas_mode = self.warp_active || self.puppet_active
+                            || self.sel_transform_buf.is_some() || self.color_picking
+                            || self.flare_pick || self.transform.is_some()
+                            || self.grad_drag.is_some() || self.fade_drag.is_some();
+                        if self.overlay_mode_active() && !canvas_mode {
+                            self.gesture = Gesture::Locked;
+                            self.multi_lock = true;
+                            self.touch_txn = Some(TouchTxn::None);
+                            return;
+                        }
+                        self.touch_txn = Some(self.begin_touch_txn());
                         // Warp 扭曲：单指抓住 4×4 网格控制点拖动（触摸/鼠标共用）
                         if self.warp_active {
                             let d = self.to_doc(pos);
@@ -7695,12 +8110,32 @@ impl PSTouchApp {
                                 self.gesture = Gesture::Locked;
                                 self.multi_lock = true;
                             }
+                        } else if !self.overlay_mode_active() && self.liquify_tool_active() {
+                            // 液化（独立工具）：沿手指方向逐段推动像素（推/膨胀/收缩），所见即所得；
+                            // 点「确定」才写回当前图层，双指落下由事务回滚预览
+                            if !self.ai_liquify_active { self.liquify_begin(); }
+                            let d = self.to_doc(pos);
+                            self.ai_liquify_strokes.push(LiquifyStroke {
+                                radius: self.ai_liquify_radius,
+                                strength: self.ai_liquify_strength,
+                                mode: self.ai_liquify_kind,
+                                points: vec![d],
+                            });
+                            self.gesture = Gesture::Select { id };
                         } else if !self.overlay_mode_active() && self.main_tool == 0 && self.sub_per_tool[0] == 3 {
                             // AI 消除：采集涂抹掩码笔画（画笔加选、橡皮减选），点「处理」才推理
-                            if self.ai_erase_busy {
-                                self.say("AI 消除处理中，请稍候");
+                            if self.ai_erase_busy || self.ai_lasso_busy {
                                 self.gesture = Gesture::Locked;
                                 self.multi_lock = true;
+                            } else if self.ai_lasso_select_mode {
+                                // 圈选：像套索一样自由画圈，实时显示圈内红罩，抬指后自动抠图
+                                let d = self.to_doc(pos);
+                                self.ai_lasso_path.clear();
+                                self.ai_lasso_path.push(d);
+                                self.ai_lasso_mask.clear();
+                                self.ai_mask_tex_dirty = true;
+                                self.ai_erase_focus = Some(d);
+                                self.gesture = Gesture::Select { id };
                             } else if self.ai_point_select_mode {
                                 // 点选：照搬 LineMaskSelector.add，点击即新增一个颜色+直线可见选区；
                                 // 手势与涂抹一致用 Select，双指落下时由 n==2 分支撤销该区域
@@ -7712,7 +8147,7 @@ impl PSTouchApp {
                                     self.ai_point_selector.add(&self.doc_buf, w, h, x, y);
                                     self.ai_mask_tex_dirty = true;
                                 }
-                                self.ai_erase_focus = Some(d);
+                                // 点选不显示左上角小窗，避免一直挡住画布
                                 self.gesture = Gesture::Select { id };
                             } else {
                                 // 落指即画（与其它笔刷手感一致）；双指落下时由 n==2 分支撤销该笔画
@@ -7739,7 +8174,8 @@ impl PSTouchApp {
                                 let d = self.to_doc(pos);
                                 let sub = self.sub_per_tool[2]; // 0魔棒 1快速选择 2画笔选择 3智能抠图
                                 if sub == 0 {
-                                    self.magic_wand(d, true); // live 拖动时首点记撤销，后续 Move 不记
+                                    // 湿选区：按下只算预览不记撤销，抬指才提交（双指落下则丢弃预览）
+                                    self.magic_wand(d, false);
                                 } else if sub == 1 {
                                     // 快速选择：对齐反编译 TTQuickSelectionTool——拖动只采集
                                     // 涂鸦路径（scribbleBegan/scribbleMoved），松手才按颜色
@@ -7747,9 +8183,13 @@ impl PSTouchApp {
                                     self.sel_quick_path.clear();
                                     self.sel_quick_path.push(d);
                                 } else if sub == 2 {
-                                    // 画笔选择：以拖动方式实时画圆扩大选区
+                                    // 画笔选择：专用笔刷大小，按替换/加选/减选实时改写选区
                                     self.sel_before = Some(self.capture());
-                                    let radius = if self.brush_size > 0.0 { self.brush_size } else { 12.0 };
+                                    if self.sel_mode == SEL_MODE_NEW {
+                                        self.selection = Some(vec![0u8; doc_w() * doc_h()]);
+                                    }
+                                    self.sel_brush_last = Some(d);
+                                    let radius = self.sel_brush_size.max(2.0);
                                     self.sel_brush_paint(d, radius, false);
                                 }
                                 // sub==3 智能抠图已在前面分支拦截处理，这里不采集选区
@@ -7799,24 +8239,8 @@ impl PSTouchApp {
                         }
                     }
                 } else if n == 2 {
-                    // 第二指落下：放弃单指笔迹，进入平移缩放
-                    // AI 消除：若第一指已开始涂抹/点选，一并撤销，双指缩放不记录
-                    if self.main_tool == 0 && self.sub_per_tool[0] == 3
-                        && matches!(self.gesture, Gesture::Select { .. })
-                    {
-                        if self.ai_point_select_mode {
-                            self.ai_point_selector.undo();
-                        } else {
-                            self.ai_erase_strokes.pop();
-                        }
-                        self.ai_mask_tex_dirty = true;
-                    }
-                    // 智能抠图：调节界面下撤销第一指刚产生的 Athena 笔画，双指缩放不记录
-                    if self.main_tool == 2 && self.sub_per_tool[2] == 3 && self.smart_sel_adjust
-                        && matches!(self.gesture, Gesture::Select { .. })
-                    {
-                        self.smart_sel_undo_stroke();
-                    }
+                    // 第二指落下：按本指事务丢弃尚未提交的预览并恢复快照，进入平移缩放。
+                    // 不按工具号猜测、不碰 Undo 栈，因此绝不会误撤上一次的老痕迹。
                     // 操控变形：回滚第一指刚加/刚拖的锚点，双指缩放不留改动
                     if self.puppet_active {
                         let prev_selected = self.puppet_selected_pin;
@@ -7842,6 +8266,7 @@ impl PSTouchApp {
                             }
                         }
                     }
+                    self.rollback_touch_txn();
                     self.current = None;
                     self.multi_lock = true;
                     let mut it = self.touches.iter();
@@ -7856,6 +8281,7 @@ impl PSTouchApp {
                     }
                 } else {
                     // 三指：重置缩放/平移
+                    self.rollback_touch_txn();
                     self.current = None;
                     self.multi_lock = true;
                     self.canvas_zoom = 1.0;
@@ -7911,15 +8337,39 @@ impl PSTouchApp {
                     Gesture::Stroke { id: sid } if sid == id => self.extend_stroke(id, pos, p, time),
                     Gesture::PanZoom { .. } => self.update_panzoom(),
                     Gesture::Select { id: sid } if sid == id => {
-                        if self.main_tool == 2 && self.sub_per_tool[2] == 3 {
+                        if self.liquify_tool_active() {
+                            // 液化：仅单指拖动才追加位移段，双指缩放期间不动位移场
+                            if self.touches.len() == 1 && !self.multi_lock && self.ai_liquify_active {
+                                let d = self.to_doc(pos);
+                                if let Some(st) = self.ai_liquify_strokes.last_mut() {
+                                    if st.points.last().map_or(true, |q| q.distance(d) >= 1.0) {
+                                        let from = st.points.len();
+                                        st.points.push(d);
+                                        self.liquify_append(from);
+                                        self.ai_liquify_tex_dirty = true;
+                                    }
+                                }
+                            }
+                        } else if self.main_tool == 2 && self.sub_per_tool[2] == 3 {
                             // 智能抠图：仅在调节界面、单指拖动时向 Athena 追加笔画点
                             if self.smart_sel_adjust && self.touches.len() == 1 && !self.multi_lock {
                                 let d = self.to_doc(pos);
                                 self.smart_sel_move_stroke(d);
                             }
                         } else if self.main_tool == 0 && self.sub_per_tool[0] == 3 {
+                            if self.ai_lasso_select_mode {
+                                if let Some(last) = self.ai_lasso_path.last().copied() {
+                                    if self.touches.len() == 1 && !self.multi_lock {
+                                        let d = self.to_doc(pos);
+                                        if last.distance(d) * self.canvas_zoom >= 2.0 {
+                                            self.ai_lasso_path.push(d);
+                                            self.ai_mask_tex_dirty = true;
+                                            self.ai_erase_focus = Some(d);
+                                        }
+                                    }
+                                }
+                            } else if !self.ai_point_select_mode {
                             // 点选模式：点击即完成，拖动不采集涂抹路径
-                            if !self.ai_point_select_mode {
                             // AI 消除：仅单指拖动才采集涂抹路径，双指缩放期间不记录
                             let d = self.to_doc(pos);
                             if self.touches.len() == 1 && !self.multi_lock {
@@ -8076,8 +8526,12 @@ impl PSTouchApp {
                                 let add = self.sel_quick_path.last().map_or(true, |q| q.distance(d) >= 2.0);
                                 if add { self.sel_quick_path.push(d); }
                             } else if sub == 2 {
-                                let radius = if self.brush_size > 0.0 { self.brush_size } else { 12.0 };
-                                self.sel_brush_paint(d, radius, false);
+                                if self.touches.len() == 1 && !self.multi_lock {
+                                    let radius = self.sel_brush_size.max(2.0);
+                                    let last = self.sel_brush_last.unwrap_or(d);
+                                    self.sel_brush_stroke(last, d, radius, false);
+                                    self.sel_brush_last = Some(d);
+                                }
                             }
                             // sub==3 智能抠图由前面的分支采集微调笔画，不再走自由套索
                         } else if self.main_tool == 3 {
@@ -8097,6 +8551,12 @@ impl PSTouchApp {
             }
             egui::TouchPhase::End | egui::TouchPhase::Cancel => {
                 self.touches.remove(&id);
+                // 抬指提交：最后一个触点抬起时取出本指事务，由下面的 End 分支写入图层/选区/历史
+                let ending_txn = if self.touches.is_empty() {
+                    self.touch_txn.take()
+                } else {
+                    None
+                };
                 // 吸管松手：这次才真正确定取样色（对齐 endMouseTracking COLORCHANGED_FINAL_SELECTOR）
                 if let Gesture::Eyedropper { id: eid } = self.gesture {
                     if eid == id {
@@ -8143,7 +8603,23 @@ impl PSTouchApp {
                         self.distort_drag = None;
                         self.sel_transform_drag = None;
                         self.warp_drag = None;
-                        if let Some(start) = self.grad_drag.take() {
+                        if !self.ai_lasso_path.is_empty() {
+                            // 套索抬指：闭合路径即选区，先用它兜底，再交给原版 ClairObject 精修
+                            let path = std::mem::take(&mut self.ai_lasso_path);
+                            let (w, h) = (doc_w(), doc_h());
+                            let poly = Self::lasso_poly_mask(&path, w, h);
+                            let count = poly.iter().filter(|&&v| v > 0).count();
+                            self.ai_mask_tex_dirty = true;
+                            if count >= 64 {
+                                self.ai_lasso_mask = poly.clone();
+                                if let Some((x0, y0, x1, y1)) = Self::lasso_bbox(&path, w, h) {
+                                    self.ai_lasso_detect(x0, y0, x1, y1, &poly);
+                                }
+                            } else {
+                                self.ai_lasso_mask.clear();
+                                self.say("圈选范围太小");
+                            }
+                        } else if let Some(start) = self.grad_drag.take() {
                             // 渐变：抬指应用（起点=按下位置，终点=抬指位置）
                             self.apply_gradient(start, self.to_doc(pos));
                         } else if let Some(start) = self.fade_drag.take() {
@@ -8167,12 +8643,21 @@ impl PSTouchApp {
                                     // 快速选择：松手才计算（对齐反编译 scribbleEnded）
                                     self.quick_select_finish();
                                 } else if sub2 == 2 {
+                                    self.sel_brush_last = None;
                                     if let Some(before) = self.sel_before.take() {
                                         self.push_undo("画笔选区", before);
                                     }
                                 }
                             }
                         }
+                        // 魔棒抬指提交：只有选区确实变化才压一条撤销（按下时只出预览）
+                        if let Some(TouchTxn::MagicWand { before }) = ending_txn {
+                            if self.selection != before.selection {
+                                self.push_undo("魔棒选区", before);
+                            }
+                        }
+                        // 抬指即收起左上角小窗，只在按住画笔/套索时显示
+                        self.ai_erase_focus = None;
                         self.gesture = Gesture::Idle;
                     }
                 }
@@ -8284,6 +8769,15 @@ impl PSTouchApp {
     }
 
     fn open_popup(&mut self, which: Popup) {
+        // 点外部（含同一个开关按钮）刚在按下阶段收起过弹层：若随后松手位置仍在原按下点附近，
+        // 这次按钮点击属于「关闭弹层」本身，不再 toggle 重开；其它位置/超时记录正常忽略并清理。
+        if let Some(idx) = self.popup_outside_dismissed.iter().position(|(p, pos, _)| {
+            *p == which && pos.distance(self.last_screen_pos) < 24.0
+        }) {
+            self.popup_outside_dismissed.remove(idx);
+            return;
+        }
+        self.popup_outside_dismissed.clear();
         self.dismiss_modeless_popups();
         // 打开任何浮层前先退出工作模式：变换/调整/fx 参数的底栏控件条
         // 不应压着新弹层一直显示（用户点了其他面板=放弃当前模式）
@@ -8324,6 +8818,72 @@ impl PSTouchApp {
         self.sel_size_open = false;
         self.layer_panel_open = false;
         self.open_panel = None;
+    }
+
+    /// 统一「点击弹窗范围外即收起」：无论落在画布、底栏空白、顶栏还是其它按钮上，
+    /// 只要不在任何已开弹窗外框内（也不在取色器/下拉框等弹窗衍生的前景子层上），
+    /// 本次按下就收起弹层。
+    /// - 非模态弹层收起后，画布上的这次按压仍可继续作画（保留原「点外即用」）；
+    /// - 底栏内嵌工作条（填充描边/羽化等）只在点画布时沿用原逻辑收回，避免按它自身控件时误关；
+    /// - 返回值为 true 表示本次按下收起了模态窗或图层面板，画布手势必须拦截这一按防误画。
+    fn dismiss_popups_on_outside_press(&mut self, ctx: &egui::Context, pos: Pos2) -> bool {
+        let any_open = self.tool_picker_open || self.open_panel.is_some() || self.tool_opts_open
+            || self.brush_opts_open || self.color_open || self.fx_brush_pick_open
+            || self.layer_panel_open || self.any_modal_open()
+            || self.new_doc_open || self.exit_confirm_open || self.log_open || self.gallery_rename.is_some();
+        if !any_open { return false; }
+
+        // 所有悬浮 Window / 浮层 Area（含画笔设置、九宫格、取色器子弹层、下拉菜单）都在 Foreground，
+        // 而顶栏、底栏、画布在 Background；命中 Foreground 即视为点在弹窗/浮层内部，不收起。
+        let on_floating_layer = ctx.memory(|m| m.layer_id_at(pos))
+            .is_some_and(|l| l.order == egui::Order::Foreground);
+        if on_floating_layer || self.over_layer_panel(pos) { return false; }
+
+        let mut closed_modeless: Vec<Popup> = Vec::new();
+        if self.tool_picker_open { closed_modeless.push(Popup::ToolPicker); }
+        if let Some(k) = self.open_panel { closed_modeless.push(Popup::Panel(k)); }
+        if self.tool_opts_open { closed_modeless.push(Popup::ToolOpts); }
+        if self.brush_opts_open { closed_modeless.push(Popup::BrushOpts); }
+        if self.color_open { closed_modeless.push(Popup::Color); }
+        if self.fx_brush_pick_open { closed_modeless.push(Popup::FxBrushPick); }
+        if self.layer_panel_open { closed_modeless.push(Popup::LayerPanel); }
+
+        // 只收独立浮层与图层面板；内嵌底栏条不在这里收（点画布时仍由下方 canvas 分支统一 dismiss）。
+        self.tool_picker_open = false;
+        self.tool_opts_open = false;
+        self.brush_opts_open = false;
+        self.color_open = false;
+        self.fx_brush_pick_open = false;
+        let closed_layer_panel = self.layer_panel_open;
+        self.layer_panel_open = false;
+        if closed_layer_panel { self.layer_info_open = false; }
+        self.open_panel = None;
+
+        for p in closed_modeless {
+            if !self.popup_outside_dismissed.iter().any(|(q, _, _)| *q == p) {
+                self.popup_outside_dismissed.push((p, pos, 45));
+            }
+        }
+
+        let mut closed_modal = false;
+        if self.close_save_open || self.new_doc_open || self.export_open || self.rot_open
+            || self.imgsz_open || self.add_layer_open || self.exit_confirm_open || self.log_open
+            || self.gallery_rename.is_some()
+        {
+            closed_modal = true;
+        }
+        self.close_save_open = false;
+        self.new_doc_open = false;
+        self.export_open = false;
+        self.rot_open = false;
+        self.imgsz_open = false;
+        self.add_layer_open = false;
+        self.exit_confirm_open = false;
+        self.log_open = false;
+        self.gallery_rename = None;
+
+        // 点外部收起图层面板原本由遮罩拦截不穿透落笔，这里同样保持不落笔。
+        closed_modal || closed_layer_panel
     }
 
     /// 收回模态栈顶（遮罩点击=收回，对齐反编译 TTBaseContainerView.closeChildren）
@@ -8921,6 +9481,7 @@ impl PSTouchApp {
                             self.tool_picker_open = false;
                             self.tool_opts_open = false;
                         } else {
+                            if self.ai_liquify_active { self.liquify_commit(); }
                             if self.main_tool == 2 && self.sub_per_tool[2] == 3 && i != 2 {
                                 self.clear_smart_sel_state();
                             }
@@ -8956,6 +9517,7 @@ impl PSTouchApp {
                             let rsp = ui.interact(rr, egui::Id::new("pick_sub").with(i).with(j), egui::Sense::click());
                             if rsp.clicked() {
                                 let was_smart = self.main_tool == 2 && self.sub_per_tool[2] == 3;
+                                if self.ai_liquify_active { self.liquify_commit(); }
                                 self.sub_per_tool[i] = j;
                                 let is_smart = self.main_tool == 2 && self.sub_per_tool[2] == 3;
                                 if was_smart != is_smart { self.clear_smart_sel_state(); }
@@ -8977,10 +9539,22 @@ impl PSTouchApp {
         self.view_canvas = rect;
 
         // 合成纹理（仅脏时重建）
+        let doc_rebuilt = self.doc_dirty;
         self.rebuild_doc(&ctx);
+        // 液化/AI 消除预览期间若其它图层发生变动（显隐/排序/切换），预览需重新合成
+        if doc_rebuilt && self.ai_liquify_active {
+            self.ai_liquify_tex_dirty = true;
+        }
+        if doc_rebuilt && self.ai_erase_preview.is_some() {
+            self.ai_erase_preview_tex_dirty = true;
+        }
         let ai_smart_sel_visible = !self.overlay_mode_active();
+        self.rebuild_ai_erase_preview_tex(&ctx);
         if ai_smart_sel_visible && self.main_tool == 0 && self.sub_per_tool[0] == 3 {
             self.rebuild_ai_mask_tex(&ctx);
+        }
+        if ai_smart_sel_visible && self.liquify_tool_active() {
+            self.rebuild_liquify_tex(&ctx);
         }
         if ai_smart_sel_visible && self.main_tool == 2 && self.sub_per_tool[2] == 3 {
             self.rebuild_smart_sel_tex(&ctx);
@@ -9100,8 +9674,9 @@ impl PSTouchApp {
                     Color32::WHITE,
                 );
             }
-        } else if self.sel_transform_buf.is_none() {
-            // 选区变换期间不画静态选区（下面用变形预览代替），其余时候正常画蚂蚁线+蓝蒙版
+        } else if self.sel_transform_buf.is_none() && self.ai_erase_preview.is_none() {
+            // 选区变换期间不画静态选区（下面用变形预览代替）；
+            // AI 消除双方案预览期间也隐藏蚂蚁线，避免干扰 A/B 效果对比
             self.rebuild_sel_tex(&ctx);
             if let Some(tex) = &self.sel_tex {
                 ui.painter().image(
@@ -9222,25 +9797,71 @@ impl PSTouchApp {
             }
         }
 
-        // 快速选择拖动预览：涂鸦轨迹线（对齐反编译拖动时只画笔刷提示、松手才出选区）
-        if self.main_tool == 2 && self.sub_per_tool[2] == 1
-            && !self.sel_quick_path.is_empty()
-            && matches!(self.gesture, Gesture::Select { .. })
-        {
-            let dc = doc_rect.center();
-            let z = self.canvas_zoom;
-            let pts: Vec<Pos2> = self.sel_quick_path.iter().map(|p| dc + p.to_vec2() * z).collect();
-            let painter = ui.painter().with_clip_rect(doc_rect);
-            if pts.len() > 1 {
-                painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(2.0, Color32::from_rgb(60, 130, 230))));
-            }
-            if let Some(l) = pts.last() {
-                painter.circle_filled(*l, 3.0, Color32::from_rgb(60, 130, 230));
+        // 快速选择 / 画笔选择拖动预览：显示真实笔刷范围圈与覆盖轨迹，
+        // 让用户一眼看清当前笔刷大小（原来只有一条细线，调大也看不出范围）
+        if self.main_tool == 2 && matches!(self.gesture, Gesture::Select { .. }) {
+            let sub = self.sub_per_tool[2];
+            let brush_r = if sub == 1 { self.quick_brush_size }
+                else if sub == 2 { self.sel_brush_size } else { 0.0 };
+            if brush_r > 0.0 {
+                let dc = doc_rect.center();
+                let z = self.canvas_zoom;
+                let r = brush_r * z;
+                let painter = ui.painter().with_clip_rect(doc_rect);
+                if sub == 1 && !self.sel_quick_path.is_empty() {
+                    let pts: Vec<Pos2> = self.sel_quick_path.iter()
+                        .map(|p| dc + p.to_vec2() * z).collect();
+                    if pts.len() > 1 {
+                        painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(
+                            r * 2.0, Color32::from_rgba_unmultiplied(60, 130, 230, 48))));
+                        painter.add(egui::Shape::line(pts, egui::Stroke::new(
+                            2.0, Color32::from_rgb(60, 130, 230))));
+                    }
+                }
+                let screen = self.touches.values().next().map(|&(p, _)| p)
+                    .or_else(|| self.pointer_pos.map(|p| dc + p.to_vec2() * z));
+                if let Some(p) = screen {
+                    painter.circle_filled(p, r, Color32::from_rgba_unmultiplied(60, 130, 230, 28));
+                    painter.circle_stroke(p, r, egui::Stroke::new(1.5, Color32::from_rgb(255, 255, 255)));
+                    painter.circle_stroke(p, r + 1.0, egui::Stroke::new(1.0, Color32::from_rgb(60, 130, 230)));
+                }
             }
         }
 
-        // AI 消除涂抹预览：单层半透明红纹理，固定 alpha，重复涂抹不会叠加变深
-        if ai_smart_sel_visible && self.main_tool == 0 && self.sub_per_tool[0] == 3 {
+        // AI 消除双方案预览：A 先出先显示，点「应用」才落盘
+        if ai_smart_sel_visible && self.ai_erase_preview.is_some() {
+            if let Some(tex) = &self.ai_erase_preview_tex {
+                ui.painter().with_clip_rect(doc_rect).image(
+                    tex.id(), doc_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        // 液化预览：变形后的 RGBA 覆盖在合成底图上，所见即所得
+        if ai_smart_sel_visible && self.liquify_tool_active() && self.ai_liquify_active
+        {
+            if let Some(tex) = &self.ai_liquify_tex {
+                ui.painter().with_clip_rect(doc_rect).image(
+                    tex.id(), doc_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            // 笔刷范围圈（跟手显示，无需小窗挡画布）
+            if let Some(&(pos, _)) = self.touches.values().next() {
+                let r = self.ai_liquify_radius * self.canvas_zoom;
+                let p = ui.painter().with_clip_rect(doc_rect);
+                p.circle_stroke(pos, r, egui::Stroke::new(1.5, Color32::from_rgb(60, 160, 240)));
+                p.circle_stroke(pos, r + 1.0, egui::Stroke::new(1.0, Color32::WHITE));
+            }
+        }
+        // AI 消除涂抹预览：单层半透明红纹理，固定 alpha，重复涂抹不会叠加变深。
+        // 双方案结果预览期间必须隐藏，否则红色涂抹层盖在结果上看不清 A/B 差异。
+        if ai_smart_sel_visible && self.main_tool == 0 && self.sub_per_tool[0] == 3
+            && self.ai_erase_preview.is_none()
+        {
             if let Some(tex) = &self.ai_mask_tex {
                 ui.painter().with_clip_rect(doc_rect).image(
                     tex.id(), doc_rect,
@@ -9483,24 +10104,26 @@ impl PSTouchApp {
             }
         }
 
-        // AI 消除左上角普通大小指示窗（1:1，不放大）：显示当前涂抹位置周围像素与红色掩码，
-        // 只确认「涂在哪里」，不挡画布。
+        // AI 消除左上角指示窗（宽高均为原 96 的 1.4 倍）：显示当前涂抹位置周围像素与红色掩码；
+        // 采样跨度取窗口尺寸的 2 倍，即小窗里显示的图像比原先缩小一半（更广视野、像素显示为一半大小）。
         if ai_smart_sel_visible
             && ((self.main_tool == 0 && self.sub_per_tool[0] == 3)
                 || (self.main_tool == 2 && self.sub_per_tool[2] == 3))
+            && !self.ai_point_select_mode
         {
-            if let Some(focus) = self.ai_erase_focus.or(self.pointer_pos) {
-                let size = 96.0f32;
+            if let Some(focus) = self.ai_erase_focus {
+                let size = 96.0f32 * 1.4;
                 let win = Rect::from_min_size(rect.left_top() + vec2(10.0, 34.0), vec2(size, size));
                 let p = ui.painter();
                 p.rect_filled(win.expand(3.0), 4.0, Color32::from_rgb(20, 20, 22));
                 p.rect_stroke(win.expand(3.0), 4.0, egui::Stroke::new(2.0, Color32::from_gray(220)), egui::StrokeKind::Inside);
                 if let Some((cx, cy)) = Self::doc_to_pixel(focus) {
                     let (dw, dh) = (doc_w() as f32, doc_h() as f32);
-                    let u0 = ((cx as f32 - size * 0.5) / dw).clamp(0.0, 1.0);
-                    let u1 = ((cx as f32 + size * 0.5) / dw).clamp(0.0, 1.0);
-                    let v0 = ((cy as f32 - size * 0.5) / dh).clamp(0.0, 1.0);
-                    let v1 = ((cy as f32 + size * 0.5) / dh).clamp(0.0, 1.0);
+                    let half_span = size;
+                    let u0 = ((cx as f32 - half_span) / dw).clamp(0.0, 1.0);
+                    let u1 = ((cx as f32 + half_span) / dw).clamp(0.0, 1.0);
+                    let v0 = ((cy as f32 - half_span) / dh).clamp(0.0, 1.0);
+                    let v1 = ((cy as f32 + half_span) / dh).clamp(0.0, 1.0);
                     let uv = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
                     let smart_preview = self.main_tool == 2 && self.sub_per_tool[2] == 3;
                     let base_tex = if smart_preview {
@@ -9904,116 +10527,403 @@ impl PSTouchApp {
         }
     }
 
-    /// AI 消除底部控件条：画笔/橡皮 + 大小 + 处理/清空
+    /// AI 消除底部控件条：画笔/点选/圈选 + 处理/图层，第二行放清空/橡皮与范围
     fn ai_erase_bar(&mut self, ui: &mut Ui) {
+        let saved_pad = ui.style().spacing.button_padding;
         ui.vertical(|ui| {
-            // 第一行：固定工具槽位 + 画笔/橡皮 + 弹簧留白 + 最右「处理」
+            // 第一行：固定工具槽位 + 三种选择方式（画笔/点选/圈选）+ 弹簧留白 + 右侧「处理」与图层按钮
             ui.horizontal(|ui| {
-                // 左下角固定工具槽位（与常规底栏一致，只负责打开工具选择器）
+                let avail = ui.available_width();
+                let go_w = self.sw(76.0);
+                let gap = self.sw(8.0);
+                let right_w = go_w + gap + self.sw(56.0) + 4.0;
+                let pick_w = self.pick_w();
+                let btn_h = 40.0 * self.ui_scale;
+                // 三个模式按钮平分「固定槽位」和「右侧固定组」之外的剩余宽度，
+                // 归零水平 item_spacing 后所有间距显式控制，保证右侧「处理」与图层按钮
+                // 在窄屏永远完整可见、不被挤出屏幕
+                let mode_gap = 2.0;
+                let remain = (avail - pick_w - 4.0 - right_w - 2.0 * mode_gap).max(0.0);
+                let slot = remain / 3.0;
+                let mode_w = slot.clamp(24.0, 56.0).min(slot);
+                // 主题默认左右内边距 6px 会把窄按钮里的文字挤掉，这里局部收紧
+                ui.style_mut().spacing.item_spacing.x = 0.0;
+                ui.style_mut().spacing.button_padding = vec2(1.0, 2.0);
+
                 let (sub_name, glyph) = MAIN_TOOLS[0].sub[3];
                 let mut text = egui::RichText::new(format!("{glyph}\n{sub_name}")).size(16.0);
                 if self.tool_picker_open { text = text.color(Color32::BLACK); }
-                let mut b = egui::Button::new(text).min_size(vec2(self.pick_w(), 56.0 * self.ui_scale));
+                let mut b = egui::Button::new(text).min_size(vec2(pick_w, 56.0 * self.ui_scale));
                 if self.tool_picker_open { b = b.fill(Color32::WHITE); }
                 if ui.add(b).clicked() {
                     self.toggle_popup(Popup::ToolPicker);
                 }
-                ui.separator();
-                // 画笔按钮三态：画笔选中 → 点选 → 画笔；点橡皮使点选变灰，再点恢复选中
-                let (label, glyph) = if self.ai_point_select_armed { ("点选", "◎") } else { ("画笔", "✒") };
-                let selected = if self.ai_point_select_armed {
-                    self.ai_point_select_mode
-                } else {
-                    !self.ai_erase_brush
-                };
-                let mut btext = egui::RichText::new(format!("{glyph} {label}")).size(14.0);
-                if !selected { btext = btext.color(Color32::from_gray(110)); }
-                let mut brush_btn = egui::Button::new(btext).min_size(vec2(72.0, 42.0));
-                if selected { brush_btn = brush_btn.fill(Color32::from_rgb(60, 128, 220)); }
+                ui.add_space(4.0);
+
+                let brush_sel = !self.ai_point_select_mode && !self.ai_lasso_select_mode && !self.ai_erase_brush;
+                let mut brush_btn = egui::Button::new(egui::RichText::new("画笔").size(12.0)).min_size(vec2(mode_w, btn_h));
+                if brush_sel { brush_btn = brush_btn.fill(Color32::from_rgb(60, 128, 220)); }
                 if ui.add(brush_btn).clicked() {
-                    if self.ai_point_select_mode {
-                        self.ai_point_select_mode = false;
-                        self.ai_point_select_armed = false;
-                        self.ai_erase_brush = false;
-                    } else {
-                        self.ai_point_select_mode = true;
-                        self.ai_point_select_armed = true;
-                        self.ai_erase_brush = false;
-                    }
-                }
-                let eraser = ui.add(egui::Button::new(egui::RichText::new("擦 橡皮").size(14.0))
-                    .min_size(vec2(64.0, 42.0))
-                    .fill(if self.ai_erase_brush { Color32::from_rgb(60, 128, 220) } else { Color32::from_gray(60) }));
-                if eraser.clicked() {
-                    self.ai_erase_brush = true;
                     self.ai_point_select_mode = false;
-                    // ai_point_select_armed 保持不变：点选态点橡皮后主按钮显示灰色「点选」，
-                    // 再点主按钮即恢复点选选中
+                    self.ai_lasso_select_mode = false;
+                    self.ai_erase_brush = false;
                 }
-                // 右侧固定组：图层按钮沿用常规底栏的 right_to_left 固定贴最右，
-                // 「处理」在其左侧固定间距，位置不随左侧控件宽度变化
-                let go_w = 90.0;
-                let gap = 12.0;
-                let right_w = go_w + gap + self.sw(56.0) + 8.0;
+                ui.add_space(mode_gap);
+                let mut point_btn = egui::Button::new(egui::RichText::new("点选").size(12.0)).min_size(vec2(mode_w, btn_h));
+                if self.ai_point_select_mode { point_btn = point_btn.fill(Color32::from_rgb(60, 128, 220)); }
+                if ui.add(point_btn).clicked() {
+                    self.ai_point_select_mode = !self.ai_point_select_mode;
+                    self.ai_lasso_select_mode = false;
+                    self.ai_erase_brush = false;
+                    self.ai_point_select_armed = true;
+                }
+                ui.add_space(mode_gap);
+                let mut lasso_btn = egui::Button::new(egui::RichText::new("圈选").size(12.0)).min_size(vec2(mode_w, btn_h));
+                if self.ai_lasso_select_mode { lasso_btn = lasso_btn.fill(Color32::from_rgb(60, 128, 220)); }
+                if ui.add(lasso_btn).clicked() {
+                    self.ai_lasso_select_mode = !self.ai_lasso_select_mode;
+                    self.ai_point_select_mode = false;
+                    self.ai_erase_brush = false;
+                    self.ai_lasso_path.clear();
+                }
+
                 ui.add_space((ui.available_width() - right_w).max(0.0));
+                // 右侧固定组恢复正常内边距，沿用常规底栏的 right_to_left 贴最右
+                ui.style_mut().spacing.button_padding = saved_pad;
                 ui.allocate_ui_with_layout(
                     vec2(right_w, 60.0 * self.ui_scale),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         self.layer_button(ui);
                         ui.add_space(gap);
-                        if self.ai_erase_busy {
-                            ui.label("处理中…");
-                        } else {
-                            let go = egui::Button::new(egui::RichText::new("处理").size(17.0))
-                                .min_size(vec2(go_w, 46.0))
-                                .fill(Color32::from_rgb(46, 140, 88));
-                            if ui.add(go).clicked() { self.ai_erase_apply(); }
-                        }
+                        let go = egui::Button::new(egui::RichText::new("处理").size(15.0))
+                            .min_size(vec2(go_w, 44.0 * self.ui_scale))
+                            .fill(Color32::from_rgb(46, 140, 88));
+                        if ui.add(go).clicked() { self.ai_erase_apply(); }
                     },
                 );
             });
-            // 第二行：小号「清空」与带加减按钮的大小滑杆（远离「处理」，不会误触）
+            // 第二行：清空、橡皮、范围+/－ 或画笔大小
             ui.horizontal(|ui| {
-                let clear = egui::Button::new(egui::RichText::new("清空").size(12.0))
-                    .min_size(vec2(46.0, 28.0));
+                ui.style_mut().spacing.item_spacing.x = 0.0;
+                ui.style_mut().spacing.button_padding = vec2(1.0, 2.0);
+                let row_h = 32.0 * self.ui_scale;
+                let small_w = self.sw(52.0);
+                let clear = egui::Button::new(egui::RichText::new("清空").size(13.0))
+                    .min_size(vec2(small_w, row_h));
                 if ui.add(clear).clicked() {
                     self.ai_erase_strokes.clear();
                     self.ai_point_selector.clear();
+                    self.ai_lasso_mask.clear();
+                    self.ai_lasso_path.clear();
                     self.ai_mask_tex_dirty = true;
                 }
-                ui.add_space(10.0);
-                if self.ai_point_select_mode {
-                    // 点选模式：滑块替换为范围+ / 范围-（照搬 adjustLineMask(±6, ±2)）
-                    let plus = ui.add(egui::Button::new(egui::RichText::new("范围+").size(14.0))
-                        .min_size(vec2(72.0, 28.0)));
+                ui.add_space(4.0);
+                // 橡皮在第二行，与「清空」同尺寸
+                let eraser_sel = !self.ai_point_select_mode && !self.ai_lasso_select_mode && self.ai_erase_brush;
+                let mut eraser_btn = egui::Button::new(egui::RichText::new("橡皮").size(13.0))
+                    .min_size(vec2(small_w, row_h));
+                if eraser_sel { eraser_btn = eraser_btn.fill(Color32::from_rgb(60, 128, 220)); }
+                if ui.add(eraser_btn).clicked() {
+                    self.ai_erase_brush = true;
+                    self.ai_point_select_mode = false;
+                    self.ai_lasso_select_mode = false;
+                }
+                ui.add_space(6.0);
+                if self.ai_point_select_mode || self.ai_lasso_select_mode {
+                    // 点选/圈选模式：滑块替换为纯几何的 范围+ / 范围-
+                    let range_w = self.sw(72.0);
+                    let plus = ui.add(egui::Button::new(egui::RichText::new("范围+").size(13.0))
+                        .min_size(vec2(range_w, row_h)));
                     if plus.clicked() {
                         let (w, h) = (doc_w(), doc_h());
-                        if self.doc_buf.len() == w * h * 4 {
+                        if self.ai_point_select_mode && self.doc_buf.len() == w * h * 4 {
                             self.ai_point_selector.adjust_last(&self.doc_buf, w, h, 6, 2);
-                            self.ai_mask_tex_dirty = true;
+                        } else if self.ai_lasso_select_mode {
+                            self.adjust_lasso_mask(6);
                         }
+                        self.ai_mask_tex_dirty = true;
                     }
-                    let minus = ui.add(egui::Button::new(egui::RichText::new("范围-").size(14.0))
-                        .min_size(vec2(72.0, 28.0)));
+                    ui.add_space(4.0);
+                    let minus = ui.add(egui::Button::new(egui::RichText::new("范围-").size(13.0))
+                        .min_size(vec2(range_w, row_h)));
                     if minus.clicked() {
                         let (w, h) = (doc_w(), doc_h());
-                        if self.doc_buf.len() == w * h * 4 {
+                        if self.ai_point_select_mode && self.doc_buf.len() == w * h * 4 {
                             self.ai_point_selector.adjust_last(&self.doc_buf, w, h, -6, -2);
-                            self.ai_mask_tex_dirty = true;
+                        } else if self.ai_lasso_select_mode {
+                            self.adjust_lasso_mask(-6);
                         }
+                        self.ai_mask_tex_dirty = true;
                     }
                 } else {
-                    if ui.add(egui::Button::new(egui::RichText::new("－").size(15.0)).min_size(vec2(26.0, 26.0))).clicked() {
-                        self.ai_erase_size = (self.ai_erase_size - 4.0).max(8.0);
+                    let step_w = self.sw(30.0);
+                    if ui.add(egui::Button::new(egui::RichText::new("－").size(14.0)).min_size(vec2(step_w, row_h))).clicked() {
+                        self.ai_erase_size = (self.ai_erase_size - 2.0).max(8.0);
                     }
-                    ui.add_sized([110.0, 20.0], egui::Slider::new(&mut self.ai_erase_size, 8.0..=120.0).show_value(true));
-                    if ui.add(egui::Button::new(egui::RichText::new("＋").size(15.0)).min_size(vec2(26.0, 26.0))).clicked() {
-                        self.ai_erase_size = (self.ai_erase_size + 4.0).min(120.0);
+                    ui.add_sized([self.sw(140.0), 24.0], egui::Slider::new(&mut self.ai_erase_size, 8.0..=120.0).show_value(true));
+                    if ui.add(egui::Button::new(egui::RichText::new("＋").size(14.0)).min_size(vec2(step_w, row_h))).clicked() {
+                        self.ai_erase_size = (self.ai_erase_size + 2.0).min(120.0);
                     }
                 }
             });
         });
+    }
+
+    /// 独立「液化」工具的底部控件条：
+    /// 第一排 = 工具槽 + 清空/撤销/推·膨胀·收缩 + 确定/图层；
+    /// 第二排 = 大小 / 力度两个滑杆平分整行，绝不挤出屏幕。
+    /// AI 消除等待条：推理期间显示工具/图层入口和「取消」，完成后自动落盘（无「应用」按钮）
+    fn ai_erase_preview_bar(&mut self, ui: &mut Ui) {
+        let saved_pad = ui.style().spacing.button_padding;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let right_w = self.sw(56.0) + 4.0;
+                let pick_w = self.pick_w();
+                ui.style_mut().spacing.item_spacing.x = 0.0;
+                ui.style_mut().spacing.button_padding = vec2(0.0, 2.0);
+                let (sub_name, glyph) = MAIN_TOOLS[self.main_tool].sub[self.sub_per_tool[self.main_tool]];
+                let mut text = egui::RichText::new(format!("{glyph}\n{sub_name}")).size(16.0);
+                if self.tool_picker_open { text = text.color(Color32::BLACK); }
+                let mut b = egui::Button::new(text).min_size(vec2(pick_w, 56.0 * self.ui_scale));
+                if self.tool_picker_open { b = b.fill(Color32::WHITE); }
+                if ui.add(b).clicked() { self.toggle_popup(Popup::ToolPicker); }
+                ui.add_space((ui.available_width() - right_w).max(0.0));
+                ui.style_mut().spacing.button_padding = saved_pad;
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, 60.0 * self.ui_scale),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        self.layer_button(ui);
+                    },
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.style_mut().spacing.item_spacing.x = 0.0;
+                ui.style_mut().spacing.button_padding = vec2(1.0, 2.0);
+                let row_h = 32.0 * self.ui_scale;
+                let cancel_w = self.sw(80.0);
+                ui.add_space((ui.available_width() - cancel_w).max(0.0));
+                if ui.add(egui::Button::new(egui::RichText::new("取消").size(12.0)).min_size(vec2(cancel_w, row_h))).clicked() {
+                    self.ai_erase_preview_cancel();
+                }
+            });
+        });
+    }
+
+    fn liquify_bar(&mut self, ui: &mut Ui) {
+        let saved_pad = ui.style().spacing.button_padding;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let avail = ui.available_width();
+                let go_w = self.sw(76.0);
+                let gap = self.sw(8.0);
+                let right_w = go_w + gap + self.sw(56.0) + 4.0;
+                let pick_w = self.pick_w();
+                let btn_h = 40.0 * self.ui_scale;
+                let mode_gap = 2.0;
+                let remain = (avail - pick_w - 4.0 - right_w - 4.0 * mode_gap).max(0.0);
+                let slot = remain / 5.0;
+                let mode_w = slot.clamp(24.0, 48.0).min(slot);
+                ui.style_mut().spacing.item_spacing.x = 0.0;
+                ui.style_mut().spacing.button_padding = vec2(0.0, 2.0);
+                let (sub_name, glyph) = MAIN_TOOLS[0].sub[4];
+                let mut text = egui::RichText::new(format!("{glyph}\n{sub_name}")).size(16.0);
+                if self.tool_picker_open { text = text.color(Color32::BLACK); }
+                let mut b = egui::Button::new(text).min_size(vec2(pick_w, 56.0 * self.ui_scale));
+                if self.tool_picker_open { b = b.fill(Color32::WHITE); }
+                if ui.add(b).clicked() {
+                    self.toggle_popup(Popup::ToolPicker);
+                }
+                ui.add_space(4.0);
+                if ui.add(egui::Button::new(egui::RichText::new("清空").size(11.0)).min_size(vec2(mode_w, btn_h))).clicked() {
+                    self.liquify_clear_strokes();
+                }
+                ui.add_space(mode_gap);
+                if ui.add(egui::Button::new(egui::RichText::new("撤销").size(11.0)).min_size(vec2(mode_w, btn_h))).clicked() {
+                    self.liquify_undo_stroke();
+                }
+                ui.add_space(mode_gap);
+                for (label, kind) in [
+                    ("推", LiquifyMode::Push),
+                    ("膨胀", LiquifyMode::Bloat),
+                    ("收缩", LiquifyMode::Shrink),
+                ] {
+                    let mut b = egui::Button::new(egui::RichText::new(label).size(11.0)).min_size(vec2(mode_w, btn_h));
+                    if self.ai_liquify_kind == kind { b = b.fill(Color32::from_rgb(60, 128, 220)); }
+                    if ui.add(b).clicked() { self.ai_liquify_kind = kind; }
+                    ui.add_space(mode_gap);
+                }
+                ui.add_space((ui.available_width() - right_w).max(0.0));
+                ui.style_mut().spacing.button_padding = saved_pad;
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, 60.0 * self.ui_scale),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        self.layer_button(ui);
+                        ui.add_space(gap);
+                        let go = egui::Button::new(egui::RichText::new("确定").size(15.0))
+                            .min_size(vec2(go_w, 44.0 * self.ui_scale))
+                            .fill(Color32::from_rgb(46, 140, 88));
+                        if ui.add(go).clicked() { self.liquify_commit(); }
+                    },
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.style_mut().spacing.item_spacing.x = 0.0;
+                ui.style_mut().spacing.button_padding = vec2(1.0, 2.0);
+                let avail_w = ui.ctx().content_rect().width().min(ui.available_width());
+                let slider_w = ((avail_w - 24.0) * 0.5).max(80.0);
+                let r_label = format!("大小{}", self.ai_liquify_radius.round() as i32);
+                let s_label = format!("力度{:.2}", self.ai_liquify_strength);
+                let mut slider = |ui: &mut Ui, label: String, val: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32| {
+                    ui.allocate_ui_with_layout(
+                        vec2(slider_w, 30.0 * self.ui_scale),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.style_mut().spacing.item_spacing.x = 2.0;
+                            ui.label(egui::RichText::new(label).size(11.0));
+                            let (lo, hi) = (*range.start(), *range.end());
+                            // 预留标签(48)+两按钮(40)+间距(6)，按整块 slider_w 预算滑杆长，窄屏不溢出
+                            let sw = (slider_w - 100.0).max(16.0).min(120.0);
+                            ui.style_mut().spacing.slider_width = sw;
+                            if ui.add(egui::Button::new("-").min_size(vec2(20.0, 20.0))).clicked() {
+                                *val = (*val - step).clamp(lo, hi);
+                            }
+                            ui.add(egui::Slider::new(val, range).show_value(false));
+                            if ui.add(egui::Button::new("+").min_size(vec2(20.0, 20.0))).clicked() {
+                                *val = (*val + step).clamp(lo, hi);
+                            }
+                        },
+                    );
+                };
+                slider(ui, r_label, &mut self.ai_liquify_radius, 10.0..=200.0, 1.0);
+                ui.add_space(8.0);
+                slider(ui, s_label, &mut self.ai_liquify_strength, 0.1..=1.0, 0.05);
+            });
+        });
+    }
+
+    // ───────────── 独立液化工具（向前变形 / 瘦脸瘦身） ─────────────
+
+    /// 进入液化：只锁定当前活动图层为基准（不把其它图层烘进来），初始化位移场与预览
+    fn liquify_begin(&mut self) {
+        let (w, h) = (doc_w(), doc_h());
+        if w == 0 || h == 0 || self.layers.is_empty() { return; }
+        self.ai_liquify_before = Some(self.capture());
+        self.ai_liquify_layer = self.current_layer.min(self.layers.len() - 1);
+        self.ai_liquify_base = rasterize_layer(&self.layers[self.ai_liquify_layer]);
+        if self.ai_liquify_base.len() != w * h * 4 {
+            self.ai_liquify_base = vec![0u8; w * h * 4];
+        }
+        self.ai_liquify_buf = self.ai_liquify_base.clone();
+        self.ai_liquify_field = vec![0.0; w * h * 2];
+        self.ai_liquify_strokes.clear();
+        self.ai_liquify_active = true;
+        self.ai_liquify_tex_dirty = true;
+    }
+
+    /// 追加最新一段笔画并局部重采样（跟手实时预览）
+    fn liquify_append(&mut self, from: usize) {
+        let (w, h) = (doc_w(), doc_h());
+        if !self.ai_liquify_active || self.ai_liquify_base.len() != w * h * 4 { return; }
+        let Some(stroke) = self.ai_liquify_strokes.last().cloned() else { return; };
+        liquify::append_segment(
+            &mut self.ai_liquify_field, &self.ai_liquify_base, &mut self.ai_liquify_buf,
+            &stroke, from, w, h, self.selection.as_deref(),
+        );
+        self.ai_liquify_tex_dirty = true;
+    }
+
+    /// 按全部剩余笔画整体重建位移场（撤销一笔/清空后保持与逐段追加一致）
+    fn liquify_rebuild(&mut self) {
+        let (w, h) = (doc_w(), doc_h());
+        if !self.ai_liquify_active || self.ai_liquify_base.len() != w * h * 4 { return; }
+        liquify::rebuild(
+            &mut self.ai_liquify_field, &self.ai_liquify_base, &mut self.ai_liquify_buf,
+            &self.ai_liquify_strokes, w, h, self.selection.as_deref(),
+        );
+        self.ai_liquify_tex_dirty = true;
+    }
+
+    fn liquify_undo_stroke(&mut self) {
+        if self.ai_liquify_strokes.pop().is_none() { return; }
+        self.liquify_rebuild();
+    }
+
+    fn liquify_clear_strokes(&mut self) {
+        self.ai_liquify_strokes.clear();
+        self.liquify_rebuild();
+    }
+
+    /// 点「确定」：把变形后的当前图层写回进入液化时锁定的那一层，记一条撤销后退出液化
+    fn liquify_commit(&mut self) {
+        if !self.ai_liquify_active { return; }
+        let (w, h) = (doc_w(), doc_h());
+        if self.ai_liquify_buf.len() == w * h * 4 && !self.ai_liquify_strokes.is_empty() {
+            let before = self.ai_liquify_before.take().unwrap_or_else(|| self.capture());
+            let li = self.ai_liquify_layer.min(self.layers.len().saturating_sub(1));
+            let mut ext = rasterize_layer_ext(&self.layers[li]);
+            for y in 0..h {
+                for x in 0..w {
+                    if let Some(sel) = &self.selection {
+                        if sel[y * w + x] == 0 { continue; }
+                    }
+                    let i = (y * w + x) * 4;
+                    if let Some(d) = ext.px_at_mut(x as i32, y as i32) {
+                        d.copy_from_slice(&self.ai_liquify_buf[i..i + 4]);
+                    }
+                }
+            }
+            commit_ext(&mut self.layers[li], ext);
+            self.push_undo("液化", before);
+            self.mark_dirty();
+            self.say("液化已完成");
+        }
+        self.liquify_clear_state();
+    }
+
+    /// 丢弃液化预览（不落盘、不记撤销）
+    fn liquify_clear_state(&mut self) {
+        self.ai_liquify_active = false;
+        self.ai_liquify_before = None;
+        self.ai_liquify_strokes.clear();
+        self.ai_liquify_base.clear();
+        self.ai_liquify_buf.clear();
+        self.ai_liquify_field.clear();
+        self.ai_liquify_tex = None;
+        self.ai_liquify_tex_dirty = false;
+    }
+
+    /// 液化预览纹理：用变形后的当前图层替换原图层，再与其余可见图层正常合成
+    /// （只脏时上传 GPU）。这样既能看到真实最终画面，也不会把底图烤进当前层。
+    fn rebuild_liquify_tex(&mut self, ctx: &egui::Context) {
+        if !self.ai_liquify_tex_dirty || !self.ai_liquify_active { return; }
+        let (w, h) = (doc_w(), doc_h());
+        if self.ai_liquify_buf.len() != w * h * 4 { return; }
+        let preview = self.composite_with_layer_override(self.ai_liquify_layer, &self.ai_liquify_buf);
+        self.ai_liquify_tex = Some(ctx.load_texture(
+            "ai_liquify_preview",
+            egui::ColorImage::from_rgba_unmultiplied([w, h], &preview),
+            egui::TextureOptions::LINEAR,
+        ));
+        self.ai_liquify_tex_dirty = false;
+    }
+
+    /// 合成所有可见图层，其中 `override_idx` 用 `override_rgba` 替代（液化/局部替换预览）
+    fn composite_with_layer_override(&self, override_idx: usize, override_rgba: &[u8]) -> Vec<u8> {
+        let (w, h) = (doc_w(), doc_h());
+        let mut acc = vec![0u8; w * h * 4];
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if Some(idx) == self.text_edit_layer || !layer.visible { continue; }
+            let buf = if idx == override_idx && override_rgba.len() == w * h * 4 {
+                override_rgba.to_vec()
+            } else {
+                rasterize_layer(layer)
+            };
+            blend_onto(&mut acc, &buf, layer.alpha, layer.blend);
+        }
+        acc
     }
 
     /// 把涂抹笔画光栅化为 0..255 掩码（文档中心原点 → 左上原点），画笔写 255、橡皮写 0
@@ -10023,6 +10933,17 @@ impl PSTouchApp {
         // 再按笔画顺序叠加，切回画笔后橡皮也能擦掉点选选中的部分
         for (i, &v) in self.ai_point_selector.combined(w, h).iter().enumerate() {
             if v { mask[i] = 255; }
+        }
+        // 圈选：画圈过程中实时显示闭合套索内的红罩；抬指后显示抠图结果（含兜底圈）
+        if self.ai_lasso_path.len() >= 3 {
+            let poly = Self::lasso_poly_mask(&self.ai_lasso_path, w, h);
+            for (i, &v) in poly.iter().enumerate() {
+                if v > mask[i] { mask[i] = v; }
+            }
+        } else if self.ai_lasso_mask.len() == w * h {
+            for (i, &v) in self.ai_lasso_mask.iter().enumerate() {
+                if v > mask[i] { mask[i] = v; }
+            }
         }
         let hw = w as f32 * 0.5;
         let hh = h as f32 * 0.5;
@@ -10074,7 +10995,8 @@ impl PSTouchApp {
                 rgba[i * 4] = 255;
                 rgba[i * 4 + 1] = 50;
                 rgba[i * 4 + 2] = 50;
-                rgba[i * 4 + 3] = 110; // 固定不透明度，与涂抹次数无关
+                // 二值掩码固定 110，圈选软边按 alpha 渐隐以显示羽化范围
+                rgba[i * 4 + 3] = if m == 255 { 110 } else { (m as f32 * 110.0 / 255.0) as u8 };
             }
         }
         rgba
@@ -10093,15 +11015,9 @@ impl PSTouchApp {
         self.ai_mask_tex_dirty = false;
     }
 
-    /// 把当前可见合成图与掩码交给后台线程推理，不阻塞 UI
-    fn ai_erase_apply(&mut self) {
-        if self.ai_erase_busy { return; }
-        if self.ai_erase_strokes.is_empty() && self.ai_point_selector.region_count() == 0 {
-            self.say("请先涂抹或点选要消除的区域");
-            return;
-        }
+    /// 当前可见图层合成 RGB（与 AI 消除输入一致，不依赖 doc_buf 是否已刷新）
+    fn composite_visible_rgb(&self) -> Vec<u8> {
         let (w, h) = (doc_w(), doc_h());
-        // 直接从当前图层合成，不依赖 doc_buf 是否已刷新（避免 doc_dirty 时吞掉「处理」点击）
         let mut acc = vec![0u8; w * h * 4];
         for (idx, layer) in self.layers.iter().enumerate() {
             if Some(idx) == self.text_edit_layer { continue; }
@@ -10110,39 +11026,128 @@ impl PSTouchApp {
             blend_onto(&mut acc, &buf, layer.alpha, layer.blend);
         }
         let mut rgb = Vec::with_capacity(w * h * 3);
-        for px in acc.chunks_exact(4) {
-            rgb.extend_from_slice(&px[..3]);
-        }
-        let mask = self.ai_erase_mask(w, h);
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let slot2 = slot.clone();
+        for px in acc.chunks_exact(4) { rgb.extend_from_slice(&px[..3]); }
+        rgb
+    }
+
+    /// 后台跑原版 libclair.so 消除：引擎在固定单线程 dispatcher 上独占，连续处理无串帧。
+    fn start_ai_erase(&mut self, rgb: Vec<u8>, mask: Vec<u8>, from_sel: bool) {
+        let (w, h) = (doc_w(), doc_h());
+        let job = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let j = job.clone();
         self.ai_erase_busy = true;
-        self.ai_erase_job = Some(slot);
+        self.ai_erase_preview = Some(AiErasePreview {
+            mask, from_sel, result: None, job,
+        });
+        self.ai_erase_preview_tex = None;
+        self.ai_erase_preview_tex_dirty = true;
+        let m = self.ai_erase_preview.as_ref().unwrap().mask.clone();
         std::thread::spawn(move || {
-            let res = crate::pstouch_inpaint::inpaint_rgb(&rgb, w, h, &mask);
-            if let Ok(mut g) = slot2.lock() { *g = Some(res); }
+            let r = crate::pstouch_inpaint::inpaint_clair_rgb(&rgb, w, h, &m);
+            if let Ok(mut g) = j.lock() { *g = Some(r); }
         });
     }
 
-    /// 每帧检查后台推理结果；成功后只把掩码区写回当前图层并记一条撤销
+    /// 把当前可见合成图与掩码交给后台线程推理，不阻塞 UI
+    fn ai_erase_apply(&mut self) {
+        if self.ai_erase_busy || self.ai_erase_preview.is_some() { return; }
+        let lasso_ready = self.ai_lasso_mask.iter().any(|&v| v > 0);
+        if self.ai_erase_strokes.is_empty() && self.ai_point_selector.region_count() == 0 && !lasso_ready {
+            self.say("请先涂抹、点选或圈选要消除的区域");
+            return;
+        }
+        let (w, h) = (doc_w(), doc_h());
+        let rgb = self.composite_visible_rgb();
+        let mask = self.ai_erase_mask(w, h);
+        self.start_ai_erase(rgb, mask, false);
+    }
+
+    /// 从当前选区直接发起 AI 消除：不管选区怎么建立，只消除选中的像素
+    fn ai_erase_apply_selection(&mut self) {
+        if self.ai_erase_busy || self.ai_erase_preview.is_some() {
+            return;
+        }
+        let (w, h) = (doc_w(), doc_h());
+        let Some(sel) = self.selection.as_ref() else {
+            self.say("请先建立选区，再点「AI消除」");
+            return;
+        };
+        if sel.len() != w * h || !sel.iter().any(|&v| v > 0) {
+            self.say("当前选区为空，请先建立选区");
+            return;
+        }
+        // 选区（魔棒/快速选择/羽化选区）可能自带抗锯齿灰度，必须二值化后
+        // 才能送进 AI 消除模型
+        let mask = crate::pstouch_inpaint::binarize_mask(sel);
+        let rgb = self.composite_visible_rgb();
+        self.ai_erase_sel_mask = Some(mask.clone());
+        self.start_ai_erase(rgb, mask, true);
+    }
+
+    /// 每帧取回后台消除结果：处理完成直接写入图层并记撤销（可点右上角历史/返回撤销），
+    /// 不再要求用户多点一次「应用」。
     fn poll_ai_erase(&mut self) {
-        if !self.ai_erase_busy { return; }
-        let done = self.ai_erase_job.as_ref()
-            .and_then(|j| j.lock().ok().and_then(|mut g| g.take()));
+        self.poll_ai_lasso();
+        if self.ai_erase_preview.is_none() { return; }
+        let done = self.ai_erase_preview.as_ref()
+            .and_then(|p| p.job.lock().ok().and_then(|mut g| g.take()));
         if let Some(res) = done {
-            self.ai_erase_busy = false;
-            self.ai_erase_job = None;
             match res {
-                Ok(rgb) => self.ai_erase_commit(rgb),
-                Err(e) => self.say(format!("AI 消除失败：{e}")),
+                Ok(rgb) => {
+                    let Some(pv) = self.ai_erase_preview.take() else { return; };
+                    self.ai_erase_busy = false;
+                    self.ai_erase_preview_tex = None;
+                    self.ai_erase_preview_tex_dirty = false;
+                    let from_sel = pv.from_sel || self.ai_erase_sel_mask.is_some();
+                    self.ai_erase_sel_mask = None;
+                    self.ai_erase_commit(rgb, &pv.mask, from_sel);
+                }
+                Err(e) => {
+                    self.say(format!("AI 消除失败：{e}"));
+                    self.ai_erase_preview_cancel();
+                }
             }
         }
     }
 
-    fn ai_erase_commit(&mut self, rgb: Vec<u8>) {
+    /// 取消预览：不落盘、不记撤销
+    fn ai_erase_preview_cancel(&mut self) {
+        self.ai_erase_preview = None;
+        self.ai_erase_busy = false;
+        self.ai_erase_preview_tex = None;
+        self.ai_erase_preview_tex_dirty = false;
+        self.ai_erase_sel_mask = None;
+    }
+
+    /// 预览纹理：把消除结果在掩码内的像素贴到合成底图上
+    fn rebuild_ai_erase_preview_tex(&mut self, ctx: &egui::Context) {
+        if !self.ai_erase_preview_tex_dirty { return; }
         let (w, h) = (doc_w(), doc_h());
-        if rgb.len() != w * h * 3 { return; }
-        let mask = self.ai_erase_mask(w, h);
+        let Some(pv) = self.ai_erase_preview.as_ref() else { return; };
+        let Some(pred) = pv.result.as_deref() else {
+            self.ai_erase_preview_tex = None;
+            self.ai_erase_preview_tex_dirty = false;
+            return;
+        };
+        if pred.len() != w * h * 3 || pv.mask.len() != w * h { return; }
+        let mut rgb = self.composite_visible_rgb();
+        for i in 0..w * h {
+            if pv.mask[i] == 0 { continue; }
+            rgb[i * 3..i * 3 + 3].copy_from_slice(&pred[i * 3..i * 3 + 3]);
+        }
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for px in rgb.chunks_exact(3) { rgba.extend_from_slice(&[px[0], px[1], px[2], 255]); }
+        self.ai_erase_preview_tex = Some(ctx.load_texture(
+            "ai_erase_preview",
+            egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+            egui::TextureOptions::LINEAR,
+        ));
+        self.ai_erase_preview_tex_dirty = false;
+    }
+
+    fn ai_erase_commit(&mut self, rgb: Vec<u8>, mask: &[u8], from_sel: bool) {
+        let (w, h) = (doc_w(), doc_h());
+        if rgb.len() != w * h * 3 || mask.len() != w * h { return; }
         let before = self.capture();
         let li = self.current_layer;
         let mut ext = rasterize_layer_ext(&self.layers[li]);
@@ -10160,11 +11165,143 @@ impl PSTouchApp {
         }
         commit_ext(&mut self.layers[li], ext);
         self.push_undo("AI 消除", before);
+        if from_sel && self.selection.is_some() {
+            // 从选区发起的消除：再记一步「取消选择」，方便看清效果；
+            // 点一次上一步选区回来，再点一次才恢复消除前的画面
+            self.sel_clear();
+        }
         self.ai_erase_strokes.clear();
         self.ai_point_selector.clear();
+        self.ai_lasso_mask.clear();
+        self.ai_erase_sel_mask = None;
+        self.ai_mask_cache.clear();
         self.ai_mask_tex_dirty = true;
         self.doc_dirty = true;
-        self.say("AI 消除已完成");
+    }
+
+    /// 套索闭合路径 → 0..255 掩码（文档中心原点坐标，复用选框的射线法填充）
+    fn lasso_poly_mask(path: &[Pos2], w: usize, h: usize) -> Vec<u8> {
+        let mut m = vec![0u8; w * h];
+        if path.len() < 3 { return m; }
+        let (hw, hh) = (w as f32 * 0.5, h as f32 * 0.5);
+        let x0 = path.iter().map(|p| p.x).fold(f32::INFINITY, f32::min).max(-hw) + hw;
+        let x1 = path.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max).min(hw) + hw;
+        let y0 = path.iter().map(|p| p.y).fold(f32::INFINITY, f32::min).max(-hh) + hh;
+        let y1 = path.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max).min(hh) + hh;
+        for y in (y0.floor().max(0.0) as usize)..(y1.ceil().min(h as f32) as usize) {
+            for x in (x0.floor().max(0.0) as usize)..(x1.ceil().min(w as f32) as usize) {
+                let p = Pos2::new(x as f32 + 0.5 - hw, y as f32 + 0.5 - hh);
+                if winding_in_poly(p, path) { m[y * w + x] = 255; }
+            }
+        }
+        fill_poly_holes(&mut m, w, h);
+        m
+    }
+
+    /// 套索路径包围盒（左上原点，留 6px 给边缘外延）
+    fn lasso_bbox(path: &[Pos2], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+        let (hw, hh) = (w as f32 * 0.5, h as f32 * 0.5);
+        let x0 = path.iter().map(|p| p.x).fold(f32::INFINITY, f32::min) + hw;
+        let x1 = path.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max) + hw;
+        let y0 = path.iter().map(|p| p.y).fold(f32::INFINITY, f32::min) + hh;
+        let y1 = path.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max) + hh;
+        let pad = 6.0;
+        let x0 = (x0 - pad).floor().clamp(0.0, w as f32 - 1.0) as usize;
+        let y0 = (y0 - pad).floor().clamp(0.0, h as f32 - 1.0) as usize;
+        let x1 = (x1 + pad).ceil().clamp(1.0, w as f32) as usize;
+        let y1 = (y1 + pad).ceil().clamp(1.0, h as f32) as usize;
+        if x1 - x0 < 8 || y1 - y0 < 8 { None } else { Some((x0, y0, x1, y1)) }
+    }
+
+    /// 圈选：在套索范围内跑最早那套 SalientObjSeg 二值分割（硬边、带白边、不做羽化），
+    /// 再向外延伸若干像素；与用户画的圈合并，圈本身就是兜底，失败也不影响「处理」。
+    fn ai_lasso_detect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, poly: &[u8]) {
+        let (w, h) = (doc_w(), doc_h());
+        let rgb = self.composite_visible_rgb();
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        if cw < 8 || ch < 8 || rgb.len() != w * h * 3 || poly.len() != w * h {
+            return;
+        }
+        let mut crop_rgb = Vec::with_capacity(cw * ch * 3);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                if poly[i] == 0 {
+                    // 套索外一律填白：让模型只看到圈内的物体，而不是整块矩形
+                    crop_rgb.extend_from_slice(&[255, 255, 255]);
+                } else {
+                    let s = i * 3;
+                    crop_rgb.extend_from_slice(&rgb[s..s + 3]);
+                }
+            }
+        }
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot2 = slot.clone();
+        self.ai_lasso_busy = true;
+        self.ai_lasso_job = Some(slot);
+        std::thread::spawn(move || {
+            use crate::pstouch_smart_select as ss;
+            let res = (|| -> Result<(usize, usize, usize, usize, Vec<u8>), String> {
+                // 用最早那套 SalientObjSeg 原始二值输出，不做引导羽化，保留硬边/白边
+                let alpha = ss::segment_salient_hard(&crop_rgb, cw, ch)?;
+                // 硬边向外延伸 6px，把外沿过渡与白边一并纳入消除
+                let expanded = crate::pstouch_point_select::dilate_alpha_circle(&alpha, cw, ch, 6);
+                Ok((x0, y0, cw, ch, expanded))
+            })();
+            if let Ok(mut g) = slot2.lock() { *g = Some(res); }
+        });
+        self.say("圈选抠图中…");
+    }
+
+    fn poll_ai_lasso(&mut self) {
+        if !self.ai_lasso_busy { return; }
+        let done = self.ai_lasso_job.as_ref()
+            .and_then(|j| j.lock().ok().and_then(|mut g| g.take()));
+        if let Some(res) = done {
+            self.ai_lasso_busy = false;
+            self.ai_lasso_job = None;
+            let (w, h) = (doc_w(), doc_h());
+            if self.ai_lasso_mask.len() != w * h { return; }
+            let poly = self.ai_lasso_mask.clone();
+            match res {
+                Ok((x0, y0, cw, ch, crop_alpha)) => {
+                    if crop_alpha.len() == cw * ch && x0 + cw <= w && y0 + ch <= h {
+                        let mut cut = vec![0u8; w * h];
+                        for y in 0..ch {
+                            let d0 = (y0 + y) * w + x0;
+                            cut[d0..d0 + cw].copy_from_slice(&crop_alpha[y * cw..(y + 1) * cw]);
+                        }
+                        // 以模型抠图结果为主，限制在套索附近（最多外扩 6px），
+                        // 允许减掉圈内多余区域；只有模型完全没识别出前景时才用套索兜底
+                        let allowed = crate::pstouch_point_select::dilate_alpha_circle(&poly, w, h, 6);
+                        let mut merged = vec![0u8; w * h];
+                        for i in 0..w * h {
+                            merged[i] = cut[i].min(allowed[i]);
+                        }
+                        if merged.iter().filter(|&&v| v > 0).count() < 64 {
+                            self.ai_lasso_mask = poly;
+                            self.say("圈选抠图未识别到主体，已按你画的圈消除");
+                        } else {
+                            self.ai_lasso_mask = merged;
+                            self.say("圈选抠图完成，点「处理」即可消除");
+                        }
+                        self.ai_mask_tex_dirty = true;
+                    }
+                }
+                Err(e) => self.say(format!("圈选抠图未完成（{e}），已按你画的圈消除")),
+            }
+        }
+    }
+
+    /// 圈选后的纯几何扩缩（范围+/-），不看颜色
+    fn adjust_lasso_mask(&mut self, delta: i32) {
+        let (w, h) = (doc_w(), doc_h());
+        if self.ai_lasso_mask.len() != w * h { return; }
+        self.ai_lasso_mask = if delta > 0 {
+            crate::pstouch_point_select::dilate_alpha_circle(&self.ai_lasso_mask, w, h, 6)
+        } else {
+            crate::pstouch_point_select::erode_alpha_circle(&self.ai_lasso_mask, w, h, 6)
+        };
     }
 
     // ---- 智能抠图（魔棒组 → 智能抠图）：自动选区 → 引导滤波软边 → 实时抠图预览 → 确定 ----
@@ -10678,11 +11815,11 @@ impl PSTouchApp {
                     ui.add_space(10.0);
                 }
                 if ui.add(egui::Button::new(egui::RichText::new("－").size(15.0)).min_size(vec2(26.0, 26.0))).clicked() {
-                    self.smart_sel_size = (self.smart_sel_size - 4.0).max(6.0);
+                    self.smart_sel_size = (self.smart_sel_size - 2.0).max(6.0);
                 }
                 ui.add_sized([110.0, 20.0], egui::Slider::new(&mut self.smart_sel_size, 6.0..=120.0).show_value(true));
                 if ui.add(egui::Button::new(egui::RichText::new("＋").size(15.0)).min_size(vec2(26.0, 26.0))).clicked() {
-                    self.smart_sel_size = (self.smart_sel_size + 4.0).min(120.0);
+                    self.smart_sel_size = (self.smart_sel_size + 2.0).min(120.0);
                 }
             });
             if let Some(err) = &self.smart_sel_error {
@@ -10690,6 +11827,11 @@ impl PSTouchApp {
                     .color(Color32::from_rgb(255, 130, 130)));
             }
         });
+    }
+
+    /// 当前是否选中了独立的「液化」工具（仿制图章组第 5 个子工具，与 AI 消除平级）
+    fn liquify_tool_active(&self) -> bool {
+        self.main_tool == 0 && self.sub_per_tool[0] == 4
     }
 
     /// 是否有其他底栏工作模式占用界面（调节/滤镜/变换/扭曲/操控变形/文字等）。
@@ -10775,9 +11917,19 @@ impl PSTouchApp {
             self.layer_info_bar(ui);
             return;
         }
-        // AI 消除 / 智能抠图：工具态底栏，优先级最低——
-        // 任何后续工作模式都由上面先行返回，不会再由这两个工具霸占底栏。
+        // AI 消除 / 液化 / 智能抠图：工具态底栏，优先级最低——
+        // 任何后续工作模式都由上面先行返回，不会再由这几个工具霸占底栏。
         if !self.overlay_mode_active() {
+            // AI 消除等待条：推理期间可取消，完成后自动落盘（优先级高于工具底栏）
+            if self.ai_erase_preview.is_some() {
+                self.ai_erase_preview_bar(ui);
+                return;
+            }
+            // 液化（仿制图章组 → 液化，与 AI 消除平级）：独立底栏
+            if self.liquify_tool_active() {
+                self.liquify_bar(ui);
+                return;
+            }
             // AI 消除（仿制图章组 → AI消除）：画笔/橡皮 + 大小 + 处理按钮
             if self.main_tool == 0 && self.sub_per_tool[0] == 3 {
                 self.ai_erase_bar(ui);
@@ -10821,6 +11973,8 @@ impl PSTouchApp {
                 let is_color = (self.main_tool, *name) == (1, "颜色");
                 let is_tol = (self.main_tool, *name) == (2, "容差");
                 let is_cont = (self.main_tool, *name) == (2, "连续");
+                let is_sel_brush = self.main_tool == 2 && *name == "画笔"
+                    && (self.sub_per_tool[2] == 1 || self.sub_per_tool[2] == 2);
                 let clicked = if is_color {
                     // 圆点用 brush_color 着色（所见即所得），名称用普通文字色。
                     // 先放一个带两行占位的按钮保证尺寸与点击区，再用 painter 叠加真正内容。
@@ -10832,6 +11986,10 @@ impl PSTouchApp {
                         egui::FontId::proportional(16.0), self.brush_color,
                     );
                     resp.clicked()
+                } else if is_sel_brush {
+                    // 快速选择 / 画笔选择：底栏格直接显示各自的笔刷半径，点开可调
+                    let size = if self.sub_per_tool[2] == 2 { self.sel_brush_size } else { self.quick_brush_size };
+                    ui.button(egui::RichText::new(format!("{}\n画笔", size as i32)).size(14.0)).clicked()
                 } else if is_tol {
                     // 容差格实时显示当前值：快速选择与魔棒各自记忆（PD 引擎同款 0..100）
                     let tol = if self.main_tool == 2 && self.sub_per_tool[2] == 1 {
@@ -10896,11 +12054,62 @@ impl PSTouchApp {
                     _ => self.say(format!("「{name}」待接入")),
                 }
             }
-            // 最右：图层（layerPanelButton：panelIconLayers，打开右侧图层面板）
+            // 最右：图层（layerPanelButton：panelIconLayers，打开右侧图层面板）；
+            // 魔棒组与选框组（除智能抠图）在图层左边增加「AI消除」，直接消除当前选区
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.layer_button(ui);
+                let sel_tool = (self.main_tool == 2 && self.sub_per_tool[2] != 3)
+                    || self.main_tool == 3;
+                if sel_tool && !self.overlay_mode_active() {
+                    ui.add_space(4.0);
+                    let saved_pad = ui.style().spacing.button_padding;
+                    ui.style_mut().spacing.button_padding = vec2(1.0, 2.0);
+                    let btn = egui::Button::new(egui::RichText::new("AI消除").size(12.0))
+                        .min_size(vec2(self.sw(56.0), 44.0 * self.ui_scale))
+                        .fill(Color32::from_rgb(46, 140, 88));
+                    if ui.add(btn).clicked() {
+                        self.ai_erase_apply_selection();
+                    }
+                    ui.style_mut().spacing.button_padding = saved_pad;
+                }
             });
         });
+
+        // 选区类工具（魔棒组除智能抠图外 + 选框组，与上方「AI消除」按钮同范围）的底栏第二排：
+        // 利用原先空着的底部空间放 5 个选区微调按钮，等宽铺满不越界。
+        let sel_tool = (self.main_tool == 2 && self.sub_per_tool[2] != 3)
+            || self.main_tool == 3;
+        if sel_tool && !self.overlay_mode_active() {
+            ui.horizontal(|ui| {
+                let saved_pad = ui.style().spacing.button_padding;
+                ui.style_mut().spacing.button_padding = vec2(2.0, 2.0);
+                let gap = 4.0;
+                ui.spacing_mut().item_spacing.x = gap;
+                let btn_w = ((ui.available_width() - gap * 4.0) / 5.0).max(40.0);
+                let btn_h = 36.0 * self.ui_scale;
+                let label_sz = 13.0 * self.ui_scale.min(1.15);
+                if ui.add(egui::Button::new(egui::RichText::new("清空").size(label_sz)).min_size(vec2(btn_w, btn_h))).clicked() {
+                    if self.selection.is_some() {
+                        self.sel_clear();
+                    } else {
+                        self.say("当前没有选区");
+                    }
+                }
+                if ui.add(egui::Button::new(egui::RichText::new("扩大").size(label_sz)).min_size(vec2(btn_w, btn_h))).clicked() {
+                    self.sel_grow_shrink_1px(true);
+                }
+                if ui.add(egui::Button::new(egui::RichText::new("缩小").size(label_sz)).min_size(vec2(btn_w, btn_h))).clicked() {
+                    self.sel_grow_shrink_1px(false);
+                }
+                if ui.add(egui::Button::new(egui::RichText::new("反选").size(label_sz)).min_size(vec2(btn_w, btn_h))).clicked() {
+                    self.sel_invert();
+                }
+                if ui.add(egui::Button::new(egui::RichText::new("选择像素").size(label_sz)).min_size(vec2(btn_w, btn_h))).clicked() {
+                    self.op_select_pixels();
+                }
+                ui.style_mut().spacing.button_padding = saved_pad;
+            });
+        }
     }
 
     /// 居中九宫格弹出面板
@@ -10927,7 +12136,7 @@ impl PSTouchApp {
             win = win.min_width((360.0 * self.ui_scale).min(ctx.content_rect().width() - 16.0).max(240.0));
         }
         win.show(ctx, |ui| {
-            // 明确的关闭按钮（✕）：只由用户主动点它或顶栏同按钮关闭面板，杜绝点击间隙误关
+            // 明确的关闭按钮（✕）；此外统一支持「点击弹窗外任意位置收起」（见 dismiss_popups_on_outside_press）
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(egui::Button::new("✕").min_size(vec2(36.0, 30.0))).clicked() {
@@ -11139,8 +12348,8 @@ impl PSTouchApp {
             // 行2：不透明度 + 混合模式（拖动即见；滑杆限宽防窄屏溢出）
             ui.horizontal(|ui| {
                 ui.label("不透明度");
-                let a = ui.add_sized([self.sw(110.0), 20.0],
-                    egui::Slider::new(&mut alpha_pct, 0.0..=100.0).show_value(true));
+                let amax = (ui.available_width() - self.sw(145.0)).max(40.0);
+                stepped_slider(ui, &mut alpha_pct, 0.0, 100.0, 1.0, amax, true);
                 ui.label("混合");
                 egui::ComboBox::from_id_salt("layer_blend_bar")
                     .selected_text(BLEND_NAMES[blend])
@@ -11150,7 +12359,6 @@ impl PSTouchApp {
                             ui.selectable_value(&mut blend, i, *nm);
                         }
                     });
-                let _ = a;
             });
             // 行3：操作按钮（横向排布）
             ui.horizontal_wrapped(|ui| {
@@ -11293,27 +12501,27 @@ impl PSTouchApp {
                 ui.set_min_size(vec2(self.sw(280.0), self.sw(284.0)));
                 ui.horizontal(|ui| {
                     ui.label("大小");
-                    ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=200.0).show_value(true));
+                    stepped_slider(ui, &mut self.brush_size, 1.0, 200.0, 1.0, f32::INFINITY, true);
                 });
                 ui.horizontal(|ui| {
                     ui.label("不透明度");
-                    ui.add(egui::Slider::new(&mut self.brush_alpha, 0.05..=1.0).show_value(true));
+                    stepped_slider(ui, &mut self.brush_alpha, 0.05, 1.0, 0.05, f32::INFINITY, true);
                 });
                 ui.horizontal(|ui| {
                     ui.label("硬度");
-                    ui.add(egui::Slider::new(&mut self.brush_hardness, 0.0..=1.0).show_value(true));
+                    stepped_slider(ui, &mut self.brush_hardness, 0.0, 1.0, 0.05, f32::INFINITY, true);
                 });
                 ui.horizontal(|ui| {
                     ui.label("流量");
-                    ui.add(egui::Slider::new(&mut self.brush_flow, 0.01..=1.0).show_value(true));
+                    stepped_slider(ui, &mut self.brush_flow, 0.01, 1.0, 0.05, f32::INFINITY, true);
                 });
                 ui.horizontal(|ui| {
                     ui.label("旋转");
-                    ui.add(egui::Slider::new(&mut self.brush_rotation, 0.0..=360.0).show_value(true));
+                    stepped_slider(ui, &mut self.brush_rotation, 0.0, 360.0, 1.0, f32::INFINITY, true);
                 });
                 ui.horizontal(|ui| {
                     ui.label("间距");
-                    ui.add(egui::Slider::new(&mut self.brush_spacing, 0.05..=1.0).show_value(true));
+                    stepped_slider(ui, &mut self.brush_spacing, 0.05, 1.0, 0.05, f32::INFINITY, true);
                 });
                 ui.separator();
                 // 手写笔压感开关（ttstylussettings.cabmod：Controls Size / Controls Opacity）
@@ -11397,6 +12605,7 @@ impl PSTouchApp {
         let title = match sub {
             Some(0) => "魔棒设置",
             Some(1) => "快速选择",
+            Some(2) => "画笔选择",
             _ => "选框设置",
         };
         let mut open = true;
@@ -11419,19 +12628,33 @@ impl PSTouchApp {
                 });
                 ui.separator();
                 if sub == Some(1) {
-                    // 快速选择（PD pdFloodFill 引擎）：容差可调（0..100，默认 15）——
-                    // 淡色系在 RGB 里数值天然接近，容差松时淡蓝/淡黄互相渗透，调紧即收
+                    // 快速选择（PD pdFloodFill 引擎）：笔刷大小与容差均可调。
+                    // 笔刷大小独立保存（不与画笔工具共用），控制涂鸦采样密度与选择外延，
+                    // 复杂零散区域调大笔刷即可一次覆盖；容差控制颜色相似度（默认 15）。
+                    ui.horizontal(|ui| {
+                        ui.label("大小");
+                        stepped_slider(ui, &mut self.quick_brush_size, 4.0, 120.0, 1.0, f32::INFINITY, true);
+                    });
                     ui.horizontal(|ui| {
                         ui.label("容差");
-                        ui.add(egui::Slider::new(&mut self.quick_tolerance, 0.0..=100.0).show_value(true));
+                        stepped_slider(ui, &mut self.quick_tolerance, 0.0, 100.0, 1.0, f32::INFINITY, true);
                     });
-                    ui.label(egui::RichText::new("在目标对象上涂鸦即选中；颜色相近但不是同一颜色时调小容差。\n加选模式继续涂扩大选区，单击画布清除。")
+                    ui.label(egui::RichText::new("在目标对象上涂鸦即选中；零散复杂区域调大「大小」一次覆盖更多，\n颜色相近但不是同一颜色时调小容差。加选模式继续涂扩大选区。")
+                        .size(12.0).color(Color32::from_gray(180)));
+                    if ui.button("取消选择").clicked() { self.sel_clear(); }
+                } else if sub == Some(2) {
+                    // 画笔选择：手绘笔刷大小独立保存，拖动时显示笔刷范围圈
+                    ui.horizontal(|ui| {
+                        ui.label("大小");
+                        stepped_slider(ui, &mut self.sel_brush_size, 4.0, 120.0, 1.0, f32::INFINITY, true);
+                    });
+                    ui.label(egui::RichText::new("直接涂抹即可扩大选区；快速滑动会自动补点连成连续轨迹，\n「大小」控制笔刷半径，拖动时画布显示跟手范围圈。")
                         .size(12.0).color(Color32::from_gray(180)));
                     if ui.button("取消选择").clicked() { self.sel_clear(); }
                 } else if sub == Some(0) {
                     ui.horizontal(|ui| {
                         ui.label("容差");
-                        ui.add(egui::Slider::new(&mut self.wand_tolerance, 0.0..=WAND_TOLERANCE_MAX).show_value(true));
+                        stepped_slider(ui, &mut self.wand_tolerance, 0.0, WAND_TOLERANCE_MAX, 1.0, f32::INFINITY, true);
                     });
                     ui.checkbox(&mut self.wand_continuous, "连续（仅连通区域）");
                     ui.checkbox(&mut self.wand_antialias, "抗锯齿");
@@ -11439,7 +12662,7 @@ impl PSTouchApp {
                 } else {
                     ui.horizontal(|ui| {
                         ui.label("羽化");
-                        ui.add(egui::Slider::new(&mut self.marquee_feather, 0.0..=20.0));
+                        stepped_slider(ui, &mut self.marquee_feather, 0.0, 20.0, 1.0, f32::INFINITY, true);
                     });
                     ui.label(egui::RichText::new("子工具：矩形/椭圆拖拽；套索自由拖；多边形逐点，点首点闭合")
                         .size(11.0).color(Color32::from_gray(150)));
@@ -11463,7 +12686,7 @@ impl PSTouchApp {
             egui::color_picker::color_edit_button_srgba(
                 ui, &mut self.fill_stroke_color, egui::color_picker::Alpha::Opaque);
             ui.label("描边宽度");
-            ui.add_sized([100.0, 20.0], egui::Slider::new(&mut self.stroke_width, 1.0..=20.0).show_value(true));
+            stepped_slider(ui, &mut self.stroke_width, 1.0, 20.0, 1.0, 100.0, true);
             if ui.button("填充").clicked() { self.op_fill(); self.fill_stroke_open = false; }
             if ui.button("描边").clicked() { let w = self.stroke_width; self.op_stroke(w); self.fill_stroke_open = false; }
             if ui.button("✕").clicked() { self.fill_stroke_open = false; }
@@ -11492,22 +12715,19 @@ impl PSTouchApp {
         // 应用/取消独立成行右对齐——旧布局"限宽+自动换行"在真机 ui_scale>1 时
         // 第一行合计仍超屏、换行未触发，容器被撑宽把右对齐按钮顶出屏幕。
         ui.vertical(|ui| {
-            // 行1：容差（滑杆吃满剩余宽度，不超屏）
+            // 行1：容差（-/+ 步进 1，滑杆按剩余宽度自适应）
             ui.horizontal(|ui| {
                 ui.label("容差");
-                // 对齐原版 replacecolor.fs：threshold 0.01..1（numFactor=100 → 滑杆 1..100）
-                let w = ui.available_width().max(0.0);
-                let tol = ui.add_sized([w, 20.0],
-                    egui::Slider::new(&mut self.adjust_b, 1.0..=100.0).show_value(true));
-                if tol.changed() { self.replace_preview_dirty = true; }
+                if stepped_slider(ui, &mut self.adjust_b, 1.0, 100.0, 1.0, f32::INFINITY, true) {
+                    self.replace_preview_dirty = true;
+                }
             });
-            // 行2：强度
+            // 行2：强度（-/+ 步进 0.05）
             ui.horizontal(|ui| {
                 ui.label("强度");
-                let w = ui.available_width().max(0.0);
-                let inten = ui.add_sized([w, 20.0],
-                    egui::Slider::new(&mut self.replace_intensity, 0.0..=1.0).show_value(true));
-                if inten.changed() { self.replace_preview_dirty = true; }
+                if stepped_slider(ui, &mut self.replace_intensity, 0.0, 1.0, 0.05, f32::INFINITY, true) {
+                    self.replace_preview_dirty = true;
+                }
             });
             // 行3：取样色块 + 吸管 + 新色（仅短控件，任意 ui_scale 都不挤按钮）
             ui.horizontal(|ui| {
@@ -11543,57 +12763,69 @@ impl PSTouchApp {
     /// 羽化控件条（占据底栏）：实时预览 + 应用/取消
     fn sel_feather_window(&mut self, ui: &mut Ui) {
         if !self.sel_feather_open { return; }
-        ui.horizontal(|ui| {
-            ui.label(format!("羽化 {:.0}px", self.sel_feather_radius));
-            let r = ui.add_sized([self.sw(130.0), 20.0],
-                egui::Slider::new(&mut self.sel_feather_radius, 0.0..=20.0).show_value(false));
-            if r.changed() {
-                if let Some(sel) = &self.selection {
-                    let rad = self.sel_feather_radius.round().max(0.0) as usize;
-                    self.sel_preview_mask = if rad == 0 { Some(sel.clone()) } else { Some(box_blur_mask(sel, rad)) };
-                    self.sel_tex_dirty = true;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("羽化 {:.0}px", self.sel_feather_radius));
+                if stepped_slider(ui, &mut self.sel_feather_radius, 0.0, 20.0, 1.0, f32::INFINITY, true) {
+                    if let Some(sel) = &self.selection {
+                        let rad = self.sel_feather_radius.round().max(0.0) as usize;
+                        self.sel_preview_mask = if rad == 0 { Some(sel.clone()) } else { Some(box_blur_mask(sel, rad)) };
+                        self.sel_tex_dirty = true;
+                    }
                 }
-            }
-            if ui.button("✔ 应用").clicked() {
-                let r = self.sel_feather_radius;
-                self.sel_preview_mask = None;
-                self.marquee_feather = r;
-                self.sel_feather(r);
-                self.say(format!("已羽化 {r:.0} px"));
-                self.sel_feather_open = false;
-            }
-            if ui.button("✕ 取消").clicked() {
-                self.sel_preview_mask = None;
-                self.sel_tex_dirty = true;
-                self.sel_feather_open = false;
-            }
+            });
+            ui.horizontal(|ui| {
+                let cancel_w = self.sw(96.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new("✔ 应用").min_size(vec2(self.sw(110.0), 32.0)))
+                        .on_hover_text("应用羽化").clicked() {
+                        let r = self.sel_feather_radius;
+                        self.sel_preview_mask = None;
+                        self.marquee_feather = r;
+                        self.sel_feather(r);
+                        self.say(format!("已羽化 {r:.0} px"));
+                        self.sel_feather_open = false;
+                    }
+                    ui.add_space(10.0);
+                    if ui.add(egui::Button::new("✕ 取消").min_size(vec2(cancel_w, 32.0))).clicked() {
+                        self.sel_preview_mask = None;
+                        self.sel_tex_dirty = true;
+                        self.sel_feather_open = false;
+                    }
+                });
+            });
         });
     }
 
     /// 调整选区大小控件条（占据底栏）：实时预览 + 应用/取消
     fn sel_size_window(&mut self, ui: &mut Ui) {
         if !self.sel_size_open { return; }
-        ui.horizontal(|ui| {
-            ui.label(format!("缩放 {:.0}%", self.sel_size_pct));
-            let s = ui.add_sized([self.sw(130.0), 20.0],
-                egui::Slider::new(&mut self.sel_size_pct, 10.0..=400.0).show_value(false));
-            if s.changed() {
-                if let Some(sel) = &self.selection {
-                    self.sel_preview_mask = Self::scale_sel_mask(sel, self.sel_size_pct);
-                    self.sel_tex_dirty = true;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("缩放 {:.0}%", self.sel_size_pct));
+                if stepped_slider(ui, &mut self.sel_size_pct, 10.0, 400.0, 1.0, f32::INFINITY, true) {
+                    if let Some(sel) = &self.selection {
+                        self.sel_preview_mask = Self::scale_sel_mask(sel, self.sel_size_pct);
+                        self.sel_tex_dirty = true;
+                    }
                 }
-            }
-            if ui.button("✔ 应用").clicked() {
-                let pct = self.sel_size_pct;
-                self.sel_preview_mask = None;
-                self.op_sel_size(pct);
-                self.sel_size_open = false;
-            }
-            if ui.button("✕ 取消").clicked() {
-                self.sel_preview_mask = None;
-                self.sel_tex_dirty = true;
-                self.sel_size_open = false;
-            }
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new("✔ 应用").min_size(vec2(self.sw(110.0), 32.0))).clicked() {
+                        let pct = self.sel_size_pct;
+                        self.sel_preview_mask = None;
+                        self.op_sel_size(pct);
+                        self.sel_size_open = false;
+                    }
+                    ui.add_space(10.0);
+                    if ui.add(egui::Button::new("✕ 取消").min_size(vec2(self.sw(96.0), 32.0))).clicked() {
+                        self.sel_preview_mask = None;
+                        self.sel_tex_dirty = true;
+                        self.sel_size_open = false;
+                    }
+                });
+            });
         });
     }
 
@@ -11620,31 +12852,48 @@ impl PSTouchApp {
         mask
     }
 
-    /// 调整边缘控件条（占据底栏）：实时预览 + 应用/取消
+    /// 调整边缘控件条（占据底栏）：三行「标签 + [-] 滑杆 [+]」纵向铺满，第四行右侧大号确定/取消。
+    /// 每个滑杆宽度按该行剩余空间计算，绝不把滑杆挤出屏幕；按钮独立成行并右对齐，利用右侧空间。
     fn sel_refine_window(&mut self, ui: &mut Ui) {
         if !self.sel_refine_open { return; }
-        // 滑杆限宽 + wrapped（旧实现三滑杆默认宽 ~440px，✔/✕ 被挤出屏幕）
-        ui.horizontal_wrapped(|ui| {
-            ui.label("平滑"); ui.add_sized([self.sw(84.0), 20.0], egui::Slider::new(&mut self.sel_refine_smooth, 0.0..=10.0).show_value(false));
-            ui.label("扩张"); ui.add_sized([self.sw(84.0), 20.0], egui::Slider::new(&mut self.sel_refine_expand, -10.0..=10.0).show_value(false));
-            ui.label("羽化"); ui.add_sized([self.sw(84.0), 20.0], egui::Slider::new(&mut self.sel_refine_feather, 0.0..=10.0).show_value(false));
-            if ui.button("✔").clicked() {
-                if let Some(sel) = self.selection.clone() {
-                    let mask = Self::refine_sel_mask(&sel, self.sel_refine_smooth, self.sel_refine_expand, self.sel_refine_feather);
-                    let before = self.capture();
-                    self.selection = Some(mask);
-                    self.sel_tex_dirty = true;
-                    self.sel_preview_mask = None;
-                    self.push_undo("调整边缘", before);
-                    self.say("已应用调整边缘");
-                }
-                self.sel_refine_open = false;
-            }
-            if ui.button("✕").clicked() {
-                self.sel_preview_mask = None;
-                self.sel_tex_dirty = true;
-                self.sel_refine_open = false;
-            }
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("平滑");
+                stepped_slider(ui, &mut self.sel_refine_smooth, 0.0, 10.0, 1.0, f32::INFINITY, true);
+            });
+            ui.horizontal(|ui| {
+                ui.label("扩张");
+                stepped_slider(ui, &mut self.sel_refine_expand, -10.0, 10.0, 1.0, f32::INFINITY, true);
+            });
+            ui.horizontal(|ui| {
+                ui.label("羽化");
+                stepped_slider(ui, &mut self.sel_refine_feather, 0.0, 10.0, 1.0, f32::INFINITY, true);
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("✔ 确定").size(15.0))
+                        .min_size(vec2(self.sw(120.0), 36.0))
+                        .fill(Color32::from_rgb(46, 140, 88))).clicked() {
+                        if let Some(sel) = self.selection.clone() {
+                            let mask = Self::refine_sel_mask(&sel, self.sel_refine_smooth, self.sel_refine_expand, self.sel_refine_feather);
+                            let before = self.capture();
+                            self.selection = Some(mask);
+                            self.sel_tex_dirty = true;
+                            self.sel_preview_mask = None;
+                            self.push_undo("调整边缘", before);
+                            self.say("已应用调整边缘");
+                        }
+                        self.sel_refine_open = false;
+                    }
+                    ui.add_space(12.0);
+                    if ui.add(egui::Button::new(egui::RichText::new("✕ 取消").size(14.0))
+                        .min_size(vec2(self.sw(96.0), 36.0))).clicked() {
+                        self.sel_preview_mask = None;
+                        self.sel_tex_dirty = true;
+                        self.sel_refine_open = false;
+                    }
+                });
+            });
         });
         // 实时预览（参数变化时）
         if self.sel_refine_open {
@@ -11721,13 +12970,13 @@ impl PSTouchApp {
                         fine_slider(ui, "幅度(px)", &mut self.fx_wave_amp, 0.0, 20.0, 0.5);
                         fine_slider(ui, "周期(px)", &mut self.fx_wave_period, 4.0, 60.0, 1.0);
                     }
-                    "挤压" => { fine_slider(ui, "强度", &mut self.fx_pinch, 0.0, 0.95, 0.01); }
+                    "挤压" => { fine_slider(ui, "强度", &mut self.fx_pinch, 0.0, 0.95, 0.05); }
                     "旋转扭曲" => { fine_slider(ui, "角度(rad)", &mut self.fx_twirl, 0.0, 3.14, 0.05); }
                     "霓虹" => { fine_slider(ui, "强度", &mut self.fx_neon, 0.0, 2.0, 0.05); }
-                    "油画" => { fine_slider(ui, "笔触强度", &mut self.fx_oil, 0.0, 1.0, 0.01); }
+                    "油画" => { fine_slider(ui, "笔触强度", &mut self.fx_oil, 0.0, 1.0, 0.05); }
                     "光照" => {
                         fine_slider(ui, "角度", &mut self.fx_light_angle, 0.0, 360.0, 1.0);
-                        fine_slider(ui, "强度", &mut self.fx_light_intensity, 0.0, 1.0, 0.01);
+                        fine_slider(ui, "强度", &mut self.fx_light_intensity, 0.0, 1.0, 0.05);
                     }
                     "拼贴" => {
                         fine_slider(ui, "色调分离", &mut self.fx_collage_levels, 2.0, 16.0, 1.0);
@@ -11741,7 +12990,7 @@ impl PSTouchApp {
                                 }
                             }
                         });
-                        fine_slider(ui, "强度", &mut self.fx_shader_intensity, 0.0, 1.0, 0.01);
+                        fine_slider(ui, "强度", &mut self.fx_shader_intensity, 0.0, 1.0, 0.05);
                         if self.fx_shader_preset % 9 == 5 {
                             fine_slider(ui, "方向角度", &mut self.fx_shader_angle, 0.0, 360.0, 1.0);
                         }
@@ -11750,7 +12999,7 @@ impl PSTouchApp {
                         fine_slider(ui, "角度", &mut self.fx_shadow_angle, 0.0, 360.0, 1.0);
                         fine_slider(ui, "距离", &mut self.fx_shadow_dist, 0.0, 40.0, 1.0);
                         fine_slider(ui, "模糊", &mut self.fx_shadow_blur, 0.0, 6.0, 1.0);
-                        fine_slider(ui, "强度", &mut self.fx_shadow_intensity, 0.0, 1.0, 0.01);
+                        fine_slider(ui, "强度", &mut self.fx_shadow_intensity, 0.0, 1.0, 0.05);
                     }
                     _ => {}
                 }
@@ -11853,10 +13102,10 @@ impl PSTouchApp {
                 ui.add_space(8.0);
                 egui::Grid::new("imgsz_grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                     ui.label("宽");
-                    ui.add(egui::Slider::new(&mut self.imgsz_w, 8..=4096));
+                    stepped_slider_usize(ui, &mut self.imgsz_w, 8, 4096, 1, 72.0);
                     ui.end_row();
                     ui.label("高");
-                    ui.add(egui::Slider::new(&mut self.imgsz_h, 8..=4096));
+                    stepped_slider_usize(ui, &mut self.imgsz_h, 8, 4096, 1, 72.0);
                     ui.end_row();
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -12224,6 +13473,29 @@ impl eframe::App for PSTouchApp {
         }
         #[cfg(not(target_os = "android"))]
         crate::ui::screen_margins::apply_margins(_ctx, &self.screen_margins, raw_input);
+
+        // 弹窗「点外收起」统一在按下阶段判定（图库与编辑器通用）：覆盖画布、顶栏、底栏空白
+        // 以及任意按钮位置；点在弹窗矩形内或弹窗衍生的前景子层（取色器/下拉菜单）内不触发。
+        let mut first_press: Option<Pos2> = None;
+        for ev in &raw_input.events {
+            match ev {
+                egui::Event::Touch { phase, pos, .. } => {
+                    self.last_screen_pos = *pos;
+                    if matches!(phase, egui::TouchPhase::Start) && first_press.is_none() {
+                        first_press = Some(*pos);
+                    }
+                }
+                egui::Event::PointerMoved(pos) => self.last_screen_pos = *pos,
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    self.last_screen_pos = *pos;
+                    if *pressed && first_press.is_none() { first_press = Some(*pos); }
+                }
+                _ => {}
+            }
+        }
+        let outside_press_block_canvas = first_press
+            .map_or(false, |p| self.dismiss_popups_on_outside_press(_ctx, p));
+
         if self.screen != Screen::Editor { return; } // 图库屏幕不处理画布手势
         // 手势状态机：1 指工具 / 2 指平移缩放 / 3 指重置（参数见文件头常量）
 
@@ -12244,6 +13516,13 @@ impl eframe::App for PSTouchApp {
         let events = raw_input.events.clone();
         // 这一批事件里若有 Touch，就不再用 Pointer 事件（触摸屏会同时合成 Pointer）
         let saw_touch = events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        // 帧内多指预扫描：两指几乎同时落屏时，系统总是先报第一指、几十毫秒后（常在同一帧的
+        // 批量事件里）才报第二指。若本帧已能确定会出现两个触点，直接跳过所有工具的 Start
+        // 派发，只登记触点并进入 PanZoom——零延迟、零误绘、零回滚。
+        let start_count = events.iter().filter(|e| {
+            matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, .. })
+        }).count();
+        let frame_multitouch = start_count >= 2 || (start_count >= 1 && !self.touches.is_empty());
         for ev in &events {
             match ev {
                 egui::Event::Touch { id, phase, pos, force, .. } => {
@@ -12252,6 +13531,8 @@ impl eframe::App for PSTouchApp {
                     // 只拦 Start 即可：该触点未登记，Move/End 在 on_touch 里匹配不到手势会自动空转。
                     // 变换手柄延伸到画布外（铺满画布时四角/旋转钮在画布外）：
                     // 手柄近旁的触摸视同"在画布上"，否则拖不到（真机反馈）。
+                    // 注意：帧内预扫描（见下方）可能改变 self.transform 等状态，因此这里只用
+                    // 上一帧的手柄位置做粗判，实际手柄拾取仍在 on_touch 里做。
                     let in_canvas = self.view_canvas.contains(*pos) || self.near_transform_handle(*pos);
                     // 画布外的触摸（顶栏、底栏控件条、栏外按钮）一律不进画布手势状态机，
                     // 只交给 egui 自身响应；不再用上一帧 layer_id_at 判定这类按钮，
@@ -12268,10 +13549,14 @@ impl eframe::App for PSTouchApp {
                     // 变换激活且触点在画布区时：手柄是 painter 画的画布内容，不是 egui widget，
                     // 必须绕过 over_ui 拦截（layer_id_at 查上一帧，控制条 Foreground 层会把
                     // 手柄误判为 UI → 第二次点击起触摸被吞→调节失效，双指缩放重绘后又恢复）。
-                    let transform_active = self.sel_transform_buf.is_some()
-                        || self.transform.is_some() || self.warp_active || self.puppet_active;
-                    let blocked = resized_frame || if in_canvas {
-                        if transform_active {
+                    let transform_handles = (self.sel_transform_buf.is_some()
+                        || self.transform.is_some() || self.warp_active || self.puppet_active)
+                        && self.near_transform_handle(*pos);
+                    let blocked = (outside_press_block_canvas && matches!(phase, egui::TouchPhase::Start))
+                        || resized_frame || if in_canvas {
+                        // 仅手柄近旁绕过 over_ui（手柄是 painter 画的画布内容，会被 Foreground
+                        // 控制条误判为 UI）；其余区域包括工具选择器浮层，仍正常交给 egui 控件。
+                        if transform_handles {
                             self.any_modal_open()
                         } else {
                             over_ui || self.any_modal_open()
@@ -12280,6 +13565,11 @@ impl eframe::App for PSTouchApp {
                         true
                     };
                     if matches!(phase, egui::TouchPhase::Start) && blocked {
+                        continue;
+                    }
+                    // 帧内预扫描命中：只登记触点，不把这次 Start 派发给任何工具
+                    if frame_multitouch && matches!(phase, egui::TouchPhase::Start) {
+                        self.touches.insert(id.0, (*pos, force.unwrap_or(0.5)));
                         continue;
                     }
                     self.on_touch(id.0, *phase, *pos, *force, time);
@@ -12294,20 +13584,22 @@ impl eframe::App for PSTouchApp {
                         // 画布内容，必须绕过 over_ui（控制条 Foreground 层会误判手柄为 UI）。
                         let in_canvas = self.view_canvas.contains(*pos)
                             || self.near_transform_handle(*pos);
-                        let transform_active = self.sel_transform_buf.is_some()
-                            || self.transform.is_some() || self.warp_active;
+                        let transform_handles = (self.sel_transform_buf.is_some()
+                            || self.transform.is_some() || self.warp_active || self.puppet_active)
+                            && self.near_transform_handle(*pos);
                         let over_ui = (in_canvas && _ctx.layer_id_at(*pos)
                             .map_or(false, |l| l.order != egui::Order::Background))
                             || self.over_layer_panel(*pos);
                         if in_canvas && !over_ui && !self.any_modal_open() && self.any_modeless_open() {
                             self.dismiss_modeless_popups();
                         }
-                        let ui_blocks = if transform_active && in_canvas {
+                        let ui_blocks = if transform_handles && in_canvas {
                             false // 手柄是画布绘制内容，不被 Foreground 控制条误判拦截
                         } else {
                             over_ui
                         };
-                        if !resized_frame && !ui_blocks && !self.any_modal_open()
+                        if !outside_press_block_canvas && !resized_frame && !ui_blocks
+                            && !self.any_modal_open()
                             && self.in_canvas_drag_area(*pos)
                         {
                             self.on_touch(MOUSE_ID, egui::TouchPhase::Start, *pos, Some(0.7), time);
@@ -12325,17 +13617,37 @@ impl eframe::App for PSTouchApp {
                 _ => {}
             }
         }
+        // 帧内预扫描收尾：两个触点都在 → 直接进入多指平移缩放（丢弃第一指临时预览）；
+        // 同帧两指又同时抬起 → 同样丢弃临时预览，绝不残留误绘。
+        if frame_multitouch {
+            if self.touches.len() >= 2 {
+                self.start_panzoom_from_touches();
+            } else if start_count >= 2 {
+                self.rollback_touch_txn();
+                self.current = None;
+            }
+        }
     }
 }
 
 impl PSTouchApp {
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // 点外关闭后的同按钮防重开记录只保留短暂窗口（45 帧内且位置重合才生效）
+        for item in &mut self.popup_outside_dismissed { item.2 = item.2.saturating_sub(1); }
+        self.popup_outside_dismissed.retain(|item| item.2 > 0);
         self.poll_ai_erase();
+        // 独立液化工具：选中即启用预览；切出液化工具或进入其它工作模式时先提交落盘，避免丢失
+        if self.liquify_tool_active() && !self.overlay_mode_active() {
+            if !self.ai_liquify_active { self.liquify_begin(); }
+        } else if self.ai_liquify_active {
+            self.liquify_commit();
+        }
         // 其他工作模式占用界面期间，智能抠图/AI 消除让位；标记抠图预览待重建，
         // 避免后续模式（如操控变形）改动文档后回到抠图时仍显示旧画面。
         if self.overlay_mode_active() {
             self.smart_sel_tex_dirty = true;
+            if self.ai_erase_preview.is_some() { self.ai_erase_preview_cancel(); }
         }
         // 智能抠图：进入工具自动跑一次分割；轮询后台结果
         if self.screen == Screen::Editor
@@ -12927,16 +14239,94 @@ fn replace_color_ext(
     }
 }
 
+fn step_decimals(step: f32) -> usize {
+    if step >= 0.999 { 0 } else if step >= 0.099 { 1 } else { 2 }
+}
+
+fn round_step(v: f32, decimals: usize) -> f32 {
+    let scale = 10_f32.powi(decimals as i32);
+    (v * scale).round() / scale
+}
+
+/// 带「- / +」小步进按钮的浮点滑块：滑块本体保持连续平滑拖动，按钮每次只走小步长 step。
+/// max_w 为滑杆本体最大宽度（按钮宽度另算），自动按剩余宽度收窄，保证整行不挤出屏幕。
+/// 返回本次是否改值（含点 +/- 与拖动滑杆）。
+fn stepped_slider(ui: &mut Ui, v: &mut f32, min: f32, max: f32, step: f32, max_w: f32, show_value: bool) -> bool {
+    let avail = ui.available_width();
+    // Slider 总宽 = 轨道宽 slider_width + 数值输入框宽（show_value 时）；再扣掉两侧 -/+ 按钮与间距
+    let reserve = 64.0 + if show_value { 54.0 } else { 0.0 };
+    let slider_w = (avail - reserve).min(max_w).max(24.0);
+    let dec = step_decimals(step);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.style_mut().spacing.item_spacing.x = 4.0;
+        ui.style_mut().spacing.slider_width = slider_w;
+        if ui.add(egui::Button::new("-").min_size(vec2(22.0, 22.0))).clicked() {
+            *v = round_step((*v - step).clamp(min, max), dec);
+            changed = true;
+        }
+        if ui.add(egui::Slider::new(v, min..=max)
+            .max_decimals(dec).show_value(show_value)).changed() {
+            changed = true;
+        }
+        if ui.add(egui::Button::new("+").min_size(vec2(22.0, 22.0))).clicked() {
+            *v = round_step((*v + step).clamp(min, max), dec);
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// i32 版本（如图像宽/高像素）。
+fn stepped_slider_i32(ui: &mut Ui, v: &mut i32, min: i32, max: i32, step: i32, max_w: f32) -> bool {
+    let avail = ui.available_width();
+    let slider_w = (avail - 118.0).min(max_w).max(24.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.style_mut().spacing.item_spacing.x = 4.0;
+        ui.style_mut().spacing.slider_width = slider_w;
+        if ui.add(egui::Button::new("-").min_size(vec2(22.0, 22.0))).clicked() {
+            *v = (*v - step).clamp(min, max);
+            changed = true;
+        }
+        if ui.add(egui::Slider::new(v, min..=max)).changed() {
+            changed = true;
+        }
+        if ui.add(egui::Button::new("+").min_size(vec2(22.0, 22.0))).clicked() {
+            *v = (*v + step).clamp(min, max);
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// usize 版本（图像宽高 imgsz_w/h 为 usize）。
+fn stepped_slider_usize(ui: &mut Ui, v: &mut usize, min: usize, max: usize, step: usize, max_w: f32) -> bool {
+    let avail = ui.available_width();
+    let slider_w = (avail - 118.0).min(max_w).max(24.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.style_mut().spacing.item_spacing.x = 4.0;
+        ui.style_mut().spacing.slider_width = slider_w;
+        if ui.add(egui::Button::new("-").min_size(vec2(22.0, 22.0))).clicked() {
+            *v = v.saturating_sub(step).clamp(min, max);
+            changed = true;
+        }
+        if ui.add(egui::Slider::new(v, min..=max)).changed() {
+            changed = true;
+        }
+        if ui.add(egui::Button::new("+").min_size(vec2(22.0, 22.0))).clicked() {
+            *v = v.saturating_add(step).clamp(min, max);
+            changed = true;
+        }
+    });
+    changed
+}
+
 fn fine_slider(ui: &mut Ui, label: &str, v: &mut f32, min: f32, max: f32, step: f32) {
     ui.horizontal(|ui| {
         ui.label(label);
-        if ui.add(egui::Button::new("−").min_size(vec2(24.0, 24.0))).clicked() {
-            *v = (*v - step).max(min);
-        }
-        ui.add(egui::Slider::new(v, min..=max));
-        if ui.add(egui::Button::new("＋").min_size(vec2(24.0, 24.0))).clicked() {
-            *v = (*v + step).min(max);
-        }
+        stepped_slider(ui, v, min, max, step, 280.0, true);
     });
 }
 
@@ -13619,6 +15009,80 @@ fn point_in_poly(p: Pos2, poly: &[Pos2]) -> bool {
         }
     }
     inside
+}
+
+/// 非零环绕规则：手绘套索自交/重叠时不会像奇偶法那样把重叠区挖成空心
+fn winding_in_poly(p: Pos2, poly: &[Pos2]) -> bool {
+    let mut winding: i32 = 0;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if a.y <= p.y {
+            if b.y > p.y && (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y) > 0.0 {
+                winding += 1;
+            }
+        } else if b.y <= p.y && (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y) < 0.0 {
+            winding -= 1;
+        }
+    }
+    winding != 0
+}
+
+/// 3×3 方形膨胀：封住斜线像素化产生的 1px 缝隙
+fn dilate_u8_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = src.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            if src[y * w + x] != 0 { continue; }
+            let (y1, y2) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            let (x1, x2) = (x.saturating_sub(1), (x + 1).min(w - 1));
+            'scan: for yy in y1..=y2 {
+                for xx in x1..=x2 {
+                    if src[yy * w + xx] != 0 {
+                        out[y * w + x] = 255;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 填洞：先封缝，再从画布四条边做外部连通填充，凡未与外部连通的未选区域一律补为选中。
+/// 保证手绘不规则但闭合的套索内部始终全选，不会因自交或斜线缝隙留下空心。
+fn fill_poly_holes(mask: &mut [u8], w: usize, h: usize) {
+    if w == 0 || h == 0 { return; }
+    let sealed = dilate_u8_3x3(mask, w, h);
+    let mut outside = vec![false; w * h];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut seed = |x: usize, y: usize, outside: &mut [bool], stack: &mut Vec<usize>| {
+        let i = y * w + x;
+        if sealed[i] == 0 && !outside[i] {
+            outside[i] = true;
+            stack.push(i);
+        }
+    };
+    for x in 0..w {
+        seed(x, 0, &mut outside, &mut stack);
+        seed(x, h - 1, &mut outside, &mut stack);
+    }
+    for y in 0..h {
+        seed(0, y, &mut outside, &mut stack);
+        seed(w - 1, y, &mut outside, &mut stack);
+    }
+    while let Some(i) = stack.pop() {
+        let x = i % w;
+        let y = i / w;
+        if x > 0 { seed(x - 1, y, &mut outside, &mut stack); }
+        if x + 1 < w { seed(x + 1, y, &mut outside, &mut stack); }
+        if y > 0 { seed(x, y - 1, &mut outside, &mut stack); }
+        if y + 1 < h { seed(x, y + 1, &mut outside, &mut stack); }
+    }
+    for i in 0..w * h {
+        if !outside[i] { mask[i] = 255; }
+    }
 }
 
 fn draw_checkerboard(painter: &egui::Painter, rect: Rect, cell: f32) {
@@ -14953,25 +16417,64 @@ mod popup_dismiss_tests {
         assert!(app.touches.contains_key(&7), "触摸应继续作为画布手势");
     }
 
-    /// 模态窗口（图像大小）：点画布被遮罩拦下（不落笔），遮罩点击收回窗口
+    /// 模态窗口（图像大小）：点弹窗外（含画布/底栏/顶栏）立即收起，且这一次按下不落笔
     #[test]
     fn modal_blocks_touch_and_shield_click_closes() {
         let ctx = egui::Context::default();
         let mut app = app();
         app.imgsz_open = true;
         settle(&mut app, &ctx);
-        // 点画布左下角（图像大小窗口锚在中心，角落不在窗口内、在遮罩上）
         let c = Pos2::new(app.view_canvas.left() + 20.0, app.view_canvas.bottom() - 30.0);
         touch_frames(&mut app, &ctx, vec![touch(7, egui::TouchPhase::Start, c.x, c.y)]);
-        assert!(app.imgsz_open, "模态窗口不应被画布触摸直接收回");
-        assert!(!app.touches.contains_key(&7), "模态下画布触摸不进入手势");
+        assert!(!app.imgsz_open, "模态窗口在弹外按下即应收回");
+        assert!(!app.touches.contains_key(&7), "收起模态窗的这一次按下不得穿透落笔");
         touch_frames(&mut app, &ctx, vec![touch(7, egui::TouchPhase::End, c.x, c.y)]);
-        assert!(!app.imgsz_open, "遮罩点击应收回模态窗口");
         let c = app.view_canvas.center();
-        // 收回后画布恢复可画
         touch_frames(&mut app, &ctx, vec![]);
         touch_frames(&mut app, &ctx, vec![touch(8, egui::TouchPhase::Start, c.x, c.y)]);
         assert!(app.touches.contains_key(&8), "模态收回后画布应恢复可画");
+    }
+
+    /// 画笔设置弹窗：点底栏区域（弹窗外）收起；点弹窗内部不收起
+    #[test]
+    fn brush_opts_closes_on_bottom_bar_press_but_not_inside_window() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.main_tool = 1;
+        app.brush_opts_open = true;
+        settle(&mut app, &ctx);
+        let wr = ctx.memory(|m| {
+            let l = m.layer_ids().find(|l| l.order == egui::Order::Foreground).expect("画笔设置应在前景层");
+            m.area_rect(l.id).expect("画笔设置窗口外框存在")
+        });
+        let inside = wr.center();
+        touch_frames(&mut app, &ctx, vec![touch(11, egui::TouchPhase::Start, inside.x, inside.y)]);
+        assert!(app.brush_opts_open, "点在弹窗内部不应收起画笔设置");
+        touch_frames(&mut app, &ctx, vec![touch(11, egui::TouchPhase::End, inside.x, inside.y)]);
+        touch_frames(&mut app, &ctx, vec![]);
+
+        let vp = ctx.content_rect();
+        let bar_pt = Pos2::new(vp.right() - 6.0, vp.bottom() - BAR_H * 0.5);
+        assert!(!wr.contains(bar_pt), "测试取的底栏点应在弹窗外框之外");
+        touch_frames(&mut app, &ctx, vec![touch(12, egui::TouchPhase::Start, bar_pt.x, bar_pt.y)]);
+        assert!(!app.brush_opts_open, "点底栏（弹窗外）必须收起画笔设置");
+    }
+
+    /// 同一开关按钮在按下收起后、松手触发 toggle 时不得立刻重开；换个位置则正常打开
+    #[test]
+    fn outside_dismiss_suppresses_same_button_reopen_only_once() {
+        let mut app = app();
+        app.brush_opts_open = true;
+        let p = Pos2::new(120.0, 800.0);
+        app.last_screen_pos = p;
+        assert!(app.dismiss_popups_on_outside_press(&egui::Context::default(), p) == false);
+        assert!(!app.brush_opts_open);
+        // 模拟松手在同一按钮处触发 open_popup：应被忽略且不弹开
+        app.open_popup(Popup::BrushOpts);
+        assert!(!app.brush_opts_open, "同位置松手触发的 open_popup 不应把刚收起的弹窗再打开");
+        // 抑制已消费，下次正常点击可重新打开
+        app.open_popup(Popup::BrushOpts);
+        assert!(app.brush_opts_open, "消费掉抑制后再次点击应能正常打开");
     }
 }
 
@@ -16992,5 +18495,969 @@ mod selection_alpha_tests {
         assert!(app.overlay_mode_active(), "调节应让 AI 消除工具态让位");
         app.adjust_item = None;
         assert!(!app.overlay_mode_active());
+    }
+}
+
+#[cfg(test)]
+mod ai_lasso_tests {
+    use super::*;
+
+    fn app() -> PSTouchApp {
+        let mut a = PSTouchApp::new();
+        a.screen = Screen::Editor;
+        a.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
+        a.view_canvas = Rect::from_center_size(Pos2::ZERO, vec2(doc_w() as f32, doc_h() as f32));
+        a.canvas_zoom = 1.0;
+        a.main_tool = 0;
+        a.sub_per_tool[0] = 3;
+        a.ai_lasso_select_mode = true;
+        a
+    }
+
+    #[test]
+    fn lasso_path_preview_soft_mask_and_pure_expand() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        let (cx, cy) = (w / 2, h / 2);
+        let r = 20.0;
+        a.ai_lasso_path = vec![
+            Pos2::new(0.0, -r), Pos2::new(r, 0.0),
+            Pos2::new(0.0, r), Pos2::new(-r, 0.0),
+        ];
+        let m = a.ai_erase_mask(w, h);
+        assert_eq!(m[cy * w + cx], 255, "套索内部应实时显示红罩");
+        assert_eq!(m[(cy - 30) * w + cx], 0, "套索外部不应被选中");
+
+        a.ai_lasso_path.clear();
+        let mut soft = vec![0u8; w * h];
+        for y in (cy - 30)..(cy + 30) {
+            for x in (cx - 30)..(cx + 30) { soft[y * w + x] = 128; }
+        }
+        a.ai_lasso_mask = soft;
+        let m = a.ai_erase_mask(w, h);
+        assert_eq!(m[cy * w + cx], 128, "圈选软 alpha 应原样传入消除掩码");
+
+        a.adjust_lasso_mask(6);
+        assert_eq!(a.ai_lasso_mask[(cy - 33) * w + cx], 128, "范围+ 应纯几何外扩 6px");
+        assert!(a.ai_lasso_mask.iter().filter(|&&v| v > 0).count() > 60 * 60);
+        a.adjust_lasso_mask(-6);
+        assert_eq!(a.ai_lasso_mask[(cy - 33) * w + cx], 0, "范围- 应缩回");
+    }
+
+    #[test]
+    fn lasso_touch_collects_real_path_and_falls_back_to_circle() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        let dc = a.view_canvas.center();
+        let p = |x: f32, y: f32| dc + vec2(x, y);
+        a.on_touch(7, egui::TouchPhase::Start, p(-20.0, -20.0), Some(0.5), 0.0);
+        a.on_touch(7, egui::TouchPhase::Move, p(20.0, -20.0), Some(0.5), 0.1);
+        a.on_touch(7, egui::TouchPhase::Move, p(20.0, 20.0), Some(0.5), 0.2);
+        a.on_touch(7, egui::TouchPhase::Move, p(-20.0, 20.0), Some(0.5), 0.3);
+        assert_eq!(a.ai_lasso_path.len(), 4, "应采集真实手指轨迹，不是起止两点");
+        a.on_touch(7, egui::TouchPhase::End, p(-20.0, 20.0), None, 0.4);
+        assert!(a.ai_lasso_path.is_empty(), "抬指后应清空轨迹");
+        assert_eq!(a.ai_lasso_mask[(h / 2) * w + (w / 2)], 255, "你画的圈本身就是兜底选区");
+        assert_eq!(a.ai_lasso_mask[0], 0, "圈外不应被选中");
+    }
+
+    #[test]
+    fn corner_window_only_when_pressing_brush_or_lasso() {
+        let mut a = app();
+        let p = a.view_canvas.center() + vec2(10.0, 10.0);
+        a.ai_lasso_select_mode = false;
+        a.ai_point_select_mode = true;
+        a.on_touch(7, egui::TouchPhase::Start, p, Some(0.5), 0.0);
+        assert!(a.ai_erase_focus.is_none(), "点选不应显示左上角小窗");
+        a.on_touch(7, egui::TouchPhase::End, p, None, 0.1);
+
+        a.ai_point_select_mode = false;
+        a.ai_lasso_select_mode = true;
+        a.on_touch(7, egui::TouchPhase::Start, p, Some(0.5), 0.2);
+        assert!(a.ai_erase_focus.is_some(), "套索按下应显示小窗");
+        a.on_touch(7, egui::TouchPhase::End, p, None, 0.3);
+        assert!(a.ai_erase_focus.is_none(), "套索抬指应收起小窗");
+
+        a.ai_lasso_select_mode = false;
+        a.on_touch(7, egui::TouchPhase::Start, p, Some(0.5), 0.4);
+        assert!(a.ai_erase_focus.is_some(), "画笔按下应显示小窗");
+        a.on_touch(7, egui::TouchPhase::End, p, None, 0.5);
+        assert!(a.ai_erase_focus.is_none(), "画笔抬指应收起小窗");
+    }
+
+    #[test]
+    fn ai_erase_bar_has_three_select_modes() {
+        let mut a = app();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| a.ai_erase_bar(ui));
+        let texts: Vec<String> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape { Some(t.galley.job.text.to_string()) } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        for name in ["画笔", "点选", "圈选", "橡皮", "处理", "图层"] {
+            assert!(texts.iter().any(|t| t.contains(name)), "AI 消除底栏应含「{name}」，实际 {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.contains("液化")), "液化是独立工具，不应出现在 AI 消除底栏内");
+    }
+
+    #[test]
+    fn liquify_is_independent_tool_right_after_ai_erase() {
+        let names: Vec<&str> = MAIN_TOOLS[0].sub.iter().map(|&(n, _)| n).collect();
+        assert_eq!(names, vec!["图章", "模糊", "涂抹", "AI消除", "液化"],
+            "液化应排在仿制图章工具组的 AI消除 之后");
+        assert_eq!(sub_icon("液化"), "WarpIcon");
+        assert!(tool_params(0, 4).is_empty(), "独立液化工具使用专属底栏");
+        let mut a = app();
+        a.sub_per_tool[0] = 4;
+        assert!(a.liquify_tool_active());
+        a.sub_per_tool[0] = 3;
+        assert!(!a.liquify_tool_active());
+    }
+
+    #[test]
+    fn ai_liquify_bar_fits_narrow_screen() {
+        let mut a = app();
+        a.ai_lasso_select_mode = false;
+        a.sub_per_tool[0] = 4;
+        a.liquify_begin();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| a.liquify_bar(ui));
+        let pos: Vec<(String, f32)> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape {
+                Some((t.galley.job.text.to_string(), t.pos.x))
+            } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        for (t, x) in &pos {
+            assert!(*x < 360.0, "窄屏液化底栏「{t}」不应超出屏幕右边缘，实际 x={x}, 全部={pos:?}");
+        }
+        assert!(pos.iter().any(|(t, _)| t.contains("液化")));
+        assert!(pos.iter().any(|(t, _)| t.contains("推") || t.contains("大小")));
+    }
+
+    #[test]
+    fn ai_liquify_touch_preview_and_commit() {
+        let mut a = app();
+        a.ai_lasso_select_mode = false;
+        a.sub_per_tool[0] = 4;
+        a.liquify_begin();
+        assert!(a.ai_liquify_active);
+        // 构造左右分色底图，便于验证像素确实被推动
+        let (w, h) = (doc_w(), doc_h());
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                a.ai_liquify_base[i] = if x < w / 2 { 255 } else { 0 };
+                a.ai_liquify_base[i + 1] = 0;
+                a.ai_liquify_base[i + 2] = if x < w / 2 { 0 } else { 255 };
+                a.ai_liquify_base[i + 3] = 255;
+            }
+        }
+        a.ai_liquify_buf = a.ai_liquify_base.clone();
+        let dc = a.view_canvas.center();
+        let p = |x: f32, y: f32| dc + vec2(x, y);
+        a.ai_liquify_radius = 20.0;
+        a.ai_liquify_strength = 1.0;
+        a.on_touch(7, egui::TouchPhase::Start, p(-12.0, 0.0), Some(0.5), 0.0);
+        a.on_touch(7, egui::TouchPhase::Move, p(-2.0, 0.0), Some(0.5), 0.1);
+        a.on_touch(7, egui::TouchPhase::End, p(-2.0, 0.0), None, 0.2);
+        assert_eq!(a.ai_liquify_strokes.len(), 1, "液化应记录一笔");
+        assert!(a.ai_liquify_buf != a.ai_liquify_base, "液化预览应真实推动像素");
+        let undo_before = a.undo_stack.len();
+        a.liquify_commit();
+        assert!(!a.ai_liquify_active, "确定后应退出液化");
+        assert_eq!(a.undo_stack.len(), undo_before + 1, "液化应记录一条撤销");
+        assert_eq!(a.undo_stack.last().unwrap().label, "液化");
+    }
+
+    #[test]
+    fn ai_liquify_multitouch_rolls_back_without_touching_undo() {
+        let mut a = app();
+        a.ai_lasso_select_mode = false;
+        a.sub_per_tool[0] = 4;
+        a.liquify_begin();
+        let (w, h) = (doc_w(), doc_h());
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                a.ai_liquify_base[i] = if x < w / 2 { 255 } else { 0 };
+                a.ai_liquify_base[i + 2] = if x < w / 2 { 0 } else { 255 };
+                a.ai_liquify_base[i + 3] = 255;
+            }
+        }
+        a.ai_liquify_buf = a.ai_liquify_base.clone();
+        let dc = a.view_canvas.center();
+        let p = |x: f32, y: f32| dc + vec2(x, y);
+        let undo_before = a.undo_stack.len();
+        a.on_touch(7, egui::TouchPhase::Start, p(-20.0, 0.0), Some(0.5), 0.0);
+        a.on_touch(7, egui::TouchPhase::Move, p(-12.0, 0.0), Some(0.5), 0.1);
+        assert!(a.ai_liquify_buf != a.ai_liquify_base, "单指应产生预览");
+        a.on_touch(8, egui::TouchPhase::Start, p(20.0, 0.0), Some(0.5), 0.15);
+        assert_eq!(a.ai_liquify_buf, a.ai_liquify_base, "第二指落下应回滚本指液化预览");
+        assert_eq!(a.ai_liquify_strokes.len(), 0, "本指笔画应被丢弃");
+        assert_eq!(a.undo_stack.len(), undo_before, "双指回滚不应触碰撤销栈");
+    }
+
+    #[test]
+    fn ai_erase_bar_fits_narrow_screen() {
+        let mut a = app();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| a.ai_erase_bar(ui));
+        let pos: Vec<(String, f32)> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape {
+                Some((t.galley.job.text.to_string(), t.pos.x))
+            } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        for (t, x) in &pos {
+            assert!(*x < 360.0, "窄屏下「{t}」不应超出屏幕右边缘，实际 x={x}, 全部={pos:?}");
+        }
+    }
+
+    #[test]
+    fn liquify_bar_two_rows_and_gentle_strength() {
+        let mut a = app();
+        a.sub_per_tool[0] = 4;
+        a.liquify_begin();
+        assert!((a.ai_liquify_strength - 0.20).abs() < 0.001, "液化默认力度应为温和的 0.20");
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| a.liquify_bar(ui));
+        let texts: Vec<String> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape { Some(t.galley.job.text.to_string()) } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        for name in ["液化", "清空", "撤销", "推", "膨胀", "收缩", "大小", "力度0.20", "确定", "图层"] {
+            assert!(texts.iter().any(|t| t.contains(name)), "两排液化底栏应含「{name}」，实际 {texts:?}");
+        }
+    }
+
+    #[test]
+    fn brush_selection_fast_swipe_interpolates_without_gaps() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 2;
+        a.ai_lasso_select_mode = false;
+        a.sel_brush_size = 10.0;
+        a.selection = None;
+        let dc = a.view_canvas.center();
+        let p = |x: f32, y: f32| dc + vec2(x, y);
+        a.on_touch(7, egui::TouchPhase::Start, p(-80.0, 0.0), Some(0.5), 0.0);
+        a.on_touch(7, egui::TouchPhase::Move, p(80.0, 0.0), Some(0.5), 0.05);
+        a.on_touch(7, egui::TouchPhase::End, p(80.0, 0.0), None, 0.1);
+        let sel = a.selection.as_ref().expect("画笔选择应生成选区");
+        let (w, h) = (doc_w(), doc_h());
+        assert_eq!(sel[(h / 2) * w + (w / 2 - 80)], 255, "起点应被选中");
+        assert_eq!(sel[(h / 2) * w + (w / 2)], 255, "快速滑动中间应插值补圆，不能断线");
+        assert_eq!(sel[(h / 2) * w + (w / 2 + 80)], 255, "终点应被选中");
+    }
+
+    #[test]
+    fn brush_selection_settings_expose_size() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 2;
+        a.tool_opts_open = true;
+        a.brush_size = 2.0;
+        a.quick_brush_size = 12.0;
+        assert_eq!(a.sel_brush_size, 20.0, "画笔选择笔刷大小应与其它工具隔离");
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 800.0)));
+            let mut out = ctx.run_ui(input, |ctx| a.selection_settings(ctx));
+            texts = out.shapes.iter().filter_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape { Some(t.galley.job.text.to_string()) } else { None }
+            }).collect();
+            out.textures_delta.clear();
+        }
+        assert!(texts.iter().any(|t| t == "画笔选择"), "设置弹层标题应为画笔选择: {texts:?}");
+        assert!(texts.iter().any(|t| t == "大小"), "画笔选择设置应有「大小」滑杆: {texts:?}");
+    }
+
+    #[test]
+    fn quick_select_covers_entire_brush_path() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 1;
+        a.ai_lasso_select_mode = false;
+        a.quick_brush_size = 20.0;
+        a.quick_tolerance = 0.0;
+        a.sel_mode = SEL_MODE_NEW;
+        let (w, h) = (doc_w(), doc_h());
+        // 左右高对比纯色，泛洪容差为 0 时几乎无法跨过边界
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                buf[i] = if x < w / 2 { 255 } else { 0 };
+                buf[i + 2] = if x < w / 2 { 0 } else { 255 };
+                buf[i + 3] = 255;
+            }
+        }
+        a.layers[a.current_layer].baked = Some(buf);
+        let dc = a.view_canvas.center();
+        let p = |x: f32, y: f32| dc + vec2(x, y);
+        a.on_touch(7, egui::TouchPhase::Start, p(-60.0, 0.0), Some(0.5), 0.0);
+        a.on_touch(7, egui::TouchPhase::Move, p(0.0, 0.0), Some(0.5), 0.05);
+        a.on_touch(7, egui::TouchPhase::Move, p(60.0, 0.0), Some(0.5), 0.1);
+        a.on_touch(7, egui::TouchPhase::End, p(60.0, 0.0), None, 0.15);
+        let sel = a.selection.as_ref().expect("快速选择应生成选区");
+        for x in (-60..=60).step_by(10) {
+            assert!(sel[(h / 2) * w + (w as i32 / 2 + x) as usize] > 128,
+                "笔刷划过的 x={x} 应无条件选中，不能留空洞");
+        }
+    }
+
+    #[test]
+    fn brush_selection_respects_replace_add_remove_modes() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 2;
+        a.ai_lasso_select_mode = false;
+        a.sel_brush_size = 10.0;
+        let (w, h) = (doc_w(), doc_h());
+        let dc = a.view_canvas.center();
+        let p = |x: f32, y: f32| dc + vec2(x, y);
+        let at = |a: &PSTouchApp, dx: i32| a.selection.as_ref().unwrap()
+            [(h / 2) * w + (w as i32 / 2 + dx) as usize];
+
+        // 先全选，再「替换」模式涂 x=-60：只剩涂过的地方被选中
+        a.selection = Some(vec![255u8; w * h]);
+        a.sel_mode = SEL_MODE_NEW;
+        a.on_touch(7, egui::TouchPhase::Start, p(-60.0, 0.0), Some(0.5), 0.0);
+        a.on_touch(7, egui::TouchPhase::Move, p(-55.0, 0.0), Some(0.5), 0.05);
+        a.on_touch(7, egui::TouchPhase::End, p(-55.0, 0.0), None, 0.1);
+        assert_eq!(at(&a, -60), 255);
+        assert_eq!(at(&a, 60), 0, "替换模式应清空原先选区");
+
+        // 「加选」涂 x=+60：两处都选中
+        a.sel_mode = SEL_MODE_ADD;
+        a.on_touch(7, egui::TouchPhase::Start, p(60.0, 0.0), Some(0.5), 0.2);
+        a.on_touch(7, egui::TouchPhase::Move, p(65.0, 0.0), Some(0.5), 0.25);
+        a.on_touch(7, egui::TouchPhase::End, p(65.0, 0.0), None, 0.3);
+        assert_eq!(at(&a, -60), 255);
+        assert_eq!(at(&a, 60), 255);
+
+        // 「减选」涂 x=+60：涂过处被清除，未涂处保留
+        a.sel_mode = SEL_MODE_REMOVE;
+        a.on_touch(7, egui::TouchPhase::Start, p(60.0, 0.0), Some(0.5), 0.4);
+        a.on_touch(7, egui::TouchPhase::Move, p(65.0, 0.0), Some(0.5), 0.45);
+        a.on_touch(7, egui::TouchPhase::End, p(65.0, 0.0), None, 0.5);
+        assert_eq!(at(&a, 60), 0, "减选模式应擦掉涂过的地方");
+        assert_eq!(at(&a, -60), 255, "减选不应影响未涂区域");
+    }
+
+    #[test]
+    fn liquify_only_affects_active_layer_not_whole_composite() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        a.sub_per_tool[0] = 4;
+        // 底层：不透明纯红
+        let bottom = vec![255u8, 0, 0, 255].repeat(w * h);
+        a.layers[0].baked = Some(bottom.clone());
+        // 上层：左半纯蓝，右半透明
+        let mut top = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..(w / 2) {
+                let i = (y * w + x) * 4;
+                top[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+        let mut upper = a.layers[0].clone();
+        upper.baked = Some(top.clone());
+        a.layers.push(upper);
+        a.current_layer = 1;
+        a.liquify_begin();
+        assert_eq!(a.ai_liquify_layer, 1);
+        assert_eq!(a.ai_liquify_base, top, "液化基准应只取当前图层，不含底层红");
+
+        let dc = a.view_canvas.center();
+        let p = |x: f32, y: f32| dc + vec2(x, y);
+        a.ai_liquify_radius = 20.0;
+        a.ai_liquify_strength = 1.0;
+        a.on_touch(7, egui::TouchPhase::Start, p(-14.0, 0.0), Some(0.5), 0.0);
+        a.on_touch(7, egui::TouchPhase::Move, p(-4.0, 0.0), Some(0.5), 0.1);
+        a.on_touch(7, egui::TouchPhase::End, p(-4.0, 0.0), None, 0.2);
+        assert!(a.ai_liquify_buf.iter().step_by(4).all(|&r| r == 0),
+            "液化结果不应把底层红色烘进当前图层");
+        let preview = a.composite_with_layer_override(1, &a.ai_liquify_buf);
+        assert_eq!(&preview[(h / 2 * w + w - 2) * 4..(h / 2 * w + w - 2) * 4 + 4],
+            &[255, 0, 0, 255], "预览中未覆盖的右半仍应透出底层红");
+
+        a.liquify_commit();
+        assert_eq!(a.layers[0].baked.as_ref().unwrap(), &bottom, "液化不得改动底层");
+        let after = a.layers[1].baked.as_ref().unwrap();
+        assert_ne!(after, &top, "当前图层应记录液化后的像素");
+        assert!(after.iter().step_by(4).all(|&r| r == 0), "当前图层不得混入底层红");
+    }
+}
+
+#[cfg(test)]
+mod ai_erase_selection_tests {
+    use super::*;
+
+    fn app() -> PSTouchApp {
+        let mut a = PSTouchApp::new();
+        a.screen = Screen::Editor;
+        a.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
+        a.view_canvas = Rect::from_center_size(Pos2::ZERO, vec2(doc_w() as f32, doc_h() as f32));
+        a.canvas_zoom = 1.0;
+        a
+    }
+
+    fn bar_texts(a: &mut PSTouchApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| a.bottom_bar(ui));
+        let texts: Vec<String> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape { Some(t.galley.job.text.to_string()) } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        texts
+    }
+
+    #[test]
+    fn bottom_bar_ai_erase_only_for_selection_tools() {
+        for (mt, sub) in [(2, 0), (2, 1), (2, 2), (3, 0), (3, 1), (3, 2), (3, 3)] {
+            let mut a = app();
+            a.main_tool = mt;
+            a.sub_per_tool[mt] = sub;
+            assert!(bar_texts(&mut a).iter().any(|t| t == "AI消除"),
+                "工具 ({mt},{sub}) 底栏应有「AI消除」按钮");
+        }
+        for (mt, sub) in [(0, 0), (0, 3), (1, 0), (2, 3)] {
+            let mut a = app();
+            a.main_tool = mt;
+            a.sub_per_tool[mt] = sub;
+            assert!(!bar_texts(&mut a).iter().any(|t| t == "AI消除"),
+                "工具 ({mt},{sub}) 底栏不应有「AI消除」按钮");
+        }
+    }
+
+    #[test]
+    fn selection_tools_have_second_row_selection_buttons_and_fit_narrow_screen() {
+        for (mt, sub) in [(2, 0), (2, 1), (2, 2), (3, 0), (3, 1), (3, 2), (3, 3)] {
+            let mut a = app();
+            a.main_tool = mt;
+            a.sub_per_tool[mt] = sub;
+            let texts = bar_texts(&mut a);
+            for name in ["清空", "扩大", "缩小", "反选", "选择像素"] {
+                assert!(texts.iter().any(|t| t == name),
+                    "选区工具 ({mt},{sub}) 底栏第二排应含「{name}」，实际 {texts:?}");
+            }
+        }
+        for (mt, sub) in [(0, 0), (0, 3), (1, 0), (2, 3)] {
+            let mut a = app();
+            a.main_tool = mt;
+            a.sub_per_tool[mt] = sub;
+            let texts = bar_texts(&mut a);
+            assert!(!texts.iter().any(|t| t == "选择像素" || t == "扩大"),
+                "非 AI消除 入口工具 ({mt},{sub}) 不应出现第二排选区按钮");
+        }
+
+        // 窄屏 360 宽：第二排文字不越界
+        let mut a = app();
+        a.main_tool = 3;
+        a.sub_per_tool[3] = 0;
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| a.bottom_bar(ui));
+        let xs: Vec<(String, f32)> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape {
+                Some((t.galley.job.text.to_string(), t.pos.x))
+            } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        for (t, x) in &xs {
+            assert!(*x < 360.0, "窄屏第二排文字「{t}」不应越界: {xs:?}");
+        }
+    }
+
+    #[test]
+    fn sel_refine_bar_has_plus_minus_and_large_buttons_inside_narrow_screen() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        a.selection = Some(vec![0u8; w * h]);
+        a.sel_refine_open = true;
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| a.sel_refine_window(ui));
+        let texts: Vec<(String, f32)> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape {
+                Some((t.galley.job.text.to_string(), t.pos.x))
+            } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        for name in ["平滑", "扩张", "羽化", "✔ 确定", "✕ 取消"] {
+            assert!(texts.iter().any(|(t, _)| t == name), "调整边缘底栏应含「{name}」，实际 {texts:?}");
+        }
+        assert_eq!(texts.iter().filter(|(t, _)| t == "+").count(), 3, "三个滑杆各有加号");
+        assert_eq!(texts.iter().filter(|(t, _)| t == "-").count(), 3, "三个滑杆各有减号");
+        for (t, x) in &texts {
+            assert!(*x < 360.0, "调整边缘文字「{t}」不应越界 x={x}");
+        }
+    }
+
+    #[test]
+    fn sel_grow_shrink_1px_expands_and_contracts_by_one_pixel() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        let mut m = vec![0u8; w * h];
+        for y in 100..110 { for x in 100..110 { m[y * w + x] = 255; } } // 10×10 = 100 px
+        a.selection = Some(m);
+        a.sel_grow_shrink_1px(true);
+        let grown = a.selection.as_ref().unwrap();
+        // 十字四邻域外扩 1px：上下左右各扩 1 格，新增 4×10 = 40 → 140
+        assert_eq!(grown.iter().filter(|&&v| v > 0).count(), 140);
+        assert_eq!(grown[99 * w + 104], 255, "上边应向外扩 1px");
+        assert_eq!(grown[98 * w + 104], 0, "只扩 1px，第 2px 外仍不选");
+
+        a.sel_grow_shrink_1px(false);
+        let shrunk = a.selection.as_ref().unwrap();
+        assert_eq!(shrunk.iter().filter(|&&v| v > 0).count(), 100, "扩 1px 再缩 1px 对方块应复原");
+    }
+
+    #[test]
+    fn ai_erase_selection_uses_current_selection_mask() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        a.ai_erase_apply_selection();
+        assert!(!a.ai_erase_busy, "无选区时不应启动消除");
+        assert!(a.ai_erase_sel_mask.is_none());
+
+        let mut sel = vec![0u8; w * h];
+        sel[(h / 2) * w + (w / 2)] = 255;
+        a.selection = Some(sel.clone());
+        a.ai_erase_apply_selection();
+        assert!(a.ai_erase_busy, "有选区时应启动消除");
+        assert_eq!(a.ai_erase_sel_mask.as_ref(), Some(&sel), "应使用当前选区作为消除掩码");
+    }
+
+    /// 魔棒/快速选择带羽化的选区：送进 AI 消除前必须二值化，不能留灰度
+    #[test]
+    fn ai_erase_selection_binarizes_feathered_mask() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        let mut sel = vec![0u8; w * h];
+        // 中心 255 核心 + 一圈 28/85/170 的羽化过渡
+        for dy in -6i32..=6 {
+            for dx in -6i32..=6 {
+                let v = match dx.abs().max(dy.abs()) {
+                    0..=3 => 255,
+                    4 => 170,
+                    5 => 85,
+                    _ => 28,
+                };
+                sel[(h as i32 / 2 + dy) as usize * w + (w as i32 / 2 + dx) as usize] = v;
+            }
+        }
+        a.selection = Some(sel);
+        a.ai_erase_apply_selection();
+        assert!(a.ai_erase_busy);
+        let mask = a.ai_erase_sel_mask.as_ref().expect("应锁定消除掩码");
+        assert!(mask.iter().all(|&v| v == 0 || v == 255), "消除掩码必须纯 0/255，不能有羽化灰度");
+        assert_eq!(mask[(h / 2) * w + (w / 2)], 255);
+        assert_eq!(mask[(h / 2 - 6) * w + (w / 2)], 255, "最外层最薄的羽化(28)也应算实心");
+        assert_eq!(mask[(h / 2 - 8) * w + (w / 2)], 0, "选区外仍为 0");
+    }
+}
+
+#[cfg(test)]
+mod smart_sel_corner_window_tests {
+    use super::*;
+
+    #[test]
+    fn corner_window_shows_only_while_pressing_smart_sel_brush() {
+        let mut a = PSTouchApp::new();
+        a.screen = Screen::Editor;
+        a.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
+        a.view_canvas = Rect::from_center_size(Pos2::ZERO, vec2(doc_w() as f32, doc_h() as f32));
+        a.canvas_zoom = 1.0;
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 3; // 智能抠图
+        a.smart_sel_adjust = true;
+        a.smart_sel_athena_ready = false;
+        a.smart_sel_trimap = vec![0u8; doc_w() * doc_h()];
+        a.smart_sel_adjust_undo = vec![a.smart_sel_trimap.clone()];
+        assert!(a.ai_erase_focus.is_none(), "未落笔时不应显示左上角小窗");
+
+        let p = a.view_canvas.center() + vec2(10.0, 10.0);
+        a.on_touch(7, egui::TouchPhase::Start, p, Some(0.5), 0.0);
+        assert!(a.ai_erase_focus.is_some(), "使用抠图画笔/橡皮按下时应显示小窗");
+        a.on_touch(7, egui::TouchPhase::End, p, None, 0.1);
+        assert!(a.ai_erase_focus.is_none(), "抬指后应收起小窗");
+    }
+}
+
+#[cfg(test)]
+mod lasso_and_selection_fix_tests {
+    use super::*;
+
+    fn app() -> PSTouchApp {
+        let mut a = PSTouchApp::new();
+        a.screen = Screen::Editor;
+        a.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
+        a.view_canvas = Rect::from_center_size(Pos2::ZERO, vec2(doc_w() as f32, doc_h() as f32));
+        a.canvas_zoom = 1.0;
+        a
+    }
+
+    /// 手绘不规范（绕完大圈又往里绕小圈），奇偶法会把重叠区翻成空心，非零环绕+填洞应全选
+    #[test]
+    fn self_intersecting_lasso_has_no_hole() {
+        let (w, h) = (doc_w(), doc_h());
+        let (cx, cy) = (w / 2, h / 2);
+        let mut path = Vec::new();
+        for k in 0..24 {
+            let a = k as f32 * std::f32::consts::TAU / 24.0;
+            path.push(Pos2::new(30.0 * a.cos(), 30.0 * a.sin()));
+        }
+        for k in 0..24 {
+            let a = k as f32 * std::f32::consts::TAU / 24.0;
+            path.push(Pos2::new(12.0 * a.cos(), 12.0 * a.sin()));
+        }
+        let m = PSTouchApp::lasso_poly_mask(&path, w, h);
+        for (dx, dy) in [(0, 0), (5, 5), (-5, -5), (20, 0), (-20, 0), (0, 20), (0, -20)] {
+            assert_eq!(m[(cy as i32 + dy) as usize * w + (cx as i32 + dx) as usize], 255,
+                "手绘重叠套索内部 ({dx},{dy}) 不应空心");
+        }
+        assert_eq!(m[0], 0, "套索外不应被选中");
+
+        // 原版选框组的套索同样不应空心
+        let mut a = app();
+        a.main_tool = 3;
+        a.sub_per_tool[3] = 2;
+        a.sel_poly = path;
+        a.marquee_apply();
+        let sel = a.selection.expect("套索应产生选区");
+        assert_eq!(sel[cy * w + cx], 255, "原版套索中心不应空心");
+    }
+
+    /// 圈选抠图合并必须以模型结果为主，允许减掉圈内多余区域
+    #[test]
+    fn lasso_merge_uses_model_result() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        let (cx, cy) = (w / 2, h / 2);
+        let mut poly = vec![0u8; w * h];
+        for y in (cy - 40)..(cy + 40) {
+            for x in (cx - 40)..(cx + 40) { poly[y * w + x] = 255; }
+        }
+        let (x0, y0) = (cx - 46, cy - 46);
+        let (cw, ch) = (92, 92);
+        let mut crop_alpha = vec![0u8; cw * ch];
+        for y in 36..56 {
+            for x in 36..56 { crop_alpha[y * cw + x] = 255; }
+        }
+        a.ai_lasso_mask = poly;
+        a.ai_lasso_busy = true;
+        a.ai_lasso_job = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            Some(Ok((x0, y0, cw, ch, crop_alpha))))));
+        a.poll_ai_lasso();
+        assert_eq!(a.ai_lasso_mask[cy * w + cx], 255, "模型抠出的物体应保留");
+        assert_eq!(a.ai_lasso_mask[(cy + 30) * w + cx], 0, "圈内模型未抠出的区域应被减掉");
+    }
+
+    /// 从选区发起消除：先消除、再取消选区，记两步撤销
+    #[test]
+    fn ai_erase_from_selection_two_undo_steps() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        let mut sel = vec![0u8; w * h];
+        for y in (h / 2 - 3)..(h / 2 + 3) {
+            for x in (w / 2 - 3)..(w / 2 + 3) { sel[y * w + x] = 255; }
+        }
+        a.selection = Some(sel.clone());
+        let undo0 = a.undo_stack.len();
+        a.ai_erase_sel_mask = Some(sel.clone());
+        a.ai_erase_commit(vec![0u8; w * h * 3], &sel, true);
+        assert_eq!(a.undo_stack.len(), undo0 + 2, "应记「AI 消除」与「取消选择」两步");
+        assert!(a.selection.is_none(), "消除后应取消选区便于查看效果");
+
+        a.op_undo();
+        assert!(a.selection.is_some(), "第一次上一步应把选区加回来");
+        let restored = a.selection.clone().unwrap();
+        assert_eq!(restored.iter().filter(|&&v| v > 0).count(), sel.iter().filter(|&&v| v > 0).count());
+        a.op_undo();
+        assert!(a.selection.is_some(), "第二次上一步应回到消除前且仍带选区");
+    }
+
+    /// 覆盖原版 CLAIR 取回结果后自动落盘、清除选区并记两步撤销的完整路径
+    #[test]
+    fn ai_erase_poll_clears_selection_and_records_two_undo_steps() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        let mut sel = vec![0u8; w * h];
+        for y in (h / 2 - 3)..(h / 2 + 3) {
+            for x in (w / 2 - 3)..(w / 2 + 3) { sel[y * w + x] = 255; }
+        }
+        a.selection = Some(sel.clone());
+        a.ai_erase_sel_mask = Some(sel.clone());
+        let job = std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(vec![200u8; w * h * 3]))));
+        a.ai_erase_preview = Some(AiErasePreview {
+            mask: sel.clone(), from_sel: true, result: None, job,
+        });
+        a.ai_erase_busy = true;
+        let undo0 = a.undo_stack.len();
+
+        // 后台完成：无需「应用」直接写入图层、取消选区并记撤销
+        a.poll_ai_erase();
+        assert!(!a.ai_erase_busy, "完成后 busy 应清零");
+        assert!(a.ai_erase_preview.is_none(), "完成后预览态应立即清掉，不再等待点应用");
+        assert!(a.selection.is_none(), "自动落盘后应取消选区便于查看效果");
+        assert_eq!(a.undo_stack.len(), undo0 + 2, "应自动记「AI 消除」和「取消选择」两步");
+        assert!(a.ai_erase_sel_mask.is_none());
+
+        a.op_undo();
+        assert_eq!(a.selection.as_ref().map(|s| s.iter().filter(|&&v| v > 0).count()), Some(36),
+            "第一次上一步应把选区加回来");
+        a.op_undo();
+        assert!(a.selection.is_some(), "第二次上一步应回到消除前且仍带选区");
+    }
+
+    #[test]
+    fn ai_erase_preview_cancel_keeps_image_and_no_undo() {
+        let mut a = app();
+        let (w, h) = (doc_w(), doc_h());
+        let before = rasterize_layer(&a.layers[0]);
+        let undo0 = a.undo_stack.len();
+        let sel = vec![255u8; w * h];
+        a.ai_erase_preview = Some(AiErasePreview {
+            mask: sel, from_sel: false,
+            result: Some(vec![0u8; w * h * 3]),
+            job: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        });
+        a.ai_erase_busy = false;
+        a.ai_erase_preview_cancel();
+        assert!(a.ai_erase_preview.is_none());
+        assert_eq!(rasterize_layer(&a.layers[0]), before, "取消预览不应改动画面");
+        assert_eq!(a.undo_stack.len(), undo0);
+    }
+
+    #[test]
+    fn ai_erase_preview_bar_fits_narrow_screen() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 0;
+        let (w, h) = (doc_w(), doc_h());
+        a.ai_erase_preview = Some(AiErasePreview {
+            mask: vec![0u8; w * h], from_sel: false,
+            result: Some(vec![0u8; w * h * 3]),
+            job: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        });
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0)));
+        let mut out = ctx.run_ui(input, |ui| a.ai_erase_preview_bar(ui));
+        let texts: Vec<(String, f32)> = out.shapes.iter().filter_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape {
+                Some((t.galley.job.text.to_string(), t.pos.x))
+            } else { None }
+        }).collect();
+        out.textures_delta.clear();
+        for (t, x) in &texts {
+            assert!(*x < 360.0, "窄屏预览条「{t}」不应越界，实际 x={x}, 全部={texts:?}");
+        }
+        assert!(texts.iter().any(|(t, _)| t.contains("取消")), "等待条应含「取消」，实际 {texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t.contains("应用")), "不应再出现「应用」按钮，实际 {texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t.contains("处理中") || t.contains("…")),
+            "处理期间不应出现等待/进度提示，实际 {texts:?}");
+    }
+}
+
+#[cfg(test)]
+mod touch_gesture_tests {
+    use super::*;
+    use eframe::App as _;
+
+    fn app() -> PSTouchApp {
+        let mut a = PSTouchApp::new();
+        a.screen = Screen::Editor;
+        a.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
+        a.view_canvas = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0));
+        a.canvas_zoom = 1.0;
+        a
+    }
+
+    fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+        let mut inp = egui::RawInput::default();
+        inp.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0)));
+        inp.time = Some(1.0);
+        inp.events = events;
+        inp
+    }
+
+    fn touch(id: u64, phase: egui::TouchPhase, x: f32, y: f32) -> egui::Event {
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos: Pos2::new(x, y),
+            force: Some(0.5),
+        }
+    }
+
+    /// 工作模式总闸：调节/滤镜/文字等模式下点画布不落笔、不出选区
+    #[test]
+    fn overlay_modes_block_canvas_tools() {
+        for (mt, sub) in [(1usize, 0usize), (2, 0), (3, 0)] {
+            let mut a = app();
+            a.main_tool = mt;
+            a.sub_per_tool[mt] = sub;
+            a.adjust_item = Some("亮度".into());
+            let undo0 = a.undo_stack.len();
+            a.on_touch(7, egui::TouchPhase::Start, Pos2::new(100.0, 300.0), Some(0.5), 0.0);
+            assert!(matches!(a.gesture, Gesture::Locked), "调节模式点画布应锁定");
+            a.on_touch(7, egui::TouchPhase::Move, Pos2::new(120.0, 320.0), Some(0.5), 0.1);
+            a.on_touch(7, egui::TouchPhase::End, Pos2::new(120.0, 320.0), None, 0.2);
+            assert!(a.current.is_none(), "调节模式不应落笔");
+            assert!(a.selection.is_none(), "调节模式不应生成选区");
+            assert_eq!(a.undo_stack.len(), undo0, "调节模式不应压撤销");
+        }
+    }
+
+    /// 同帧双指预扫描：两指 Start 在同一批事件里，根本不派发魔棒 Start
+    #[test]
+    fn same_frame_two_fingers_never_fire_wand() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 0;
+        let ctx = egui::Context::default();
+        let mut inp = raw_input(vec![
+            touch(1, egui::TouchPhase::Start, 100.0, 300.0),
+            touch(2, egui::TouchPhase::Start, 200.0, 300.0),
+        ]);
+        a.raw_input_hook(&ctx, &mut inp);
+        assert!(matches!(a.gesture, Gesture::PanZoom { .. }), "同帧双指应直接进入平移缩放");
+        assert!(a.selection.is_none(), "双指缩放不应触发魔棒选区");
+        assert!(a.touch_txn.is_none(), "预扫描不应留下未提交事务");
+    }
+
+    /// 跨帧双指：第一指已触发魔棒预览，第二指落下时丢弃预览、恢复快照
+    #[test]
+    fn cross_frame_two_fingers_rollback_wand_preview() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 0;
+        let undo0 = a.undo_stack.len();
+        a.on_touch(1, egui::TouchPhase::Start, Pos2::new(100.0, 300.0), Some(0.5), 0.0);
+        assert!(a.selection.is_some(), "第一指应产生即时选区预览");
+
+        let ctx = egui::Context::default();
+        let mut inp = raw_input(vec![touch(2, egui::TouchPhase::Start, 200.0, 300.0)]);
+        a.raw_input_hook(&ctx, &mut inp);
+        assert!(matches!(a.gesture, Gesture::PanZoom { .. }), "应进入平移缩放");
+        assert!(a.selection.is_none(), "双指落下应丢弃魔棒预览");
+        assert_eq!(a.undo_stack.len(), undo0, "不应触碰历史栈");
+    }
+
+    /// 变换中双指缩放：绝不误撤此前 AI 消除点选的老痕迹
+    #[test]
+    fn two_fingers_in_transform_never_undo_old_ai_selection() {
+        let mut a = app();
+        a.main_tool = 0;
+        a.sub_per_tool[0] = 3;
+        a.ai_point_select_mode = true;
+        // 造一个深色小物体，避免纯白大背景被点选拒绝
+        let d = a.to_doc(Pos2::new(100.0, 300.0));
+        let (cx, cy) = ((d.x + doc_w() as f32 * 0.5) as usize, (d.y + doc_h() as f32 * 0.5) as usize);
+        for y in cy.saturating_sub(16)..(cy + 16).min(doc_h()) {
+            for x in cx.saturating_sub(16)..(cx + 16).min(doc_w()) {
+                let i = (y * doc_w() + x) * 4;
+                a.doc_buf[i] = 40; a.doc_buf[i + 1] = 40; a.doc_buf[i + 2] = 40; a.doc_buf[i + 3] = 255;
+            }
+        }
+        // 先真实点选一次
+        a.on_touch(1, egui::TouchPhase::Start, Pos2::new(100.0, 300.0), Some(0.5), 0.0);
+        a.on_touch(1, egui::TouchPhase::End, Pos2::new(100.0, 300.0), None, 0.1);
+        assert!(a.ai_point_selector.region_count() > 0, "应先有一次点选");
+        let kept = a.ai_point_selector.region_count();
+        let undo0 = a.undo_stack.len();
+
+        // 进入图像变换，再双指缩放
+        a.transform_enter();
+        let ctx = egui::Context::default();
+        let mut inp = raw_input(vec![
+            touch(2, egui::TouchPhase::Start, 100.0, 300.0),
+            touch(3, egui::TouchPhase::Start, 200.0, 300.0),
+        ]);
+        a.raw_input_hook(&ctx, &mut inp);
+        assert!(matches!(a.gesture, Gesture::PanZoom { .. }));
+        assert_eq!(a.ai_point_selector.region_count(), kept, "双指缩放不应误撤老的点选");
+        assert_eq!(a.undo_stack.len(), undo0, "双指缩放不应触碰历史栈");
+    }
+
+    /// AI 消除画笔：双指落下丢弃本指临时涂抹，保留老笔画
+    #[test]
+    fn two_fingers_rollback_only_current_ai_stroke() {
+        let mut a = app();
+        a.main_tool = 0;
+        a.sub_per_tool[0] = 3;
+        a.on_touch(1, egui::TouchPhase::Start, Pos2::new(100.0, 300.0), Some(0.5), 0.0);
+        a.on_touch(1, egui::TouchPhase::End, Pos2::new(100.0, 300.0), None, 0.1);
+        assert_eq!(a.ai_erase_strokes.len(), 1, "老笔画应保留");
+
+        a.on_touch(2, egui::TouchPhase::Start, Pos2::new(150.0, 300.0), Some(0.5), 0.2);
+        a.on_touch(2, egui::TouchPhase::Move, Pos2::new(170.0, 300.0), Some(0.5), 0.3);
+        assert_eq!(a.ai_erase_strokes.len(), 2, "第二指落下前应有本指预览");
+        a.on_touch(3, egui::TouchPhase::Start, Pos2::new(210.0, 300.0), Some(0.5), 0.4);
+        assert!(matches!(a.gesture, Gesture::PanZoom { .. }));
+        assert_eq!(a.ai_erase_strokes.len(), 1, "双指落下只丢本指预览，老笔画仍在");
+    }
+
+    /// 魔棒按下只出即时预览、抬指才提交撤销（湿选区 → 干选区）
+    #[test]
+    fn magic_wand_commit_undo_on_touch_end() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 0;
+        let d = a.to_doc(Pos2::new(100.0, 300.0));
+        let (cx, cy) = ((d.x + doc_w() as f32 * 0.5) as usize, (d.y + doc_h() as f32 * 0.5) as usize);
+        for y in cy.saturating_sub(16)..(cy + 16).min(doc_h()) {
+            for x in cx.saturating_sub(16)..(cx + 16).min(doc_w()) {
+                let i = (y * doc_w() + x) * 4;
+                a.doc_buf[i] = 40; a.doc_buf[i + 1] = 40; a.doc_buf[i + 2] = 40; a.doc_buf[i + 3] = 255;
+            }
+        }
+        let undo0 = a.undo_stack.len();
+        a.on_touch(1, egui::TouchPhase::Start, Pos2::new(100.0, 300.0), Some(0.5), 0.0);
+        assert!(a.selection.is_some(), "按下即出选区预览");
+        assert_eq!(a.undo_stack.len(), undo0, "按下不压撤销");
+        a.on_touch(1, egui::TouchPhase::End, Pos2::new(100.0, 300.0), None, 0.1);
+        assert_eq!(a.undo_stack.len(), undo0 + 1, "抬指才提交一条选区撤销");
+    }
+
+    /// 快速选择设置弹层应提供独立笔刷大小滑杆，且与画笔工具大小隔离
+    #[test]
+    fn quick_selection_settings_expose_brush_size() {
+        let mut a = app();
+        a.main_tool = 2;
+        a.sub_per_tool[2] = 1;
+        a.tool_opts_open = true;
+        a.brush_size = 2.0;
+        assert_eq!(a.quick_brush_size, 12.0, "快速选择笔刷大小应与画笔工具隔离");
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(raw_input(vec![]), |ctx| a.selection_settings(ctx));
+            texts = out.shapes.iter().filter_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape { Some(t.galley.job.text.to_string()) } else { None }
+            }).collect();
+            out.textures_delta.clear();
+        }
+        assert!(texts.iter().any(|t| t == "大小"), "快速选择设置应有「大小」滑杆: {texts:?}");
+        assert!(texts.iter().any(|t| t == "容差"), "快速选择设置应有「容差」: {texts:?}");
     }
 }

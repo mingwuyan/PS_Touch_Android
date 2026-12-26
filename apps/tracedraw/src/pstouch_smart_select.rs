@@ -195,6 +195,22 @@ pub fn segment_salient(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String
     Ok(mask)
 }
 
+/// 原版最早那套 SalientObjSeg 二值输出，直接按坐标最近邻放大回原尺寸。
+/// 不做引导滤波羽化，保留硬边与白边，供 AI 消除向外延伸颜色、剔除干净。
+pub fn segment_salient_hard(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    let mask = segment_salient(rgb, w, h)?;
+    if mask.len() != SEG * SEG { return Err("分割输出尺寸不符".into()); }
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        let sy = (y * SEG / h).min(SEG - 1);
+        for x in 0..w {
+            let sx = (x * SEG / w).min(SEG - 1);
+            out[y * w + x] = mask[sy * SEG + sx];
+        }
+    }
+    Ok(out)
+}
+
 /// 可分离盒式形态学（水平 + 垂直两遍），is_max=true 为膨胀、false 为腐蚀。
 fn morph_sep(src: &[u8], w: usize, h: usize, r: i32, is_max: bool) -> Vec<u8> {
     let mut tmp = vec![0u8; w * h];

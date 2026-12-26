@@ -206,6 +206,7 @@ mod tools;
 mod tools2;
 mod pstouch;
 mod pstouch_inpaint;
+mod pstouch_liquify;
 mod pstouch_io;
 mod pstouch_puppet;
 mod pstouch_point_select;
