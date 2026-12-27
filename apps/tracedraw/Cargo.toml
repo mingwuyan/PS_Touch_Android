@@ -38,6 +38,8 @@ encoding_rs.workspace = true
 boa_engine = "0.20"
 sha2 = "0.10"
 base64 = "0.22"
+ring = "0.17"
+num-bigint = "0.4"
 qrcode = { version = "0.14", default-features = false }
 rqrr = "0.11"
 csv = "1"

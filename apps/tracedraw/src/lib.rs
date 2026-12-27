@@ -205,6 +205,7 @@ mod time_tracker;
 mod tools;
 mod tools2;
 mod pstouch;
+mod pstouch_cloud;
 mod pstouch_inpaint;
 mod pstouch_liquify;
 mod pstouch_io;

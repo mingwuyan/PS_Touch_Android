@@ -682,6 +682,8 @@ fn panel_items(kind: PanelKind) -> (&'static str, Vec<(&'static str, &'static st
             ("镜头光晕", "✱"),
             // 本实现保留的入口（放末尾，不影响上面位置）
             ("导入", "⬆"), ("导出", "⬇"),
+            // 免登录云端 AI（myedit.online 游客短任务，实测可用）
+            ("画质修复", "✦"), ("动漫化", "漫"), ("漫画脸", "颜"),
         ]),
     }
 }
@@ -1081,6 +1083,15 @@ pub struct PSTouchApp {
     clipboard: Option<Vec<u8>>,
     /// 旋转/翻转选择窗口是否打开
     rot_open: bool,
+    cloud_win_open: bool,
+    cloud_kind: crate::pstouch_cloud::CloudKind,
+    cloud_busy: bool,
+    cloud_error: Option<String>,
+    cloud_stage: std::sync::Arc<std::sync::Mutex<String>>,
+    cloud_rx: Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
+    cloud_style_idx: usize,
+    imgsz_lock_ratio: bool,
+    imgsz_ratio: f32,
     /// 图像大小窗口是否打开，以及待设置的新宽高
     imgsz_open: bool,
     imgsz_w: usize,
@@ -1483,6 +1494,15 @@ impl PSTouchApp {
             export_format: ExportFormat::Png,
             clipboard: None,
             rot_open: false,
+            cloud_win_open: false,
+            cloud_kind: crate::pstouch_cloud::CloudKind::Enhance,
+            cloud_busy: false,
+            cloud_error: None,
+            cloud_stage: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+            cloud_rx: None,
+            cloud_style_idx: 0,
+            imgsz_lock_ratio: true,
+            imgsz_ratio: 1.0,
             imgsz_open: false,
             imgsz_w: 0,
             imgsz_h: 0,
@@ -8830,7 +8850,8 @@ impl PSTouchApp {
         let any_open = self.tool_picker_open || self.open_panel.is_some() || self.tool_opts_open
             || self.brush_opts_open || self.color_open || self.fx_brush_pick_open
             || self.layer_panel_open || self.any_modal_open()
-            || self.new_doc_open || self.exit_confirm_open || self.log_open || self.gallery_rename.is_some();
+            || self.new_doc_open || self.exit_confirm_open || self.log_open || self.gallery_rename.is_some()
+            || self.cloud_win_open;
         if !any_open { return false; }
 
         // 所有悬浮 Window / 浮层 Area（含画笔设置、九宫格、取色器子弹层、下拉菜单）都在 Foreground，
@@ -8868,7 +8889,7 @@ impl PSTouchApp {
         let mut closed_modal = false;
         if self.close_save_open || self.new_doc_open || self.export_open || self.rot_open
             || self.imgsz_open || self.add_layer_open || self.exit_confirm_open || self.log_open
-            || self.gallery_rename.is_some()
+            || self.gallery_rename.is_some() || self.cloud_win_open
         {
             closed_modal = true;
         }
@@ -8881,6 +8902,7 @@ impl PSTouchApp {
         self.exit_confirm_open = false;
         self.log_open = false;
         self.gallery_rename = None;
+        self.cloud_win_open = false;
 
         // 点外部收起图层面板原本由遮罩拦截不穿透落笔，这里同样保持不落笔。
         closed_modal || closed_layer_panel
@@ -12299,6 +12321,18 @@ impl PSTouchApp {
                                         self.flare_pick = true;
                                         self.say("点击画布选择光晕中心");
                                     }
+                                    "画质修复" | "动漫化" | "漫画脸" => {
+                                        self.open_panel = None;
+                                        self.cloud_kind = match *name {
+                                            "画质修复" => crate::pstouch_cloud::CloudKind::Enhance,
+                                            "动漫化" => crate::pstouch_cloud::CloudKind::Anime,
+                                            _ => crate::pstouch_cloud::CloudKind::Cartoon,
+                                        };
+                                        self.cloud_style_idx = if self.cloud_kind == crate::pstouch_cloud::CloudKind::Cartoon { 0 } else { 0 };
+                                        if !self.cloud_busy { self.cloud_error = None; }
+                                        self.dismiss_modeless_popups();
+                                        self.cloud_win_open = true;
+                                    }
                                     _ => self.say(format!("「{name}」待接入")),
                                 }
                             } else {
@@ -13089,7 +13123,7 @@ impl PSTouchApp {
 
     /// 图像大小窗口：宽/高数值输入 + 应用（等比缩放整个文档）
     fn image_size_window(&mut self, ctx: &egui::Context) {
-        if !self.imgsz_open { return; }
+        if !self.imgsz_open { self.imgsz_ratio = self.imgsz_w as f32 / self.imgsz_h.max(1) as f32; return; }
         let mut open = true;
         Self::fit_window(ctx, "图像大小") .order(egui::Order::Foreground)
             .open(&mut open)
@@ -13100,6 +13134,14 @@ impl PSTouchApp {
                 ui.set_min_width(self.sw(220.0));
                 ui.label(egui::RichText::new(format!("当前 {}×{}", doc_w(), doc_h())).size(12.0).color(Color32::from_gray(170)));
                 ui.add_space(8.0);
+                let ratio_now = self.imgsz_w as f32 / self.imgsz_h.max(1) as f32;
+                let lock_label = if self.imgsz_lock_ratio { "🔒 锁定比例：开（点按关闭）" } else { "🔓 锁定比例：关（点按开启）" };
+                if ui.button(lock_label).clicked() {
+                    self.imgsz_lock_ratio = !self.imgsz_lock_ratio;
+                    if self.imgsz_lock_ratio { self.imgsz_ratio = ratio_now; }
+                }
+                let (w0, h0) = (self.imgsz_w, self.imgsz_h);
+                if self.imgsz_lock_ratio { self.imgsz_ratio = ratio_now; }
                 egui::Grid::new("imgsz_grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                     ui.label("宽");
                     stepped_slider_usize(ui, &mut self.imgsz_w, 8, 4096, 1, 72.0);
@@ -13108,6 +13150,13 @@ impl PSTouchApp {
                     stepped_slider_usize(ui, &mut self.imgsz_h, 8, 4096, 1, 72.0);
                     ui.end_row();
                 });
+                if self.imgsz_lock_ratio {
+                    if self.imgsz_w != w0 {
+                        self.imgsz_h = ((self.imgsz_w as f32 / self.imgsz_ratio).round() as usize).clamp(8, 4096);
+                    } else if self.imgsz_h != h0 {
+                        self.imgsz_w = ((self.imgsz_h as f32 * self.imgsz_ratio).round() as usize).clamp(8, 4096);
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("×2").clicked() {
                         self.imgsz_w = (doc_w() * 2).min(4096);
@@ -13128,6 +13177,131 @@ impl PSTouchApp {
                 }
             });
         if !open { self.imgsz_open = false; }
+    }
+
+    fn start_cloud_job(&mut self) {
+        if self.cloud_busy { return; }
+        let rgb = self.composite_visible_rgb();
+        let (w, h) = (doc_w(), doc_h());
+        if rgb.len() != w * h * 3 {
+            self.say("当前画面为空，无法处理");
+            return;
+        }
+        let kind = self.cloud_kind;
+        let opt_idx = self.cloud_style_idx;
+        let stage = std::sync::Arc::new(std::sync::Mutex::new("准备中…".to_string()));
+        self.cloud_stage = stage.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cloud_rx = Some(rx);
+        self.cloud_busy = true;
+        self.cloud_error = None;
+        std::thread::spawn(move || {
+            let res = crate::pstouch_cloud::run_cloud_job(
+                kind, rgb, w, h, w as u32, h as u32, stage, opt_idx,
+            );
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_cloud_job(&mut self) {
+        let done = self.cloud_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("处理线程意外中断".into())),
+        });
+        if let Some(res) = done {
+            self.cloud_rx = None;
+            self.cloud_busy = false;
+            match res {
+                Ok(rgba) => {
+                    if rgba.len() == doc_w() * doc_h() * 4 && !self.layers.is_empty() {
+                        let before = self.capture();
+                        let li = self.current_layer.min(self.layers.len() - 1);
+                        let label = self.cloud_kind.title();
+                        self.layers[li].baked = Some(rgba);
+                        self.layers[li].strokes.clear();
+                        self.layers[li].ext = None;
+                        self.layers[li].text = None;
+                        self.mark_dirty();
+                        self.push_undo(label, before);
+                        self.say(format!("{label}完成，已写入当前图层（可点撤销恢复）"));
+                        self.cloud_win_open = false;
+                    } else {
+                        self.cloud_error = Some("结果尺寸异常，未写入图层".into());
+                    }
+                }
+                Err(e) => {
+                    self.cloud_error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// 云端 AI 处理窗口：免登录上传合成画面，完成后自动写入当前图层并记撤销。
+    /// 处理中关闭窗口不中断后台任务，完成后同样自动落盘并弹出提示。
+    fn cloud_window(&mut self, ctx: &egui::Context) {
+        if !self.cloud_win_open { return; }
+        let mut open = true;
+        let title = self.cloud_kind.title();
+        Self::fit_window(ctx, title)
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -10.0) + Self::content_shift(ctx, egui::Align2::CENTER_CENTER))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(45, 45, 47)).corner_radius(6.0).inner_margin(14.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(self.sw(290.0));
+                ui.label(egui::RichText::new(format!("{title}（免登录云端）")).size(15.0).strong());
+                ui.add_space(6.0);
+                let desc = match self.cloud_kind {
+                    crate::pstouch_cloud::CloudKind::Enhance => "智能增强清晰度并放大细节，处理后写回当前图层尺寸。",
+                    crate::pstouch_cloud::CloudKind::Anime => "将画面转为日式动漫插画风格（默认樱花动漫风）。",
+                    crate::pstouch_cloud::CloudKind::Cartoon => "将人物照片转为卡通漫画脸风格（默认精灵漫画风）。",
+                };
+                ui.label(egui::RichText::new(desc).size(12.0).color(Color32::from_gray(185)));
+                ui.label(egui::RichText::new("需联网；会上传当前可见画面合成图，不上传任何账号信息。完成后自动写入当前图层，可用右上角撤销还原。")
+                    .size(11.0).color(Color32::from_gray(145)));
+                let opts = crate::pstouch_cloud::cloud_options(self.cloud_kind);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("效果/风格").size(12.5));
+                    egui::ComboBox::from_id_salt("cloud_opt_combo")
+                        .selected_text(opts.get(self.cloud_style_idx).map(|x| x.0).unwrap_or(opts[0].0))
+                        .width(self.sw(190.0))
+                        .show_ui(ui, |ui| {
+                            for (i, (label, _, _)) in opts.iter().enumerate() {
+                                ui.selectable_value(&mut self.cloud_style_idx, i, *label);
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+                if self.cloud_busy {
+                    let stage = self.cloud_stage.lock().map(|g| g.clone()).unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(stage).size(13.0));
+                    });
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("可直接点外部收起窗口，后台处理完成后会自动写入图层").size(11.0).color(Color32::from_gray(140)));
+                } else {
+                    if let Some(err) = self.cloud_error.clone() {
+                        ui.label(egui::RichText::new(format!("失败原因：{err}")).size(12.0).color(Color32::from_rgb(240, 120, 110)));
+                        ui.add_space(8.0);
+                        if ui.add(egui::Button::new("重试").min_size(vec2(self.sw(110.0), 36.0 * self.ui_scale))).clicked() {
+                            self.start_cloud_job();
+                        }
+                    } else {
+                        let btn_txt = match self.cloud_kind {
+                            crate::pstouch_cloud::CloudKind::Enhance => "开始画质修复",
+                            crate::pstouch_cloud::CloudKind::Anime => "开始照片动漫化",
+                            crate::pstouch_cloud::CloudKind::Cartoon => "开始 AI 漫画脸",
+                        };
+                        if ui.add(egui::Button::new(btn_txt).min_size(vec2(self.sw(160.0), 38.0 * self.ui_scale))).clicked() {
+                            self.start_cloud_job();
+                        }
+                    }
+                }
+            });
+        if !open { self.cloud_win_open = false; }
     }
 
     /// 旋转/翻转选择窗口：180°、水平翻转、垂直翻转（90° 需动态画布尺寸，暂不支持）
@@ -13637,6 +13811,7 @@ impl PSTouchApp {
         for item in &mut self.popup_outside_dismissed { item.2 = item.2.saturating_sub(1); }
         self.popup_outside_dismissed.retain(|item| item.2 > 0);
         self.poll_ai_erase();
+        self.poll_cloud_job();
         // 独立液化工具：选中即启用预览；切出液化工具或进入其它工作模式时先提交落盘，避免丢失
         if self.liquify_tool_active() && !self.overlay_mode_active() {
             if !self.ai_liquify_active { self.liquify_begin(); }
@@ -13751,6 +13926,7 @@ impl PSTouchApp {
         // adjust_bar 已改为占据底栏（由 bottom_bar 绘制），不再弹窗。
         self.export_window(&ctx);
         self.rotate_window(&ctx);
+        self.cloud_window(&ctx);
         self.image_size_window(&ctx);
         self.close_save_window(&ctx);
         // transform_bar 已改为占据底栏（由 bottom_bar 绘制），不再弹窗。

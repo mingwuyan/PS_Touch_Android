@@ -9,10 +9,10 @@
 
 ## 下载 APK
 
-- **v0.53.27（arm64-v8a，debug 签名，可直接安装）**：[PSTouch-0.53.27-arm64-v8a-debug.apk](https://github.com/mingwuyan/PS_Touch_Android/releases/download/v0.53.27/PSTouch-0.53.27-arm64-v8a-debug.apk)
+- **v0.53.30（arm64-v8a，debug 签名，可直接安装）**：[PSTouch-0.53.30-arm64-v8a-debug.apk](https://github.com/mingwuyan/PS_Touch_Android/releases/download/v0.53.30/PSTouch-0.53.30-arm64-v8a-debug.apk)
 - 全部构建版本见 [Releases](https://github.com/mingwuyan/PS_Touch_Android/releases)。
 
-安装：`adb install -r PSTouch-0.53.27-arm64-v8a-debug.apk`
+安装：`adb install -r PSTouch-0.53.30-arm64-v8a-debug.apk`
 
 ---
 
