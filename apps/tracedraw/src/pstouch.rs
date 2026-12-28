@@ -2635,6 +2635,7 @@ impl PSTouchApp {
 
     /// 仅某一层像素/文字内容改变：只失效该层光栅与 FX 缓存及缩略图。
     fn mark_layer_pixels_dirty(&mut self, idx: usize) {
+        self.browse_frame = None;
         self.interactive_dirty = false;
         self.preview_comp = None;
         if let Some(l) = self.layers.get_mut(idx) {
@@ -8514,6 +8515,7 @@ impl PSTouchApp {
         self.transform_stack_tex = None;
         self.transform_stack_fp = None;
         self.transform_tex_dirty = true;
+        self.browse_frame = None;
         self.mark_dirty();
         self.say("内容已取出，拖动框缩放/旋转，控制条应用");
     }
@@ -9398,6 +9400,7 @@ impl PSTouchApp {
             self.mark_layer_pixels_dirty(li);
             if !apply { self.say("已取消变换"); }
         }
+        self.browse_frame = None;
         self.transform_tex = None;
         self.transform_drag = None;
     }
@@ -10575,49 +10578,14 @@ impl PSTouchApp {
     }
 
     /// 当前层非透明像素紧包围盒（文档像素 0..dw/0..dh 坐标，x1/y1 开区间），只在切层/改像素时重算缓存。
+    /// 当前层非透明像素紧包围盒（文档像素半开区间 x0..x1/y0..y1）。
+    /// 与 `transform_enter` 完全同一口径（`rasterize_layer_ext` + `compute_content_bbox_ext` + 同一选区交集），
+    /// 保证浏览框大小与点「变换」后弹出的变换框严格重合，不会因微透明边缘/画布外像素而突然变大。
     fn browse_opaque_bbox(&self, li: usize) -> Option<(i32, i32, i32, i32)> {
         let l = self.layers.get(li)?;
-        let (dw, dh) = (doc_w(), doc_h());
-        let mut x0 = dw as i32; let mut y0 = dh as i32;
-        let mut x1 = 0i32; let mut y1 = 0i32;
-        if let Some(b) = &l.baked {
-            if b.len() == dw * dh * 4 {
-                for y in 0..dh {
-                    for x in 0..dw {
-                        if b[(y * dw + x) * 4 + 3] > 16 {
-                            x0 = x0.min(x as i32); y0 = y0.min(y as i32);
-                            x1 = x1.max(x as i32 + 1); y1 = y1.max(y as i32 + 1);
-                        }
-                    }
-                }
-                return if x1 > x0 && y1 > y0 { Some((x0, y0, x1, y1)) } else { None };
-            }
-        }
-        if let Some(pk) = &l.packed {
-            for py in 0..pk.h {
-                for px in 0..pk.w {
-                    let s = (py * pk.w + px) * 4;
-                    if pk.data[s + 3] > 16 {
-                        let dx = pk.x0 + px as i32;
-                        let dy = pk.y0 + py as i32;
-                        if dx < 0 || dy < 0 || dx >= dw as i32 || dy >= dh as i32 { continue; }
-                        x0 = x0.min(dx); y0 = y0.min(dy);
-                        x1 = x1.max(dx + 1); y1 = y1.max(dy + 1);
-                    }
-                }
-            }
-            return if x1 > x0 && y1 > y0 { Some((x0, y0, x1, y1)) } else { None };
-        }
-        let full = rasterize_layer(l);
-        for y in 0..dh {
-            for x in 0..dw {
-                if full[(y * dw + x) * 4 + 3] > 16 {
-                    x0 = x0.min(x as i32); y0 = y0.min(y as i32);
-                    x1 = x1.max(x as i32 + 1); y1 = y1.max(y as i32 + 1);
-                }
-            }
-        }
-        if x1 > x0 && y1 > y0 { Some((x0, y0, x1, y1)) } else { None }
+        let full = rasterize_layer_ext(l);
+        let (x0, y0, x1, y1) = Self::compute_content_bbox_ext(&full, self.selection.as_deref())?;
+        Some((x0, y0, x1 + 1, y1 + 1))
     }
 
     /// 浏览态画布轻点：选中该点最上层实际可见图层，记录重叠候选栈供「上一层/下一层」循环。
@@ -13039,7 +13007,7 @@ impl PSTouchApp {
         }
         // 浏览模式四方定位框：纯绘制，不进 self.transform、不改像素、不进撤销栈。
         // 在图层面板点任意层或点上一层/下一层都会因 current_layer 变化自动亮出对应框。
-        if self.browse_mode && !self.layers.is_empty() {
+        if self.browse_mode && self.transform.is_none() && !self.layers.is_empty() {
             let li = self.current_layer.min(self.layers.len() - 1);
             let li_visible = layer_eff_visible(&self.layers[li]);
             let need_rebuild = match &self.browse_frame { Some((fl, _)) => *fl != li, None => true };
@@ -31853,4 +31821,52 @@ mod close_x_and_uniform_brush_tests {
         let _ = std::fs::remove_dir_all(&dir);
         set_doc_size(prev.0, prev.1);
     }
+
+    #[test]
+    fn browse_box_matches_transform_and_refreshes_after_apply() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(120, 80);
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.name = "柔光层".into();
+        l.group_path = vec![tracedraw_io::psd::GroupTag {
+            id: 5, name: "bg".into(), visible: true, pass_through: false, blend: 0, opacity: 255, open: true,
+        }];
+        let mut px = vec![0u8; 120 * 80 * 4];
+        // 核心 alpha=255 在 (30..50, 30..50)，外围 alpha=5 微透明像素扩到 (10..70, 10..70)
+        for y in 10..70 { for x in 10..70 {
+            let o = (y * 120 + x) * 4;
+            px[o] = 200; px[o + 1] = 180; px[o + 2] = 220; px[o + 3] = 5;
+        } }
+        for y in 30..50 { for x in 30..50 {
+            let o = (y * 120 + x) * 4;
+            px[o + 3] = 255;
+        } }
+        l.packed = Some(std::sync::Arc::new(ExtBuf { x0: 0, y0: 0, w: 120, h: 80, data: px }));
+        app.layers = vec![l];
+        app.current_layer = 0;
+        app.browse_frame = app.browse_opaque_bbox(0).map(|bb| (0, bb));
+        let browse_bb = app.browse_frame.unwrap().1;
+
+        app.transform_enter();
+        let t = app.transform.as_ref().unwrap();
+        let tf_bb = (t.bbox.0, t.bbox.1, t.bbox.2 + 1, t.bbox.3 + 1);
+        assert_eq!(browse_bb, tf_bb, "浏览框必须与变换框完全重合（含微透明像素）: {browse_bb:?} vs {tf_bb:?}");
+        assert_eq!(browse_bb, (10, 10, 70, 70));
+        assert!(app.browse_frame.is_none(), "进入变换时旧浏览框缓存必须失效");
+
+        app.transform.as_mut().unwrap().dx = 40.0;
+        app.transform_finish(true);
+        assert!(app.browse_frame.is_none(), "变换完成后必须清除旧浏览框缓存");
+        let bb_after = app.browse_opaque_bbox(0).unwrap();
+        assert!((bb_after.0 as i32 - (browse_bb.0 as i32 + 40)).abs() <= 2, "变换后浏览框左边应跟随图层右移约 40px: {bb_after:?}");
+        assert!((bb_after.2 as i32 - (browse_bb.2 as i32 + 40)).abs() <= 2, "变换后浏览框右边应跟随图层右移约 40px: {bb_after:?}");
+
+        // 还原画布尺寸
+        app.layers.clear();
+        set_doc_size(prev.0, prev.1);
+    }
+
+
 
