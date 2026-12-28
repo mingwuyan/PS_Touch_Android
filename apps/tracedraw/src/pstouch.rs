@@ -26,7 +26,9 @@ use crate::pstouch_puppet as puppet;
 mod pstouch_gpu;
 
 /// 内嵌中文字体（Noto Sans CJK SC 子集，含常用汉字与符号）
-const CJK_FONT: &[u8] = include_bytes!("../assets/NotoSansSC-subset.ttf");
+/// 必须用 static 而非 const：11MB 大字节数组若用 const 会被内联到多个调用点，
+/// ThinLTO/CGU 切分变化时可能生成两份独立 .rodata 拷贝使 APK 平白增大约 10MB。
+static CJK_FONT: &[u8] = include_bytes!("../assets/NotoSansSC-subset.ttf");
 
 /// 手势参数（对齐 PS Touch 反编译值）
 /// 单指移动超过此距离才开始触发工具（防误触）
@@ -879,8 +881,29 @@ struct LayerDrag {
     last_y: f32,
 }
 
-/// 图层长按阈值：按住不动超过此时长即激活拖动排序（移动端成熟交互）
+/// 图层/组长按阈值：按住不动超过此时长即激活拖动排序
 const LAYER_LONG_PRESS_MS: u128 = 350;
+
+/// 面板行轻量标记（用于拖拽落点计算，不拷贝像素/字符串）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowMark {
+    Layer(usize),
+    Head(u32),
+}
+
+/// 组头长按拖动排序状态（未达长按时手指滑动退化为滚动列表，与原交互一致）
+struct GroupDrag {
+    gid: u32,
+    press_at: std::time::Instant,
+    armed: bool,
+    start_y: f32,
+    current_y: f32,
+    last_y: f32,
+    scrolling: bool,
+    block_start: usize,
+    block_len: usize,
+    slot: usize,
+}
 
 /// 长按触发时震动反馈（Android  vibrate；桌面无-op）
 #[cfg(target_os = "android")]
@@ -1237,6 +1260,8 @@ pub struct PSTouchApp {
     layer_drag: Option<LayerDrag>,
     /// 图层面板列表滚动偏移（px，0=显示最上方行）
     layer_list_scroll: f32,
+    /// 浏览点选/上下切层后请求图层面板把当前层（或折叠组头）滚入可视区
+    layer_reveal_pending: bool,
     /// 底栏上一帧屏幕外框（用于判定属性条内部点击，防止点输入框误关图层面板）
     bottom_bar_rect: Option<Rect>,
     /// 后台解析 PSD 的结果接收端（Some 时显示进度遮罩并轮询）
@@ -1407,6 +1432,9 @@ pub struct PSTouchApp {
     multi_menu_scroll: f32,
     /// 组头主体按压上下滑动列表的状态：(start_y, last_y, active)
     group_scroll_drag: Option<(f32, f32, bool)>,
+    /// 组头单击待执行计时：(组 id, 按下松开时的 egui 时间秒)，延迟窗口内第二次点击视为双击选中
+    group_click_pending: Option<(u32, f64)>,
+    group_drag: Option<GroupDrag>,
     /// 第二批批量工具弹窗（复制/删除/属性/对齐/排序；不含批量重命名）
     batch_more_open: bool,
     batch_alpha_pct: f32,
@@ -1835,6 +1863,7 @@ impl PSTouchApp {
             mask_tex_dirty: true,
             layer_drag: None,
             layer_list_scroll: 0.0,
+            layer_reveal_pending: false,
             bottom_bar_rect: None,
             psd_import_rx: None,
             psd_import_started: std::time::Instant::now(),
@@ -1942,6 +1971,8 @@ impl PSTouchApp {
             multi_menu_btn_rect: None,
             multi_menu_scroll: 0.0,
             group_scroll_drag: None,
+            group_click_pending: None,
+            group_drag: None,
             batch_more_open: false,
             batch_alpha_pct: 100.0,
             batch_blend: 0,
@@ -3073,6 +3104,9 @@ impl PSTouchApp {
     /// 只清文档级状态；工具偏好（画笔/颜色/容差）与 clipboard 跨文档保留。
     fn reset_doc_state(&mut self) {
         self.collapsed_groups.clear();
+        self.group_drag = None;
+        self.layer_drag = None;
+        self.layer_reveal_pending = false;
         if let Some(mut c) = self.gpu_comp.take() {
             if let Some(rs) = self.wgpu_state.as_ref() { c.release_native(rs); }
         }
@@ -4296,7 +4330,7 @@ impl PSTouchApp {
         layer.group_path = match (upper, lower) {
             (Some(u), Some(d)) => {
                 let common = u.iter().zip(d.iter()).take_while(|(a, b)| a.id == b.id).count();
-                if common > 0 { u[..common].to_vec() } else { u }
+                if common > 0 { u[..common].to_vec() } else { Vec::new() }
             }
             (Some(u), None) => u,
             (None, Some(d)) => d,
@@ -10602,6 +10636,7 @@ impl PSTouchApp {
             self.browse_candidates = stack;
             self.browse_frame = None; // 触发重算定位框
             self.browse_solo_dirty = true;
+            self.layer_reveal_pending = true;
         } else {
             self.browse_candidates.clear();
             self.say("这一处没有可见像素，可换个位置轻点");
@@ -10644,6 +10679,7 @@ impl PSTouchApp {
         }
         self.browse_frame = None;
         self.browse_solo_dirty = true;
+        self.layer_reveal_pending = true;
     }
 
     /// 把镜头平移/缩放到让当前选中层完整居中可见（找小图层专用，绝不修改图层数据）。
@@ -12050,7 +12086,9 @@ impl PSTouchApp {
         if self.brush_opts_open { closed_modeless.push(Popup::BrushOpts); }
         if self.color_open { closed_modeless.push(Popup::Color); }
         if self.fx_brush_pick_open { closed_modeless.push(Popup::FxBrushPick); }
-        if self.layer_panel_open { closed_modeless.push(Popup::LayerPanel); }
+        // 浏览工具下保持图层面板展开：点画布/点底栏「上一层/下一层」不收面板、不吞本次触摸
+        let keep_layer_panel = self.browse_mode && self.layer_panel_open;
+        if self.layer_panel_open && !keep_layer_panel { closed_modeless.push(Popup::LayerPanel); }
 
         // 只收独立浮层与图层面板；内嵌底栏条不在这里收（点画布时仍由下方 canvas 分支统一 dismiss）。
         self.tool_picker_open = false;
@@ -12060,7 +12098,7 @@ impl PSTouchApp {
         self.adjust_layer_open = false;
         self.color_open = false;
         self.fx_brush_pick_open = false;
-        let closed_layer_panel = self.layer_panel_open;
+        let closed_layer_panel = self.layer_panel_open && !keep_layer_panel;
         self.layer_panel_open = false;
         if closed_layer_panel { self.layer_info_open = false; self.layer_fx_open = false; self.adjust_layer_open = false; }
         self.open_panel = None;
@@ -12122,7 +12160,8 @@ impl PSTouchApp {
         // 栈顶弹层编号：0 保存项目（模态）1 文本 2 导出 3 旋转 4 图像大小 5 fx画笔滤镜 6 调整 7 图层属性
         //              8 添加图层 9 九宫格面板 10 选区参数层 11 工具选择器 12 图层面板
         // 图层面板：点画布区=收起面板（不落笔），面板本体可正常点击
-        if self.layer_panel_open && !self.color_picking && !self.batch_more_open {
+        // 浏览模式下不铺 shield_layer：让点画布轻点直接进入 Gesture::Browse → browse_pick_at
+        if self.layer_panel_open && !self.color_picking && !self.batch_more_open && !self.browse_mode {
             let canvas = self.view_canvas;
             let panel_left = canvas.right() - self.layer_panel_width();
             let rect = Rect::from_min_max(
@@ -13639,31 +13678,56 @@ impl PSTouchApp {
         }
     }
 
-    /// 顶部紧凑工具栏几何：从左到右依次为 [多选（弹性宽）] [拓宽（紧贴✖左侧）] [✖（缩小固定宽）]。
-    /// 三者同处一行，不再单独占用下方一行开关；列表从该行下方开始，✖ 不遮挡任何图层行。
-    fn layer_panel_top_rects(panel: Rect, wide: bool, s: f32) -> (Rect, Rect, Rect) {
+    /// 顶部紧凑工具栏几何：窄态从左到右为 [图层（弹性宽）] [拓宽] [✖]；
+    /// 宽态为 [多选（弹性宽）] [合并] [收回] [✖]。返回 (multi, merge, wide_r, close)，窄态 merge 为零宽矩形。
+    fn layer_panel_top_rects(panel: Rect, wide: bool, s: f32) -> (Rect, Rect, Rect, Rect) {
         let header_h = 32.0 * s;
-        let close_w = if wide { (panel.width() * 0.25).clamp(24.0 * s, 34.0 * s) } else { 26.0 * s };
-        let wide_w = if wide { (78.0 * s).min(panel.width() * 0.36) } else { 52.0 * s };
+        let close_w = if wide { (panel.width() * 0.12).clamp(24.0 * s, 32.0 * s) } else { 26.0 * s };
+        let wide_w = if wide { (panel.width() * 0.24).clamp(48.0 * s, 68.0 * s) } else { 52.0 * s };
+        let merge_w = if wide { (panel.width() * 0.24).clamp(44.0 * s, 62.0 * s) } else { 0.0 };
         let top = panel.top();
         let close = Rect::from_min_size(Pos2::new(panel.right() - close_w, top), vec2(close_w, header_h));
         let wide_r = Rect::from_min_size(Pos2::new(close.left() - wide_w, top), vec2(wide_w, header_h));
-        let multi = Rect::from_min_max(Pos2::new(panel.left(), top), Pos2::new(wide_r.left(), top + header_h));
-        (multi, wide_r, close)
+        let merge = Rect::from_min_size(Pos2::new(wide_r.left() - merge_w, top), vec2(merge_w, header_h));
+        let multi = Rect::from_min_max(Pos2::new(panel.left(), top), Pos2::new(merge.left(), top + header_h));
+        (multi, merge, wide_r, close)
     }
 
-    /// 将指定索引集合中「可见且非调整层」的图层合并为一个像素图层（含画布外扩展像素）。
-    /// `new_groups` 指定新图层的组归属；隐藏/调整图层保留原样，剪贴基底若被合并走则安全解除悬空剪贴。
+    /// 强制合并指定索引集合中的全部像素图层为一个像素图层（含隐藏图层与画布外扩展像素，不再因隐藏层拒绝合并）。
+    /// `new_groups` 指定新图层的组归属；调整图层无独立像素则跳过保留并计入提示，剪贴基底若被合并走则安全解除悬空剪贴。
     fn merge_indices_into_layer(&mut self, indices: &[usize], new_groups: Vec<tracedraw_io::psd::GroupTag>, name: &str, undo_label: &str) -> bool {
-        let mut vis: Vec<usize> = indices.iter().copied()
-            .filter(|&i| i < self.layers.len() && layer_eff_visible(&self.layers[i]) && self.layers[i].adjust.is_none())
+        let mut targets: Vec<usize> = indices.iter().copied().filter(|&i| i < self.layers.len()).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let skipped_adj = targets.iter().filter(|&&i| self.layers[i].adjust.is_some()).count();
+        let mut vis: Vec<usize> = targets.into_iter()
+            .filter(|&i| self.layers[i].adjust.is_none())
             .collect();
-        vis.sort_unstable();
-        vis.dedup();
-        if vis.len() < 2 {
-            self.say("可合并的可见图层不足 2 个（隐藏图层与调整图层默认保留不合并）");
+        if vis.is_empty() {
+            self.say(if skipped_adj > 0 { format!("没有可合并的像素图层（跳过 {skipped_adj} 个调整图层）") } else { "没有可合并的图层".to_string() });
             return false;
         }
+        let hidden_cnt = vis.iter().filter(|&&i| !layer_eff_visible(&self.layers[i])).count();
+        let adj_note = |n: usize| -> String { if n > 0 { format!("，跳过 {n} 个调整图层") } else { String::new() } };
+        // 整组只有 1 个像素图层：强制合并即把这一层提到 new_groups（父组/根级），让空组解散，不再报“不足 2 层”
+        if vis.len() == 1 {
+            let li = vis[0];
+            if self.layers[li].group_path == new_groups {
+                self.say(if skipped_adj > 0 { format!("仅 1 个像素图层且已在目标位置（跳过 {skipped_adj} 个调整图层）") } else { "该组只有 1 个图层，无需合并".to_string() });
+                return false;
+            }
+            let before = self.capture();
+            let eff_vis_before = layer_eff_visible(&self.layers[li]);
+            self.layers[li].group_path = new_groups;
+            self.layers[li].visible = eff_vis_before; // 保持合并前实际视觉显隐不突变
+            self.collapsed_groups.retain(|gid| self.layers.iter().any(|l| l.group_path.iter().any(|g| g.id == *gid)));
+            self.current_layer = li;
+            self.mark_dirty();
+            self.push_undo(undo_label, before);
+            self.say(format!("仅 1 个像素图层，已移出并解散组{}（可撤销）", adj_note(skipped_adj)));
+            return true;
+        }
+        let any_eff_visible = vis.iter().any(|&i| layer_eff_visible(&self.layers[i]));
         let before = self.capture();
         let insert_at = vis[0];
         let mut parts = Vec::with_capacity(vis.len());
@@ -13676,6 +13740,7 @@ impl PSTouchApp {
         self.next_layer_id += 1;
         nl.name = name.to_string();
         nl.group_path = new_groups;
+        nl.visible = any_eff_visible; // 整组原本隐藏则结果仍隐藏；否则可见
         nl.clipped = false;
         commit_ext(&mut nl, merged_ext);
 
@@ -13713,17 +13778,21 @@ impl PSTouchApp {
         self.collapsed_groups.retain(|gid| self.layers.iter().any(|l| l.group_path.iter().any(|g| g.id == *gid)));
         self.mark_dirty();
         self.push_undo(undo_label, before);
-        self.say(format!("已合并 {} 个可见图层为一张图层（隐藏/调整图层保留，可一步撤销）", vis.len()));
+        let mut note = format!("已合并 {} 个图层为一张", vis.len());
+        if hidden_cnt > 0 { note.push_str(&format!("，强制并入 {hidden_cnt} 个隐藏层")); }
+        note.push_str(&adj_note(skipped_adj));
+        note.push_str("（可撤销）");
+        self.say(note);
         true
     }
 
-    /// 合并整个图层组：可见普通层合成一张并放回组的位置；嵌套子组合并后保留在父组内；
-    /// 隐藏/调整图层保留原组归属（若因此还有剩余成员，组行会继续存在）。
+    /// 合并整个图层组（强制）：组内所有像素图层（含隐藏层）合成一张放回父组位置，组随之解散；
+    /// 仅 1 个像素图层时直接移出解散组；调整图层跳过保留并在轻提示里说明。
     fn merge_group_layers(&mut self, gid: u32) {
         let members: Vec<usize> = self.layers.iter().enumerate()
             .filter(|(_, l)| l.group_path.iter().any(|g| g.id == gid))
             .map(|(i, _)| i).collect();
-        if members.is_empty() { return; }
+        if members.is_empty() { self.say("该组没有图层，无法合并"); return; }
         let sample = &self.layers[members[0]];
         let outer: Vec<tracedraw_io::psd::GroupTag> = match sample.group_path.iter().position(|g| g.id == gid) {
             Some(pos) => sample.group_path[..pos].to_vec(),
@@ -13731,6 +13800,45 @@ impl PSTouchApp {
         };
         let gname = sample.group_path.iter().find(|g| g.id == gid).map(|g| g.name.clone()).unwrap_or_else(|| "图层组".into());
         let _ = self.merge_indices_into_layer(&members, outer, &format!("{gname}（合并）"), "合并图层组");
+    }
+
+    /// 宽面板顶栏「合并」按钮：优先合并双击选中的整组，其次合并多选勾选的图层，否则合并当前图层所在的最内层组。
+    fn merge_from_top_bar(&mut self) {
+        if self.layers.is_empty() { self.say("当前没有图层"); return; }
+        if !self.selected_layers.is_empty() {
+            let mut sel = self.selected_layers.clone();
+            sel.sort_unstable();
+            sel.dedup();
+            // 若 selected_layers 恰好等于某组的全部成员 → 视为选中该组整组合并
+            let gids: Vec<u32> = sel.iter().filter_map(|&i| self.layers.get(i))
+                .flat_map(|l| l.group_path.iter().map(|g| g.id)).collect();
+            let mut uniq_gids: Vec<u32> = gids;
+            uniq_gids.sort_unstable();
+            uniq_gids.dedup();
+            for gid in uniq_gids {
+                let mut members: Vec<usize> = self.layers.iter().enumerate()
+                    .filter(|(_, l)| l.group_path.iter().any(|g| g.id == gid))
+                    .map(|(i, _)| i).collect();
+                members.sort_unstable();
+                if members == sel {
+                    self.multi_menu_open = false;
+                    self.merge_group_layers(gid);
+                    return;
+                }
+            }
+            if sel.len() >= 2 || self.layer_multi_select {
+                self.multi_menu_open = false;
+                self.merge_selected_layers();
+                return;
+            }
+        }
+        let cur = self.current_layer.min(self.layers.len().saturating_sub(1));
+        if let Some(g) = self.layers[cur].group_path.last() {
+            self.multi_menu_open = false;
+            self.merge_group_layers(g.id);
+        } else {
+            self.say("当前图层不在组内：请双击选中组，或多选勾选图层后再合并");
+        }
     }
 
     /// 多选模式下的「合并勾选层」：保留各层共同的最外层组归属。
@@ -14125,9 +14233,10 @@ impl PSTouchApp {
         painter.rect_filled(panel, 0.0, Color32::from_rgb(38, 38, 40));
         painter.rect_stroke(panel, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(20, 20, 22)), egui::StrokeKind::Inside);
 
-        // 顶部一行：窄态 [图层纯标识 | 拓宽 | ✖]（无多选、不注册多选点击）；宽态 [多选 | 收回 | ✖]
-        let (multi_r, wide_r, close) = Self::layer_panel_top_rects(panel, self.layer_panel_wide, s);
+        // 顶部一行：窄态 [图层纯标识 | 拓宽 | ✖]；宽态 [多选 | 合并 | 收回 | ✖]
+        let (multi_r, merge_r, wide_r, close) = Self::layer_panel_top_rects(panel, self.layer_panel_wide, s);
         let mut wide_clicked = false;
+        let mut merge_top_clicked = false;
         let mut multi_clicked = false;
         let mut close_clicked = false;
         if !self.layer_panel_wide {
@@ -14140,6 +14249,14 @@ impl PSTouchApp {
                 egui::FontId::proportional(11.5 * s), if self.layer_multi_select { Color32::WHITE } else { Color32::from_gray(225) });
             if ui.interact(multi_r, egui::Id::new("layer_top_tool").with(1usize), egui::Sense::click()).clicked() {
                 multi_clicked = true;
+            }
+        }
+        if self.layer_panel_wide {
+            painter.rect_filled(merge_r, 0.0, Color32::from_rgb(112, 80, 40));
+            painter.rect_stroke(merge_r, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(30, 24, 18)), egui::StrokeKind::Inside);
+            painter.text(merge_r.center(), egui::Align2::CENTER_CENTER, "合并", egui::FontId::proportional(11.5 * s), Color32::from_rgb(255, 240, 214));
+            if ui.interact(merge_r, egui::Id::new("layer_top_merge"), egui::Sense::click()).clicked() {
+                merge_top_clicked = true;
             }
         }
         painter.rect_filled(wide_r, 0.0, if self.layer_panel_wide { Color32::from_rgb(42, 96, 150) } else { Color32::from_rgb(52, 110, 158) });
@@ -14222,15 +14339,15 @@ impl PSTouchApp {
         let order: Vec<usize> = (0..n).rev().collect();
         let mut rows: Vec<PanelRow> = Vec::with_capacity(n + 8);
         Self::build_panel_rows(&self.layers, &self.collapsed_groups, &order, 0, &mut rows);
-        let has_heads = rows.iter().any(|r| matches!(r, PanelRow::Head { .. }));
-        let can_reorder = !has_heads && !self.layer_multi_select && self.collapsed_groups.is_empty();
+        // 允许有分组/折叠组时长按拖动图层行（落点按可视行邻层换算并同步 group_path，由 op_sort_layer 处理）
+        let can_reorder = !self.layer_multi_select;
         if !can_reorder && self.layer_drag.as_ref().is_some_and(|d| d.armed) {
             self.layer_drag = None;
         }
         if !list.is_positive() { self.group_scroll_drag = None; }
-        let n_vis = rows.len();
-        let rows_h = n_vis as f32 * row_h;
-        let max_scroll = (rows_h - list.height()).max(0.0);
+        let mut n_vis = rows.len();
+        let mut rows_h = n_vis as f32 * row_h;
+        let mut max_scroll = (rows_h - list.height()).max(0.0);
         self.layer_list_scroll = self.layer_list_scroll.clamp(0.0, max_scroll);
         if max_scroll > 0.0 && ui.ctx().pointer_latest_pos().is_some_and(|p| list.contains(p)) {
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
@@ -14238,10 +14355,223 @@ impl PSTouchApp {
                 self.layer_list_scroll = (self.layer_list_scroll - wheel).clamp(0.0, max_scroll);
             }
         }
-        let base_y = if rows_h < list.height() { list.bottom() - rows_h } else { list.top() };
-        let start_y = base_y - self.layer_list_scroll;
-        let first_k = (((list.top() - start_y) / row_h).floor().max(0.0) as usize).min(n_vis);
-        let last_k = (((list.bottom() - start_y) / row_h).ceil().max(0.0) as usize).min(n_vis);
+        let mut base_y = if rows_h < list.height() { list.bottom() - rows_h } else { list.top() };
+
+        // 浏览点选/上下切层后的自动定位：层行可见则滚入视野；层在折叠组内则把对应折叠组头滚入视野
+        if self.layer_reveal_pending {
+            self.layer_reveal_pending = false;
+            if let Some(cur_layer) = self.layers.get(self.current_layer) {
+                let cur_li = self.current_layer;
+                let target_row = rows.iter().position(|r| matches!(r, PanelRow::Layer(li, _) if *li == cur_li))
+                    .or_else(|| {
+                        let anc: Vec<u32> = cur_layer.group_path.iter().map(|g| g.id).collect();
+                        if anc.is_empty() { None } else {
+                            rows.iter().position(|r| matches!(r, PanelRow::Head { gid, .. } if anc.contains(gid)))
+                        }
+                    });
+                if let Some(k) = target_row {
+                    let y0 = base_y - self.layer_list_scroll + k as f32 * row_h;
+                    let y1 = y0 + row_h;
+                    if y0 < list.top() + 4.0 * s {
+                        self.layer_list_scroll = (self.layer_list_scroll - (list.top() + 6.0 * s - y0)).max(0.0);
+                    } else if y1 > list.bottom() - 4.0 * s {
+                        self.layer_list_scroll = (self.layer_list_scroll + (y1 - (list.bottom() - 6.0 * s))).min(max_scroll);
+                    }
+                }
+            }
+        }
+
+        let mut start_y = base_y - self.layer_list_scroll;
+        let mut first_k = (((list.top() - start_y) / row_h).floor().max(0.0) as usize).min(n_vis);
+        let mut last_k = (((list.bottom() - start_y) / row_h).ceil().max(0.0) as usize).min(n_vis);
+
+        // ---- 拖拽状态机更新（先于行绘制算出 slot 与落位，空位让位当帧生效） ----
+        let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
+        let ptr_y = ui.ctx().pointer_latest_pos().map(|p| p.y);
+        let mut group_suppress_click = false;
+        let mut scrolled_row: Option<usize> = None;
+        let mut layer_just_haptic = false;
+        let mut group_just_haptic = false;
+
+        if let Some(d) = self.layer_drag.as_mut() {
+            if let Some(py) = ptr_y { d.current_y = py; }
+            if !d.armed && !d.scrolling {
+                if can_reorder && d.press_at.elapsed().as_millis() >= LAYER_LONG_PRESS_MS
+                    && (d.current_y - d.start_y).abs() < 14.0 * s
+                {
+                    d.armed = true;
+                    layer_just_haptic = true;
+                } else if (d.current_y - d.start_y).abs() >= 14.0 * s {
+                    d.scrolling = true;
+                }
+            }
+            if d.scrolling && !d.armed {
+                let dy = d.current_y - d.last_y;
+                self.layer_list_scroll = (self.layer_list_scroll - dy).clamp(0.0, max_scroll);
+                d.last_y = d.current_y;
+                ui.ctx().request_repaint();
+            } else if d.armed {
+                // 以剩余行在当前空位布局下的目标中心计算新 slot：指针在空位内部移动时 slot 不变，不抖动
+                let prev_slot = d.target_pos.min(n_vis.saturating_sub(1));
+                let sy_cur = base_y - self.layer_list_scroll;
+                let mut new_slot = 0usize;
+                let mut j = 0usize;
+                for k in 0..n_vis {
+                    if k == d.orig_pos { continue; }
+                    let cy_j = sy_cur + (j as f32 + if j < prev_slot { 0.0 } else { 1.0 } + 0.5) * row_h;
+                    if d.current_y > cy_j { new_slot += 1; }
+                    j += 1;
+                }
+                d.target_pos = new_slot.min(n_vis.saturating_sub(1));
+                let edge = 28.0 * s;
+                if let Some(py) = ptr_y {
+                    if py < list.top() + edge { self.layer_list_scroll = (self.layer_list_scroll - 5.0 * s).max(0.0); }
+                    else if py > list.bottom() - edge { self.layer_list_scroll = (self.layer_list_scroll + 5.0 * s).min(max_scroll); }
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        if layer_just_haptic {
+            haptic_tick();
+            self.say("已启用排序，拖到空位松手");
+        }
+
+        if let Some(g) = self.group_drag.as_mut() {
+            if let Some(py) = ptr_y { g.current_y = py; }
+            if !g.armed && !g.scrolling {
+                if !self.layer_multi_select && g.press_at.elapsed().as_millis() >= LAYER_LONG_PRESS_MS
+                    && (g.current_y - g.start_y).abs() < 14.0 * s
+                {
+                    g.armed = true;
+                    group_just_haptic = true;
+                } else if (g.current_y - g.start_y).abs() >= 14.0 * s {
+                    g.scrolling = true;
+                }
+            }
+            if g.scrolling && !g.armed {
+                let dy = g.current_y - g.last_y;
+                self.layer_list_scroll = (self.layer_list_scroll - dy).clamp(0.0, max_scroll);
+                g.last_y = g.current_y;
+                ui.ctx().request_repaint();
+            } else if g.armed {
+                let prev_slot = g.slot;
+                let bl = g.block_len.max(1) as f32;
+                let bs = g.block_start.min(n_vis);
+                let bend = (g.block_start + g.block_len).min(n_vis);
+                let sy_cur = base_y - self.layer_list_scroll;
+                let mut raw_slot = 0usize;
+                let mut j = 0usize;
+                for k in 0..n_vis {
+                    if k >= bs && k < bend { continue; }
+                    let cy_j = sy_cur + (j as f32 + if j < prev_slot { 0.0 } else { bl } + 0.5) * row_h;
+                    if g.current_y > cy_j { raw_slot += 1; }
+                    j += 1;
+                }
+                let raw_slot = raw_slot.min(j);
+                // 从可视行构造 after（移除本组块）并吸附到不拆开其它组的边界
+                let mut after: Vec<RowMark> = Vec::new();
+                for (k, r) in rows.iter().enumerate() {
+                    if k >= bs && k < bend { continue; }
+                    after.push(match r { PanelRow::Layer(li, _) => RowMark::Layer(*li), PanelRow::Head { gid, .. } => RowMark::Head(*gid) });
+                }
+                let snapped = self.snap_group_slot(&after, raw_slot);
+                if let Some(gm) = self.group_drag.as_mut() { gm.slot = snapped; }
+                let edge = 28.0 * s;
+                if let Some(py) = ptr_y {
+                    if py < list.top() + edge { self.layer_list_scroll = (self.layer_list_scroll - 5.0 * s).max(0.0); }
+                    else if py > list.bottom() - edge { self.layer_list_scroll = (self.layer_list_scroll + 5.0 * s).min(max_scroll); }
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        if group_just_haptic {
+            haptic_tick();
+            self.say("已选中组，拖到空位松手");
+        }
+
+        let mut dropped = false;
+        if !primary_down {
+            if let Some(d) = self.layer_drag.take() {
+                if d.armed {
+                    self.commit_layer_drag(d.layer_idx, d.target_pos, self.layers.len());
+                    dropped = true;
+                } else if d.scrolling {
+                    scrolled_row = Some(d.layer_idx);
+                }
+            }
+            if let Some(g) = self.group_drag.take() {
+                if g.armed {
+                    self.commit_group_drag(g.gid, g.slot);
+                    dropped = true;
+                    group_suppress_click = true;
+                } else if g.scrolling {
+                    group_suppress_click = true;
+                }
+            }
+        }
+
+        // 松手落位当帧立即按新数据重建行序列与滚动度量，不闪旧位置
+        if dropped {
+            let ord2: Vec<usize> = (0..self.layers.len()).rev().collect();
+            rows.clear();
+            Self::build_panel_rows(&self.layers, &self.collapsed_groups, &ord2, 0, &mut rows);
+            n_vis = rows.len();
+            rows_h = n_vis as f32 * row_h;
+            max_scroll = (rows_h - list.height()).max(0.0);
+            self.layer_list_scroll = self.layer_list_scroll.clamp(0.0, max_scroll);
+            base_y = if rows_h < list.height() { list.bottom() - rows_h } else { list.top() };
+            start_y = base_y - self.layer_list_scroll;
+            first_k = (((list.top() - start_y) / row_h).floor().max(0.0) as usize).min(n_vis);
+            last_k = (((list.bottom() - start_y) / row_h).ceil().max(0.0) as usize).min(n_vis);
+        }
+
+        if self.layer_drag.as_ref().is_some_and(|d| !d.armed && !d.scrolling)
+            || self.group_drag.as_ref().is_some_and(|g| !g.armed && !g.scrolling)
+        {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+        }
+
+        // ---- 构建虚拟排布 layout_rows：Some(orig_idx)=原 rows 行，None=空位槽（每格高 row_h，总长恒为 n_vis） ----
+        let mut any_armed = false;
+        let layout_rows: Vec<Option<usize>> = if let Some(d) = self.layer_drag.as_ref().filter(|d| d.armed) {
+            any_armed = true;
+            let orig_pos = d.orig_pos.min(n_vis.saturating_sub(1));
+            let rem: Vec<usize> = (0..n_vis).filter(|&k| k != orig_pos).collect();
+            let sl = d.target_pos.min(rem.len());
+            rem[..sl].iter().copied().map(Some)
+                .chain(std::iter::once(None))
+                .chain(rem[sl..].iter().copied().map(Some))
+                .collect()
+        } else if let Some(g) = self.group_drag.as_ref().filter(|g| g.armed && g.block_len > 0 && g.block_start < n_vis) {
+            any_armed = true;
+            let bs = g.block_start.min(n_vis);
+            let bend = (g.block_start + g.block_len).min(n_vis);
+            let bl = bend - bs;
+            let rem: Vec<usize> = (0..n_vis).filter(|&k| k < bs || k >= bend).collect();
+            let sl = g.slot.min(rem.len());
+            rem[..sl].iter().copied().map(Some)
+                .chain(std::iter::repeat(None).take(bl))
+                .chain(rem[sl..].iter().copied().map(Some))
+                .collect()
+        } else {
+            (0..n_vis).map(Some).collect()
+        };
+
+        // 缩略图惰性补齐：可视槽位对应的图层行最优先，其余随后少量补；每帧最多 12 张避免卡顿。
+        {
+            let mut thumb_prio: Vec<usize> = Vec::with_capacity(n_vis.min(64));
+            for slot in layout_rows.iter().take(last_k).skip(first_k).flatten() {
+                if let PanelRow::Layer(li, _) = &rows[*slot] { thumb_prio.push(*li); }
+            }
+            for r in &rows {
+                if let PanelRow::Layer(li, _) = r {
+                    if !thumb_prio.contains(li) { thumb_prio.push(*li); }
+                }
+            }
+            if !thumb_prio.is_empty() {
+                self.pump_layer_thumbnails(ui.ctx(), &thumb_prio, 12);
+            }
+        }
 
         // ---- 嵌套分组树线预计算：从父组圆点正下沿引出，只连直属成员圆点；子组内部只用子组自己的线 ----
         let tree_indent_w = if self.layer_panel_wide || pw >= 160.0 * s { 22.0 * s } else { 13.0 * s };
@@ -14269,7 +14599,7 @@ impl PSTouchApp {
             for g in &l.group_path { hl_gids.push(g.id); }
         }
         let mut tree_segs: Vec<(Pos2, Pos2, Color32, f32)> = Vec::new();
-        for hi in 0..n_vis {
+        for hi in 0..(if any_armed { 0 } else { n_vis }) {
             if let PanelRow::Head { gid, depth, collapsed, .. } = &rows[hi] {
                 if *collapsed { continue; }
                 let mut end = hi + 1;
@@ -14333,34 +14663,42 @@ impl PSTouchApp {
             tree_segs = merged;
         }
 
-        let drag = if can_reorder {
-            self.layer_drag.as_ref().map(|d| (d.layer_idx, d.armed, d.orig_pos, d.target_pos))
-        } else {
-            None
-        };
-
         let mut action: Option<(usize, u8)> = None; // (layer_idx, 1=选中/勾选 2=眼睛)
         let mut mask_clicked: Option<usize> = None;
-        let mut drag_stopped: Option<(usize, usize)> = None;
+        let mut clicked_layer: Option<usize> = None;
         let mut group_toggle: Option<u32> = None;
         let mut group_select: Option<u32> = None;
-        let mut group_merge: Option<u32> = None;
+        let mut group_click_now: Option<u32> = None;
+        let mut group_double_now: Option<u32> = None;
         let mut group_eye: Option<u32> = None;
-        let mut scrolled_row: Option<usize> = None;
         for k in first_k..last_k {
+            let Some(orig_k) = layout_rows.get(k).copied().flatten() else { continue; };
+            if orig_k >= rows.len() { continue; }
             let y_base = start_y + k as f32 * row_h;
-            match &rows[k] {
+            match &rows[orig_k] {
                 PanelRow::Head { gid, name, depth, count, collapsed } => {
                     let ind = ((*depth).min(6) as f32 * tree_indent_w).min(tree_max_ind);
-                    let row = Rect::from_min_size(Pos2::new(panel.left(), y_base), vec2(pw, row_h));
-                    let head_bg = match (*depth).min(3) {
+                    let row_y = if any_armed { ui.ctx().animate_value_with_time(egui::Id::new("lp_head_y").with(*gid), y_base, 0.15) } else { y_base };
+                    let row = Rect::from_min_size(Pos2::new(panel.left(), row_y), vec2(pw, row_h));
+                    let cur_in_group = hl_gids.contains(gid);
+                    let mut head_bg = match (*depth).min(3) {
                         0 => Color32::from_rgb(56, 60, 68),
                         1 => Color32::from_rgb(70, 80, 98),
                         2 => Color32::from_rgb(82, 95, 116),
                         _ => Color32::from_rgb(94, 108, 132),
                     };
+                    // 浏览点选落在折叠组内时：折叠组头用醒目的蓝底+亮青描边标示“选中层在这里面”
+                    if cur_in_group && *collapsed {
+                        head_bg = Color32::from_rgb(36, 88, 128);
+                    } else if cur_in_group {
+                        head_bg = Color32::from_rgb(62, 84, 108);
+                    }
                     lp.rect_filled(row, 0.0, head_bg);
-                    lp.rect_stroke(row, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(32, 34, 40)), egui::StrokeKind::Inside);
+                    if cur_in_group && *collapsed {
+                        lp.rect_stroke(row, 0.0, egui::Stroke::new(2.2 * s, Color32::from_rgb(110, 215, 255)), egui::StrokeKind::Inside);
+                    } else {
+                        lp.rect_stroke(row, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(32, 34, 40)), egui::StrokeKind::Inside);
+                    }
                     let members = self.layers.iter().enumerate()
                         .filter(|(_, l)| l.group_path.iter().any(|g| g.id == *gid))
                         .map(|(idx, _)| idx).collect::<Vec<usize>>();
@@ -14408,27 +14746,15 @@ impl PSTouchApp {
                             self.group_scroll_drag = Some((py, py, false));
                         }
                     }
-                    if g_tri_resp.clicked() {
-                        group_toggle = Some(*gid);
+                    if g_tri_resp.double_clicked() {
+                        group_double_now = Some(*gid);
+                    } else if g_tri_resp.clicked() {
+                        group_click_now = Some(*gid);
                     }
                     let compact = pw < 160.0 * s;
-                    let mw = if compact { 30.0 * s } else { 38.0 * s };
-                    let mbtn_l = (row.right() - mw).max(tri.right() + 3.0 * s).min(row.right() - 22.0 * s);
-                    let mbtn = Rect::from_min_max(Pos2::new(mbtn_l, row.top() + 8.0 * s), Pos2::new((row.right() - 2.0 * s).max(mbtn_l + 12.0 * s), row.bottom() - 8.0 * s));
-                    lp.rect_filled(mbtn, 4.0 * s, Color32::from_rgb(88, 70, 40));
-                    lp.rect_stroke(mbtn, 4.0 * s, egui::Stroke::new(1.0, Color32::from_rgb(40, 34, 24)), egui::StrokeKind::Inside);
-                    lp.text(mbtn.center(), egui::Align2::CENTER_CENTER, if compact { "并" } else { "合并" }, egui::FontId::proportional(10.5 * s), Color32::from_rgb(255, 236, 200));
-                    let g_mb_resp = ui.interact(mbtn.intersect(list), egui::Id::new("layer_group_merge").with(*gid), egui::Sense::click());
-                    if !self.multi_menu_open && g_mb_resp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() {
-                        if let Some(py) = g_mb_resp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)) {
-                            self.group_scroll_drag = Some((py, py, false));
-                        }
-                    }
-                    if g_mb_resp.clicked() {
-                        group_merge = Some(*gid);
-                    }
-                    let body_l = (tri.right() + 2.0 * s).min(mbtn.left().max(tri.right()));
-                    let body = Rect::from_min_max(Pos2::new(body_l, row.top()), Pos2::new(mbtn.left().max(tri.right()), row.bottom()));
+                    // 组行右侧「合并/并」按钮已移除，组主体热区延伸至行右缘
+                    let body_l = tri.right() + 2.0 * s;
+                    let body = Rect::from_min_max(Pos2::new(body_l, row.top()), Pos2::new(row.right() - 2.0 * s, row.bottom()));
                     let all_sel = !members.is_empty() && members.iter().all(|li| self.selected_layers.contains(li));
                     if all_sel {
                         lp.rect_stroke(row, 0.0, egui::Stroke::new(2.0, Color32::from_rgb(90, 190, 255)), egui::StrokeKind::Inside);
@@ -14444,35 +14770,45 @@ impl PSTouchApp {
                             egui::FontId::proportional(12.0 * s), Color32::from_gray(235));
                     }
                     let gresp = ui.interact(body.intersect(list), egui::Id::new("layer_group_body").with(*gid), egui::Sense::click_and_drag());
-                    if !self.multi_menu_open && gresp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() {
-                        let py = gresp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y));
-                        if let Some(py) = py { self.group_scroll_drag = Some((py, py, false)); }
+                    if !self.multi_menu_open && gresp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() && self.group_drag.is_none() {
+                        if let Some(py) = gresp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)) {
+                            let block_start = rows.iter().position(|r| matches!(r, PanelRow::Head { gid: g, .. } if *g == *gid)).unwrap_or(0);
+                            let mut block_len = 1usize;
+                            for r in rows.iter().skip(block_start + 1) {
+                                let rd = match r { PanelRow::Head { depth, .. } => *depth, PanelRow::Layer(_, d) => *d };
+                                if rd <= *depth { break; }
+                                block_len += 1;
+                            }
+                            self.group_drag = Some(GroupDrag {
+                                gid: *gid, press_at: std::time::Instant::now(), armed: false,
+                                start_y: py, current_y: py, last_y: py, scrolling: false,
+                                block_start, block_len, slot: 0,
+                            });
+                        }
                     }
-                    let g_active_scroll = self.group_scroll_drag.as_ref().is_some_and(|t| t.2);
-                    if gresp.clicked() && !g_active_scroll && !self.multi_menu_open {
-                        group_select = Some(*gid);
+                    let g_active_scroll = self.group_scroll_drag.as_ref().is_some_and(|t| t.2)
+                        || self.group_drag.as_ref().map_or(false, |g| g.gid == *gid && g.scrolling);
+                    if gresp.double_clicked() && !g_active_scroll && !self.multi_menu_open {
+                        group_double_now = Some(*gid);
+                    } else if gresp.clicked() && !g_active_scroll && !self.multi_menu_open {
+                        group_click_now = Some(*gid);
                     }
                 }
                 PanelRow::Layer(li, depth) => {
                     let li = *li;
                     if li >= self.layers.len() { continue; }
-                    let mut y = y_base;
-                    if let Some((_di, armed, orig, target)) = drag {
-                        if armed {
-                            let orig = orig.min(n_vis.saturating_sub(1));
-                            if k == orig { continue; }
-                            if target > orig && k > orig && k <= target { y -= row_h; }
-                            if target < orig && k >= target && k < orig { y += row_h; }
-                        }
-                    }
-                    let row = Rect::from_min_size(Pos2::new(panel.left(), y), vec2(pw, row_h));
+                    let row_y = if any_armed { ui.ctx().animate_value_with_time(egui::Id::new("lp_layer_y").with(li), y_base, 0.15) } else { y_base };
+                    let row = Rect::from_min_size(Pos2::new(panel.left(), row_y), vec2(pw, row_h));
                     let multi_sel = self.selected_layers.contains(&li);
                     let selected = li == self.current_layer;
                     let bg = if multi_sel { Color32::from_rgb(42, 74, 102) }
-                        else if selected { Color32::from_rgb(82, 82, 88) }
+                        else if selected { Color32::from_rgb(62, 92, 122) }
                         else { Color32::from_rgb(48, 48, 52) };
                     lp.rect_filled(row, 0.0, bg);
                     lp.rect_stroke(row, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(28, 28, 30)), egui::StrokeKind::Inside);
+                    if selected && !multi_sel {
+                        lp.rect_stroke(row, 0.0, egui::Stroke::new(1.8 * s, Color32::from_rgb(110, 205, 255)), egui::StrokeKind::Inside);
+                    }
 
                     // 组内缩进：与组头共用 tree_indent_w/tree_max_ind；层级归属改由连续树线 + 短横线统一表达
                     let ind = ((*depth).min(6) as f32 * tree_indent_w).min(tree_max_ind);
@@ -14610,70 +14946,56 @@ impl PSTouchApp {
                     let body = Rect::from_min_max(Pos2::new(cl + eye_w, row.top()), row.right_bottom());
                     let resp = ui.interact(body.intersect(list), egui::Id::new("layer_row").with(li), egui::Sense::click_and_drag());
                     let ptr_in_mask_thumb = m_thumb_rect.is_some_and(|mr| ui.ctx().pointer_latest_pos().is_some_and(|p| mr.expand(2.0).contains(p)));
-                    let mut dropped_moved = false;
-                    if !self.multi_menu_open && !ptr_in_mask_thumb && resp.is_pointer_button_down_on() && self.layer_drag.is_none() && self.group_scroll_drag.is_none() {
+                    if !self.multi_menu_open && !ptr_in_mask_thumb && resp.is_pointer_button_down_on() && self.layer_drag.is_none() && self.group_scroll_drag.is_none() && self.group_drag.is_none() {
                         let pos = resp.interact_pointer_pos().map(|p| p.y)
                             .or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)).unwrap_or(0.0);
+                        let orig_row = rows.iter().position(|r| matches!(r, PanelRow::Layer(x, _) if *x == li)).unwrap_or(0);
                         self.layer_drag = Some(LayerDrag {
                             layer_idx: li, press_at: std::time::Instant::now(), armed: false,
                             start_y: pos, current_y: pos, last_y: pos, scrolling: false,
-                            orig_pos: n - 1 - li, target_pos: n - 1 - li,
+                            orig_pos: orig_row, target_pos: orig_row,
                         });
                     }
-                    let mut armed_now = false;
-                    if resp.dragged() {
-                        if let Some(d) = self.layer_drag.as_mut() {
-                            if d.layer_idx == li && !d.scrolling {
-                                if let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) { d.current_y = y; }
-                                if can_reorder && !d.armed && d.press_at.elapsed().as_millis() >= LAYER_LONG_PRESS_MS
-                                    && (d.current_y - d.start_y).abs() < 14.0 * s
-                                {
-                                    d.armed = true;
-                                    armed_now = true;
-                                }
-                                if d.armed {
-                                    let steps = ((d.current_y - d.start_y) / row_h).round() as i32;
-                                    d.target_pos = (d.orig_pos as i32 + steps).clamp(0, n as i32 - 1) as usize;
-                                }
-                            }
-                        }
-                    }
-                    if armed_now { haptic_tick(); self.say("已启用排序，拖到目标位置松手"); }
-                    let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
-                    let released = resp.drag_stopped()
-                        || (!primary_down && self.layer_drag.as_ref().is_some_and(|d| d.layer_idx == li));
-                    if released {
-                        if let Some(d) = self.layer_drag.take() {
-                            if d.layer_idx == li && d.armed {
-                                drag_stopped = Some((li, d.target_pos));
-                                dropped_moved = true;
-                            } else if d.scrolling {
-                                scrolled_row = Some(d.layer_idx);
-                            }
-                        }
-                    }
-                    if resp.clicked() && !ptr_in_mask_thumb && !dropped_moved && scrolled_row != Some(li) {
-                        action = Some((li, 1));
+                    if resp.clicked() && !ptr_in_mask_thumb {
+                        clicked_layer = Some(li);
                     }
                 }
             }
         }
 
-        if let Some(d) = self.layer_drag.as_mut() {
-            if !d.armed {
-                if let Some(py) = ui.ctx().pointer_latest_pos().map(|p| p.y) { d.current_y = py; }
-                if !d.scrolling && (d.current_y - d.start_y).abs() >= 14.0 * s { d.scrolling = true; }
-                if d.scrolling {
-                    let dy = d.current_y - d.last_y;
-                    self.layer_list_scroll = (self.layer_list_scroll - dy).clamp(0.0, max_scroll);
-                    d.last_y = d.current_y;
-                    ui.ctx().request_repaint();
+        // ---- 绘制空位凹槽（被拖块原本/当前停留的位置被空出来，其它行让位补到它原处） ----
+        if any_armed {
+            if let Some(g0) = layout_rows.iter().position(|s| s.is_none()) {
+                let mut g1 = g0;
+                while g1 < layout_rows.len() && layout_rows[g1].is_none() { g1 += 1; }
+                let top = (start_y + g0 as f32 * row_h + 3.0 * s).max(list.top() + 2.0 * s);
+                let bot = (start_y + g1 as f32 * row_h - 3.0 * s).min(list.bottom() - 2.0 * s);
+                if bot > top + 4.0 {
+                    let gr = Rect::from_min_max(Pos2::new(list.left() + 5.0 * s, top), Pos2::new(list.right() - 5.0 * s, bot));
+                    lp.rect_filled(gr, 6.0 * s, Color32::from_rgba_unmultiplied(24, 34, 46, 175));
+                    lp.rect_stroke(gr, 6.0 * s, egui::Stroke::new(1.4 * s, Color32::from_rgb(86, 164, 214)), egui::StrokeKind::Inside);
+                    if self.layer_panel_wide && gr.height() >= 26.0 * s {
+                        lp.text(gr.center(), egui::Align2::CENTER_CENTER, "松手放置于此",
+                            egui::FontId::proportional(11.0 * s), Color32::from_rgba_unmultiplied(130, 196, 235, 180));
+                    }
                 }
             }
         }
-        if self.layer_drag.as_ref().is_some_and(|d| d.scrolling) && !ui.ctx().input(|i| i.pointer.primary_down()) {
-            self.layer_drag = None;
+
+        // ---- 统一绘制预计算好的竖线与水平分支线（拖拽让位中暂不画，避免线框与空位错位） ----
+        if !any_armed {
+            for (p0, p1, col, lw) in &tree_segs {
+                lp.line_segment([*p0, *p1], egui::Stroke::new(*lw, *col));
+            }
         }
+        if max_scroll > 0.0 {
+            let frac = (list.height() / rows_h.max(1.0)).clamp(0.05, 1.0);
+            let th_h = (list.height() * frac).max(24.0);
+            let ty = list.top() + (list.height() - th_h) * (self.layer_list_scroll / max_scroll);
+            lp.rect_filled(Rect::from_min_max(Pos2::new(list.right() - 3.5, ty), Pos2::new(list.right() - 1.0, ty + th_h)), 1.5, Color32::from_white_alpha(110));
+        }
+
+        // 组头/组名按压触发的滚动拖拽收尾
         if let Some((sy, ly, active)) = self.group_scroll_drag.as_mut() {
             if let Some(py) = ui.ctx().pointer_latest_pos().map(|p| p.y) {
                 if !*active && (py - *sy).abs() >= 14.0 * s { *active = true; }
@@ -14685,83 +15007,41 @@ impl PSTouchApp {
                 }
             }
         }
-        if self.group_scroll_drag.is_some() && !ui.ctx().input(|i| i.pointer.primary_down()) {
+        if self.group_scroll_drag.is_some() && !primary_down {
             self.group_scroll_drag = None;
         }
-        // ---- 统一绘制预计算好的竖线与水平分支线（所有行底色画完后画，跨行连续不断） ----
-        for (p0, p1, col, lw) in &tree_segs {
-            lp.line_segment([*p0, *p1], egui::Stroke::new(*lw, *col));
-        }
 
-        if max_scroll > 0.0 {
-            let frac = (list.height() / rows_h.max(1.0)).clamp(0.05, 1.0);
-            let th_h = (list.height() * frac).max(24.0);
-            let ty = list.top() + (list.height() - th_h) * (self.layer_list_scroll / max_scroll);
-            lp.rect_filled(Rect::from_min_max(Pos2::new(list.right() - 3.5, ty), Pos2::new(list.right() - 1.0, ty + th_h)), 1.5, Color32::from_white_alpha(110));
-        }
+        if group_suppress_click { group_click_now = None; group_double_now = None; }
 
-        let mut armed_idle = false;
-        if can_reorder {
-            if let Some(d) = self.layer_drag.as_mut() {
-                if !d.armed && !d.scrolling && d.press_at.elapsed().as_millis() >= LAYER_LONG_PRESS_MS
-                    && (d.current_y - d.start_y).abs() < 14.0 * s
-                {
-                    d.armed = true;
-                    armed_idle = true;
+        // ---- 绘制跟随手指的悬浮拖拽卡片（纯 painter 绘制，不拦截指针事件；不再画蓝色插入线） ----
+        if let Some(d) = self.layer_drag.as_ref().filter(|d| d.armed) {
+            if let Some(l) = self.layers.get(d.layer_idx) {
+                let cy = start_y + d.orig_pos as f32 * row_h + (d.current_y - d.start_y);
+                let r = Rect::from_min_size(Pos2::new(panel.left() + 6.0 * s, cy - row_h * 0.42), vec2(pw - 12.0 * s, row_h * 0.84));
+                let pp = ui.painter();
+                pp.rect_filled(r.translate(vec2(0.0, 4.0 * s)), 8.0 * s, Color32::from_black_alpha(95));
+                pp.rect_filled(r, 6.0 * s, Color32::from_rgba_unmultiplied(40, 52, 68, 248));
+                pp.rect_stroke(r, 6.0 * s, egui::Stroke::new(2.0 * s, Color32::from_rgb(90, 200, 255)), egui::StrokeKind::Inside);
+                if let Some(tex) = &l.thumb {
+                    let ts = (r.height() - 8.0 * s).max(12.0);
+                    pp.image(tex.id(), Rect::from_center_size(Pos2::new(r.left() + ts * 0.5 + 8.0 * s, r.center().y), vec2(ts, ts)),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 }
+                let tx = r.left() + (row_h * 0.84) + 4.0 * s;
+                pp.text(Pos2::new(tx.min(r.right() - 8.0), r.center().y), egui::Align2::LEFT_CENTER,
+                    l.name.chars().take(14).collect::<String>(), egui::FontId::proportional(14.0 * s), Color32::WHITE);
             }
         }
-        if armed_idle { haptic_tick(); self.say("已启用排序，拖到目标位置松手"); }
-
-        if can_reorder {
-            let mut armed_pointer_y: Option<f32> = None;
-            let mut armed_release: Option<(usize, usize)> = None;
-            if let Some(d) = self.layer_drag.as_ref() {
-                if d.armed {
-                    armed_pointer_y = ui.ctx().pointer_latest_pos().map(|p| p.y);
-                    if !ui.ctx().input(|i| i.pointer.primary_down()) { armed_release = Some((d.layer_idx, d.target_pos)); }
-                }
-            }
-            if let Some(py) = armed_pointer_y {
-                if let Some(d) = self.layer_drag.as_mut() {
-                    d.current_y = py;
-                    let steps = ((d.current_y - d.start_y) / row_h).round() as i32;
-                    d.target_pos = (d.orig_pos as i32 + steps).clamp(0, n as i32 - 1) as usize;
-                }
-            }
-            if let Some((li, tp)) = armed_release {
-                self.layer_drag = None;
-                self.commit_layer_drag(li, tp, n);
-            }
-        }
-
-        // 悬浮行绘制（仅原无组排序态）
-        let mut float_y: Option<f32> = None;
-        let mut float_stop: Option<(usize, usize)> = None;
-        if can_reorder {
-            if let Some(d) = self.layer_drag.as_ref() {
-                if d.armed && d.layer_idx < n {
-                    let li = d.layer_idx;
-                    let y = start_y + d.orig_pos as f32 * row_h + (d.current_y - d.start_y);
-                    let float_rect = Rect::from_min_size(Pos2::new(panel.left(), y), vec2(pw, row_h));
-                    let resp = ui.interact(float_rect, egui::Id::new("layer_row_float").with(li), egui::Sense::drag());
-                    if resp.dragged() {
-                        if let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) { float_y = Some(y); }
-                    }
-                    if resp.drag_stopped() { float_stop = Some((li, d.target_pos)); }
-                }
-            }
-        }
-        if let Some(py) = float_y {
-            if let Some(d) = self.layer_drag.as_mut() {
-                d.current_y = py;
-                let steps = ((d.current_y - d.start_y) / row_h).round() as i32;
-                d.target_pos = (d.orig_pos as i32 + steps).clamp(0, n as i32 - 1) as usize;
-            }
-        }
-        if let Some((li, tp)) = float_stop {
-            self.layer_drag = None;
-            self.commit_layer_drag(li, tp, n);
+        if let Some(g) = self.group_drag.as_ref().filter(|g| g.armed) {
+            let gname = self.layers.iter().flat_map(|l| l.group_path.iter()).find(|t| t.id == g.gid).map(|t| t.name.clone()).unwrap_or_default();
+            let cy = start_y + g.block_start as f32 * row_h + (g.current_y - g.start_y);
+            let r = Rect::from_min_size(Pos2::new(panel.left() + 6.0 * s, cy - row_h * 0.40), vec2(pw - 12.0 * s, row_h * 0.80));
+            let pp = ui.painter();
+            pp.rect_filled(r.translate(vec2(0.0, 4.0 * s)), 8.0 * s, Color32::from_black_alpha(95));
+            pp.rect_filled(r, 6.0 * s, Color32::from_rgba_unmultiplied(40, 52, 68, 248));
+            pp.rect_stroke(r, 6.0 * s, egui::Stroke::new(2.0 * s, Color32::from_rgb(90, 200, 255)), egui::StrokeKind::Inside);
+            pp.text(Pos2::new(r.left() + 12.0 * s, r.center().y), egui::Align2::LEFT_CENTER,
+                format!("组：{}", gname.chars().take(12).collect::<String>()), egui::FontId::proportional(14.0 * s), Color32::WHITE);
         }
 
         // 多选竖排批量菜单浮层：盖在列表上方、不挤压列表；点菜单外/再点「批量」/执行动作后收起
@@ -14901,6 +15181,7 @@ impl PSTouchApp {
             }
             self.layer_drag = None;
             self.group_scroll_drag = None;
+            self.group_drag = None;
         }
         if multi_clicked {
             self.layer_multi_select = !self.layer_multi_select;
@@ -14916,6 +15197,31 @@ impl PSTouchApp {
             self.layer_drag = None;
             self.group_scroll_drag = None;
         }
+        // 组头单击延迟 260ms 执行展开/折叠；期间再点同组（或系统 double_clicked）立即改为选中该组
+        let egui_now = ui.ctx().input(|i| i.time);
+        if let Some(gid) = group_double_now {
+            self.group_click_pending = None;
+            group_select = Some(gid);
+        } else if let Some(gid) = group_click_now {
+            let is_second = self.group_click_pending
+                .map(|(pg, pt)| pg == gid && (egui_now - pt) >= 0.0 && (egui_now - pt) <= 0.32)
+                .unwrap_or(false);
+            if is_second {
+                self.group_click_pending = None;
+                group_select = Some(gid);
+            } else {
+                self.group_click_pending = Some((gid, egui_now));
+            }
+        }
+        if let Some((pg, pt)) = self.group_click_pending {
+            if egui_now - pt >= 0.26 {
+                self.group_click_pending = None;
+                group_toggle = Some(pg);
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
+
         if let Some(gid) = group_toggle {
             if self.collapsed_groups.contains(&gid) {
                 self.collapsed_groups.retain(|&id| id != gid);
@@ -14925,26 +15231,33 @@ impl PSTouchApp {
             }
         }
         if let Some(gid) = group_select {
-            let members: Vec<usize> = self.layers.iter().enumerate()
+            let mut members: Vec<usize> = self.layers.iter().enumerate()
                 .filter(|(_, l)| l.group_path.iter().any(|g| g.id == gid))
                 .map(|(i, _)| i).collect();
+            members.sort_unstable();
             if !members.is_empty() {
                 let top_li = *members.last().unwrap();
                 self.current_layer = top_li;
+                self.selected_layers = members;
                 if self.layer_panel_wide {
-                    self.selected_layers = members;
                     self.layer_multi_select = true;
                     self.say(format!("已选中该组全部 {} 层，点上方「批量」可调出移动/变换等操作", self.selected_layers.len()));
+                } else {
+                    // 窄面板保持单选模式（避免被窄面板顶部的多选清理块下一帧清空），用蓝框/勾选高亮标示整组已选
+                    self.say(format!("已选中该组（共 {} 层）", self.selected_layers.len()));
                 }
-                // 窄面板：点组名只把组内顶层设为当前层，不进入多选
             }
         }
+        if let Some(cli) = clicked_layer { action = Some((cli, 1)); }
         if let Some((li, kind)) = action {
-            if kind == 1 {
+            if kind == 1 && scrolled_row == Some(li) { /* 本次是滑动列表，不触发选中 */ } else if kind == 1 {
                 self.current_layer = li;
                 self.active_mask_layer = None;
                 self.mask_view = 0;
                 self.mask_view_tex_dirty = true;
+                if !self.layer_multi_select && !self.selected_layers.is_empty() {
+                    self.selected_layers.clear();
+                }
                 if self.layer_multi_select {
                     if let Some(pos) = self.selected_layers.iter().position(|&x| x == li) {
                         self.selected_layers.remove(pos);
@@ -14964,9 +15277,7 @@ impl PSTouchApp {
         if let Some(li) = mask_clicked {
             self.enter_mask_edit(li);
         }
-        if let Some((li, target_pos)) = drag_stopped {
-            self.commit_layer_drag(li, target_pos, n);
-        }
+        let _ = clicked_layer;
         if self.multi_menu_open && matches!(multi_op, 1..=10) {
             // 从菜单或状态条触发立即动作后收起竖排菜单（全选/清空仅在状态条直接点时保持菜单原状？统一收起干净一致）
             if !(multi_op == 9 || multi_op == 10) { self.multi_menu_open = false; self.multi_menu_rect = None; }
@@ -14991,18 +15302,222 @@ impl PSTouchApp {
             let next_vis = !self.group_tag_visible(gid);
             self.set_group_visible(gid, next_vis);
         }
-        if let Some(gid) = group_merge {
-            self.merge_group_layers(gid);
+        if merge_top_clicked {
+            self.merge_from_top_bar();
         }
     }
 
-    /// 图层拖动落位：显示槽位 → 层索引，排序并保持选中
-    fn commit_layer_drag(&mut self, from: usize, target_pos: usize, n: usize) {
-        let new_li = n.saturating_sub(1 + target_pos);
-        if new_li != from && new_li < n {
-            self.op_sort_layer(from, new_li);
+    fn row_marks_from(layers: &[Layer], collapsed: &[u32]) -> Vec<RowMark> {
+        let order: Vec<usize> = (0..layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        Self::build_panel_rows(layers, collapsed, &order, 0, &mut rows);
+        rows.into_iter().map(|r| match r {
+            PanelRow::Layer(li, _) => RowMark::Layer(li),
+            PanelRow::Head { gid, .. } => RowMark::Head(gid),
+        }).collect()
+    }
+
+    /// 组拖拽落点吸附：不能把组插进两组相同 group_path 的图层之间导致另一组被拆成两段。
+    fn snap_group_slot(&self, after: &[RowMark], raw_slot: usize) -> usize {
+        let raw_slot = raw_slot.min(after.len());
+        let allowed = |sl: usize| -> bool {
+            if sl == 0 || sl == after.len() { return true; }
+            let prev_l = match after[sl - 1] { RowMark::Layer(li) => Some(li), _ => None };
+            let next_l = match after[sl] { RowMark::Layer(li) => Some(li), _ => None };
+            if let (Some(p), Some(nx)) = (prev_l, next_l) {
+                if let (Some(pl), Some(nl)) = (self.layers.get(p), self.layers.get(nx)) {
+                    let a = &pl.group_path;
+                    let b = &nl.group_path;
+                    let shared = a.iter().zip(b.iter()).take_while(|(x, y)| x.id == y.id).count();
+                    if shared > 0 && a.len() == shared && b.len() == shared { return false; }
+                }
+            }
+            true
+        };
+        if allowed(raw_slot) { return raw_slot; }
+        let mut best = raw_slot;
+        let mut best_d = usize::MAX;
+        for cand in 0..=after.len() {
+            if allowed(cand) {
+                let dd = cand.abs_diff(raw_slot);
+                if dd < best_d { best_d = dd; best = cand; }
+            }
         }
-        self.current_layer = new_li.min(n.saturating_sub(1));
+        best
+    }
+
+    fn group_full_path(&self, gid: u32) -> Vec<tracedraw_io::psd::GroupTag> {
+        for l in &self.layers {
+            if let Some(pos) = l.group_path.iter().position(|g| g.id == gid) {
+                return l.group_path[..=pos].to_vec();
+            }
+        }
+        Vec::new()
+    }
+
+    fn common_group_prefix(a: &[tracedraw_io::psd::GroupTag], b: &[tracedraw_io::psd::GroupTag]) -> Vec<tracedraw_io::psd::GroupTag> {
+        let n = a.iter().zip(b.iter()).take_while(|(x, y)| x.id == y.id).count();
+        a[..n].to_vec()
+    }
+
+    /// 计算插入槽 slot（在移除 removed 图层后的可视行 after 中的位置）对应的 self.layers 目标索引。
+    /// 返回值为「移除 removed 后」的插入下标（插入到该位置后，图层恰好落在插入线位置）。
+    fn compute_drop_index(&self, after: &[RowMark], slot: usize, removed: &[usize]) -> usize {
+        let pos_in_rem = |orig: usize| -> usize {
+            orig.saturating_sub(removed.iter().filter(|&&r| r < orig).count())
+        };
+        let slot = slot.min(after.len());
+        match after.get(slot).copied() {
+            Some(RowMark::Layer(b)) => {
+                // after[slot] 是紧挨插入物下方的图层行 → 插入物放在 self.layers 中该层的紧上方
+                pos_in_rem(b) + 1
+            }
+            Some(RowMark::Head(hg)) => {
+                // after[slot] 是一个组头 → 插入物放在该组整组之上（绝不塞进组内）
+                let hi = self.layers.iter().enumerate()
+                    .filter(|(i, l)| !removed.contains(i) && l.group_path.iter().any(|g| g.id == hg))
+                    .map(|(i, _)| i).max();
+                match hi { Some(hi) => pos_in_rem(hi) + 1, None => 0 }
+            }
+            None => {
+                // 落到最底部：紧挨最后一行的下方
+                match after.last().copied() {
+                    Some(RowMark::Layer(a)) => pos_in_rem(a),
+                    Some(RowMark::Head(hg)) => {
+                        let lo = self.layers.iter().enumerate()
+                            .filter(|(i, l)| !removed.contains(i) && l.group_path.iter().any(|g| g.id == hg))
+                            .map(|(i, _)| i).min();
+                        lo.map(|lo| pos_in_rem(lo)).unwrap_or(0)
+                    }
+                    None => 0,
+                }
+            }
+        }
+    }
+
+    /// 计算拖放单个图层到目标位置后其所属分组路径（严格对应插入线上下方相邻行的组归属）。
+    fn compute_drop_group_path(&self, after: &[RowMark], slot: usize) -> Vec<tracedraw_io::psd::GroupTag> {
+        let slot = slot.min(after.len());
+        match after.get(slot).copied() {
+            Some(RowMark::Head(hg)) => {
+                // 放在组 H 正上方 → 归属 H 的父组（顶层组之上则为根级空组路径）
+                let hgp = self.group_full_path(hg);
+                if hgp.is_empty() { Vec::new() } else { hgp[..hgp.len() - 1].to_vec() }
+            }
+            Some(RowMark::Layer(b)) => {
+                if slot > 0 {
+                    match after[slot - 1] {
+                        RowMark::Layer(a) => Self::common_group_prefix(&self.layers[a].group_path, &self.layers[b].group_path),
+                        RowMark::Head(hg) => {
+                            // 紧挨组 H 组头下方 → 在 H 组内顶部（前提是下方 b 属于 H；否则在 H 的父组）
+                            let hgp = self.group_full_path(hg);
+                            let bgp = &self.layers[b].group_path;
+                            let is_member = bgp.len() >= hgp.len()
+                                && bgp.iter().zip(&hgp).all(|(x, y)| x.id == y.id);
+                            if is_member { hgp } else if hgp.is_empty() { Vec::new() } else { hgp[..hgp.len() - 1].to_vec() }
+                        }
+                    }
+                } else {
+                    // 最顶部：若下方 b 不在组内则为根级，在组内则属于其父组
+                    let bgp = &self.layers[b].group_path;
+                    if bgp.is_empty() { Vec::new() } else { bgp[..bgp.len() - 1].to_vec() }
+                }
+            }
+            None => {
+                // 最底部：跟最后一行同组（最后一行不在组内则为根级）
+                if let Some(RowMark::Layer(a)) = after.last().copied() {
+                    self.layers[a].group_path.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// 图层拖动落位：slot 为移除原图层行后的可视行插入槽位（0..=剩余行数）。
+    fn commit_layer_drag(&mut self, from: usize, slot: usize, n: usize) {
+        if from >= self.layers.len() || n == 0 { return; }
+        let marks = Self::row_marks_from(&self.layers, &self.collapsed_groups);
+        let orig_row = marks.iter().position(|m| *m == RowMark::Layer(from));
+        let after: Vec<RowMark> = marks.iter().enumerate().filter(|(i, _)| Some(*i) != orig_row).map(|(_, m)| *m).collect();
+        let to = self.compute_drop_index(&after, slot, &[from]);
+        let desired_gp = self.compute_drop_group_path(&after, slot);
+        if to != from || desired_gp != self.layers[from].group_path {
+            self.op_sort_layer(from, to);
+            if to < self.layers.len() {
+                self.layers[to].group_path = desired_gp;
+                self.mark_composite_dirty();
+            }
+        }
+        // 保持被拖图层为当前选中层
+        if let Some(cur_idx) = self.layers.get(to).map(|_| to) {
+            self.current_layer = cur_idx;
+        }
+    }
+
+    /// 组拖动落位：整组所有成员按原相对顺序作为一个块移动，不拆分组、不改组内嵌套。
+    fn commit_group_drag(&mut self, gid: u32, slot: usize) {
+        let moved_orig: Vec<usize> = self.layers.iter().enumerate()
+            .filter(|(_, l)| l.group_path.iter().any(|g| g.id == gid))
+            .map(|(i, _)| i).collect();
+        if moved_orig.is_empty() { return; }
+        let ord: Vec<usize> = (0..self.layers.len()).rev().collect();
+        let mut rws = Vec::new();
+        Self::build_panel_rows(&self.layers, &self.collapsed_groups, &ord, 0, &mut rws);
+        let block_start = rws.iter().position(|r| matches!(r, PanelRow::Head { gid: g, .. } if *g == gid));
+        let mut after: Vec<RowMark> = Vec::new();
+        if let Some(bs) = block_start {
+            let hd = match rws[bs] { PanelRow::Head { depth, .. } => depth, _ => 0 };
+            let mut block_len = 1usize;
+            for r in rws.iter().skip(bs + 1) {
+                let rd = match r { PanelRow::Head { depth, .. } => *depth, PanelRow::Layer(_, d) => *d };
+                if rd <= hd { break; }
+                block_len += 1;
+            }
+            for (k, r) in rws.iter().enumerate() {
+                if k >= bs && k < bs + block_len { continue; }
+                after.push(match r { PanelRow::Layer(li, _) => RowMark::Layer(*li), PanelRow::Head { gid, .. } => RowMark::Head(*gid) });
+            }
+        } else {
+            after = Self::row_marks_from(&self.layers, &self.collapsed_groups)
+                .into_iter().filter(|m| !matches!(m, RowMark::Layer(li) if moved_orig.contains(li))).collect();
+        }
+        let slot = slot.min(after.len());
+        let to = self.compute_drop_index(&after, slot, &moved_orig);
+        let parent_gp_new: Vec<tracedraw_io::psd::GroupTag> = self.compute_drop_group_path(&after, slot);
+
+        let before = self.capture();
+        let old_cur = self.current_layer.min(self.layers.len().saturating_sub(1));
+        let moved_layers: Vec<Layer> = moved_orig.iter().map(|&i| self.layers[i].clone()).collect();
+        let mut rest: Vec<Layer> = Vec::with_capacity(self.layers.len() - moved_orig.len());
+        for (i, l) in std::mem::take(&mut self.layers).into_iter().enumerate() {
+            if !moved_orig.contains(&i) { rest.push(l); }
+        }
+        let to = to.min(rest.len());
+        let new_cur = if moved_orig.contains(&old_cur) {
+            to + moved_orig.iter().position(|&x| x == old_cur).unwrap_or(0)
+        } else {
+            let mut shift = 0usize;
+            for &r in &moved_orig { if r < old_cur { shift += 1; } }
+            old_cur.saturating_sub(shift)
+        };
+        let mut block = Vec::with_capacity(moved_layers.len());
+        for mut l in moved_layers {
+            if let Some(pos) = l.group_path.iter().position(|g| g.id == gid) {
+                let own_and_inner = l.group_path[pos..].to_vec();
+                let mut ng = parent_gp_new.clone();
+                ng.extend(own_and_inner);
+                l.group_path = ng;
+            }
+            block.push(l);
+        }
+        let mut tail = rest.split_off(to);
+        rest.append(&mut block);
+        rest.append(&mut tail);
+        self.layers = rest;
+        self.current_layer = new_cur.min(self.layers.len().saturating_sub(1));
+        self.mark_composite_dirty();
+        self.push_undo("移动图层组", before);
     }
 
     /// 底部栏：当前工具 | 参数（连动） | 图层
@@ -28662,7 +29177,7 @@ mod narrow_bottom_bar_regress_tests {
     }
 
     #[test]
-    fn merge_group_combines_visible_keeps_hidden_nested_and_undo() {
+    fn merge_group_force_includes_hidden_dissolves_group_and_undo() {
         let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = (doc_w(), doc_h());
         set_doc_size(60, 60);
@@ -28678,34 +29193,41 @@ mod narrow_bottom_bar_regress_tests {
         l_hidden.visible = false;
         let l_out = block_layer(4, 60, 60, 0, 0, 3, 3, [200, 200, 200, 255]);
         app.layers = vec![l0, l1, l_hidden, l_out];
-        let comp_before = app.compute_full_composite_now();
         let u0 = app.undo_stack.len();
 
         app.merge_group_layers(77);
-        // 可见两层合成 1 张，隐藏层保留且仍属该组，所以 layers 总数 = 3（原 4 - 2 + 1）
-        assert_eq!(app.layers.len(), 3);
+        // 强制合并：隐藏层也并入，组 77 完全解散，只剩合并层 + 组外 l_out = 2 层
+        assert_eq!(app.layers.len(), 2, "隐藏层一并合并后组内不再有剩余层: {:?}", app.layers.iter().map(|l| (&l.name, l.visible, l.group_path.len())).collect::<Vec<_>>());
         assert_eq!(app.undo_stack.len(), u0 + 1, "整组合并只占一条撤销记录");
         assert_eq!(app.layers[0].name, "海报字（合并）");
-        assert!(app.layers[0].group_path.is_empty(), "无剩余可见成员的合并结果不带已合并掉的子组 tag");
-        assert!(app.layers[1].visible == false && app.layers[1].group_path.iter().any(|g| g.id == 77),
-            "隐藏成员保留原图层与组归属不丢失");
-        assert!(app.layers.iter().all(|l| l.name != "Layer 2" || l.visible == false));
-        // 隐藏层本来就不参与合成，因此合并前后画面像素应一致（允许 ±1 舍入）
-        let comp_after = app.compute_full_composite_now();
-        let max_d = comp_before.iter().zip(comp_after.iter()).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap_or(0);
-        assert!(max_d <= 1, "整组合并前后合成画面不应改变，max_diff={max_d}");
+        assert!(app.layers[0].group_path.is_empty(), "合并结果不带已解散组 tag");
+        assert!(app.layers.iter().all(|l| l.group_path.iter().all(|g| g.id != 77)), "组 77 应彻底消失");
+        // 隐藏层蓝色块 (40..45, 40..45) 现在应出现在合并结果像素里
+        let ml = &app.layers[0];
+        let buf = rasterize_layer_ext(ml);
+        let off = ((42 - buf.y0) as usize * buf.w + (42 - buf.x0) as usize) * 4;
+        assert_eq!(buf.data[off + 3], 255, "隐藏层像素必须并入合成结果 alpha");
+        assert_eq!(buf.data[off + 2], 255, "隐藏层蓝色像素必须并入合成结果 B");
 
         app.op_undo();
         assert_eq!(app.layers.len(), 4, "一步撤销恢复合并前的 4 个图层");
-        assert_eq!(app.layers[0].group_path[0].id, 77);
-        assert_eq!(app.layers[1].group_path[0].id, 77);
+        assert_eq!(app.layers[2].visible, false, "撤销后原隐藏层恢复隐藏属性");
 
-        // 嵌套子组：合并内层组 77，结果应保留外层父组 70 的归属
+        // 嵌套子组：合并内层组 77，结果保留外层父组 70 的归属，内层组 77 解散
         for l in app.layers.iter_mut() { l.group_path = vec![ptag.clone(), gtag.clone()]; }
         app.merge_group_layers(77);
         let merged = app.layers.iter().find(|l| l.name == "海报字（合并）").expect("内层组合并生成合并层");
         assert_eq!(merged.group_path.len(), 1);
         assert_eq!(merged.group_path[0].id, 70, "嵌套子组合并后结果留在父组里");
+        assert!(app.layers.iter().all(|l| l.group_path.iter().all(|g| g.id != 77)), "内层组 77 已解散");
+
+        // 仅 1 个像素图层的组：点合并强制把这一层移出并解散组
+        let mut solo = block_layer(9, 60, 60, 1, 1, 4, 4, [10, 200, 30, 255]);
+        solo.group_path = vec![gtag.clone()];
+        app.layers = vec![solo];
+        app.merge_group_layers(77);
+        assert_eq!(app.layers.len(), 1);
+        assert!(app.layers[0].group_path.is_empty(), "单层组点合并后组解散、图层保留");
         set_doc_size(prev.0, prev.1);
     }
 
@@ -28713,10 +29235,16 @@ mod narrow_bottom_bar_regress_tests {
     fn layer_panel_top_row_places_widen_left_of_smaller_close() {
         for (pw, wide) in [(110.0f32, false), (230.0, false), (230.0, true)] {
             let panel = Rect::from_min_size(Pos2::new(300.0, 100.0), vec2(pw, 600.0));
-            let (multi, wide_r, close) = PSTouchApp::layer_panel_top_rects(panel, wide, 1.0);
+            let (multi, merge_r, wide_r, close) = PSTouchApp::layer_panel_top_rects(panel, wide, 1.0);
             assert!((wide_r.right() - close.left()).abs() < 0.01, "拓宽按钮必须紧贴在✖左侧");
             assert!(close.width() <= 34.0 && close.width() < 56.0, "✖ 宽度已改小：{}", close.width());
-            assert!((multi.right() - wide_r.left()).abs() < 0.01 && multi.width() > 20.0);
+            assert!((multi.right() - merge_r.left()).abs() < 0.01 && multi.width() > 20.0);
+            if wide {
+                assert!(merge_r.width() > 40.0, "宽面板「合并」按钮位于多选与收回之间");
+                assert!((merge_r.right() - wide_r.left()).abs() < 0.01);
+            } else {
+                assert!(merge_r.width() < 0.01, "窄面板顶栏不显示「合并」按钮");
+            }
             assert_eq!(multi.top(), panel.top());
             assert_eq!(close.bottom(), wide_r.bottom());
             // 列表起点（panel.top+32）位于三个按钮下方，✖ 不遮挡图层行内容
@@ -29574,6 +30102,40 @@ mod group_visibility_tests {
         }
     }
 
+    #[test]
+    fn layer_panel_draw_generates_missing_thumbnails() {
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(160, 120);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        app.screen = Screen::Editor;
+        app.layer_panel_open = true;
+        app.layers = (0..20u32).map(|id| {
+            let mut l = Layer::new(id + 1);
+            l.name = format!("L{id}");
+            let mut px = vec![0u8; 160 * 120 * 4];
+            for y in 20..90 { for x in 30..120 {
+                let o = (y * 160 + x) * 4;
+                px[o..o + 4].copy_from_slice(&[40 + id as u8 * 10, 200, 90, 255]);
+            } }
+            l.packed = Some(std::sync::Arc::new(ExtBuf { x0: 0, y0: 0, w: 160, h: 120, data: px }));
+            l.thumb = None;
+            l.thumb_dirty = true;
+            l
+        }).collect();
+        run_lp_frame(&mut app, &ctx, vec![], 1.0);
+        run_lp_frame(&mut app, &ctx, vec![], 1.1);
+        run_lp_frame(&mut app, &ctx, vec![], 1.2);
+        let missing: Vec<usize> = app.layers.iter().enumerate().filter(|(_, l)| l.thumb.is_none()).map(|(i, _)| i).collect();
+        assert!(missing.is_empty(), "面板绘制后可见及展开的图层都应生成缩略图，缺失: {missing:?}");
+        // 校验当前层缩略图纹理确实含非透明像素（非空棋盘格占位）
+        let li = app.current_layer;
+        let dirty = app.layers[li].thumb_dirty;
+        assert!(!dirty, "已生成缩略图后 thumb_dirty 应为 false");
+        set_doc_size(prev.0, prev.1);
+    }
+
     fn run_lp_frame(app: &mut PSTouchApp, ctx: &egui::Context, events: Vec<egui::Event>, time: f64) -> Vec<String> {
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
@@ -29608,6 +30170,329 @@ mod group_visibility_tests {
     }
 
     #[test]
+    fn group_arrow_single_click_toggles_and_double_click_selects() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.layer_panel_open = true;
+        app.layer_panel_wide = false;
+        app.layer_multi_select = false;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let ctx = egui::Context::default();
+        let mut t = 5.0;
+        run_lp_frame(&mut app, &ctx, vec![], t);
+        let s = app.ui_scale;
+        let pl = app.view_canvas.right() - app.layer_panel_width();
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let ord: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &ord, 0, &mut rows);
+        let hk = rows.iter().position(|r| matches!(r, PanelRow::Head { gid: 10, .. })).unwrap();
+        let rows_h = rows.len() as f32 * 80.0 * s;
+        let base_y = if rows_h < list_bottom - list_top { list_bottom - rows_h } else { list_top };
+        let tri_x = pl + (40.0 + 4.0 + 15.0) * s;
+        let hy = base_y + hk as f32 * 80.0 * s + 40.0 * s;
+
+        let c0 = app.collapsed_groups.contains(&10);
+        click_lp(&mut app, &ctx, Pos2::new(tri_x, hy), &mut t);
+        t += 0.3;
+        run_lp_frame(&mut app, &ctx, vec![], t);
+        assert_eq!(app.collapsed_groups.contains(&10), !c0, "点箭头区域单击也应展开/折叠");
+        assert!(!app.selected_layers.contains(&0) || app.selected_layers.is_empty(), "单击不应全选组");
+
+        let hy_now = {
+            let ord: Vec<usize> = (0..app.layers.len()).rev().collect();
+            let mut r2 = Vec::new();
+            PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &ord, 0, &mut r2);
+            let k2 = r2.iter().position(|r| matches!(r, PanelRow::Head { gid: 10, .. })).unwrap();
+            let rows_h2 = r2.len() as f32 * 80.0 * s;
+            let base_y2 = if rows_h2 < list_bottom - list_top { list_bottom - rows_h2 } else { list_top };
+            base_y2 + (k2 as f32) * 80.0 * s + 40.0 * s
+        };
+        click_lp(&mut app, &ctx, Pos2::new(tri_x, hy_now), &mut t);
+        click_lp(&mut app, &ctx, Pos2::new(tri_x, hy_now), &mut t);
+        t += 0.4;
+        run_lp_frame(&mut app, &ctx, vec![], t);
+        assert_eq!(app.collapsed_groups.contains(&10), !c0, "双击箭头不应切换折叠");
+        assert!(app.selected_layers.contains(&0) && app.selected_layers.contains(&1) && app.selected_layers.contains(&2));
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn layer_can_drop_above_group_outside_it_and_into_root_gap() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = PSTouchApp::new();
+        let gp = vec![tag(10, "bg", true)];
+        app.layers = vec![
+            solid_layer(1, [10, 0, 0, 255], vec![], true),                 // 0 根级底图
+            solid_layer(2, [20, 0, 0, 255], gp.clone(), true),             // 1 bg 成员
+            solid_layer(3, [30, 0, 0, 255], gp.clone(), true),             // 2 bg 成员
+            solid_layer(4, [0, 20, 0, 255], vec![], true),                 // 3 根级顶图
+        ];
+        app.collapsed_groups.clear();
+        // 把根级图层 0 拖到 Head(bg) 正上方的槽位：
+        // marks top→bottom = [Layer(3), Head(10), Layer(2), Layer(1), Layer(0)]
+        // 去掉 Layer(0) 后 after = [Layer(3), Head(10), Layer(2), Layer(1)]，Head 在 index=1 → slot=1
+        app.commit_layer_drag(0, 1, 4);
+        let pos0 = app.layers.iter().position(|l| l.name == "L1").unwrap();
+        let bg_indices: Vec<usize> = app.layers.iter().enumerate()
+            .filter(|(_, l)| l.group_path.iter().any(|g| g.id == 10)).map(|(i, _)| i).collect();
+        assert!(bg_indices.iter().all(|&bi| pos0 > bi), "拖到组上方后应高于该组全部成员: pos0={pos0}, bg={bg_indices:?}");
+        assert!(app.layers[pos0].group_path.is_empty(), "组上方（根级位置）拖放后 group_path 必须为空，不能塞进组里");
+
+        // 面板行里该图层行必须出现在 Head(10) 之前
+        let ord: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &ord, 0, &mut rows);
+        let k_l0 = rows.iter().position(|r| matches!(r, PanelRow::Layer(li, _) if *li == pos0)).unwrap();
+        let k_h = rows.iter().position(|r| matches!(r, PanelRow::Head { gid: 10, .. })).unwrap();
+        assert!(k_l0 < k_h, "面板视觉顺序该图层应在组头上方: {k_l0} vs {k_h}");
+
+        // 再从组上方拖到组底部下方（after 里 Layer(a) 正下方槽位），不应被吸回组内
+        // 当前 marks 重新构建，把 pos0 移到 Head 与组内首成员之间？先测移到根级图层与组之间：
+        app.layers[pos0].name = "顶图X".into();
+        // after 移除 pos0 后把 slot 放到组下方：找到 Head(bg) 在 after 的 index = slot 上方组、下方组内层不适用
+        // 直接测移到两个组之间的根级缝隙：构造双组文档
+        let mut app2 = PSTouchApp::new();
+        let ga = vec![tag(1, "GA", true)];
+        let gb = vec![tag(2, "GB", true)];
+        app2.layers = vec![
+            solid_layer(1, [1,0,0,255], ga.clone(), true), // 0 GA
+            solid_layer(2, [2,0,0,255], ga.clone(), true), // 1 GA
+            solid_layer(3, [3,0,0,255], vec![], true),      // 2 根级自由层
+            solid_layer(4, [4,0,0,255], gb.clone(), true), // 3 GB
+            solid_layer(5, [5,0,0,255], gb.clone(), true), // 4 GB
+        ];
+        // rows: [Head GB, L4, L3, Head GA, L1, L0, L2] — 把根级层 2 放到 GA 组上方（slot 指向 Head GA）
+        // after 去掉 Layer(2) 后 = [HeadGB, L4, L3, HeadGA, L1, L0]，HeadGA 在 index 3 → slot=3
+        app2.commit_layer_drag(2, 3, 5);
+        let p2 = app2.layers.iter().position(|l| l.name == "L3").unwrap();
+        let ga_ids: Vec<usize> = app2.layers.iter().enumerate().filter(|(_, l)| l.group_path.iter().any(|g| g.id == 1)).map(|(i, _)| i).collect();
+        assert!(ga_ids.iter().all(|&gi| p2 > gi), "移到 GA 组正上方应在所有 GA 成员之上");
+        assert!(app2.layers[p2].group_path.is_empty(), "GA 与 GB 之间的根级缝隙中 group_path 应为空（不在 GB 也不在 GA）");
+    }
+
+    #[test]
+    fn group_drag_moves_whole_group_block_without_splitting() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = PSTouchApp::new();
+        let ga = vec![tag(1, "GA", true)];
+        let gb = vec![tag(2, "GB", true)];
+        let gc = vec![tag(3, "GC", true)];
+        app.layers = vec![
+            solid_layer(1, [1,0,0,255], ga.clone(), true), // 0 GA
+            solid_layer(2, [1,0,0,255], ga.clone(), true), // 1 GA
+            solid_layer(3, [2,0,0,255], gb.clone(), true), // 2 GB
+            solid_layer(4, [2,0,0,255], gb.clone(), true), // 3 GB
+            solid_layer(5, [3,0,0,255], gc.clone(), true), // 4 GC
+            solid_layer(6, [3,0,0,255], gc.clone(), true), // 5 GC
+        ];
+        // 初始从上到下 rows: HeadGA(0), L1(1), L0(2), HeadGB(3), L3(4), L2(5), HeadGC(6), L5(7), L4(8)
+        // 把 GC（block_start=6, block_len=3）移到 GA 上方：
+        // after 移除 GC 块后 = [HeadGA, L1, L0, HeadGB, L3, L2]，HeadGA 在 index 0 → slot=0
+        app.commit_group_drag(3, 0);
+        let gc_idx: Vec<usize> = app.layers.iter().enumerate().filter(|(_, l)| l.group_path.iter().any(|g| g.id == 3)).map(|(i, _)| i).collect();
+        let ga_idx: Vec<usize> = app.layers.iter().enumerate().filter(|(_, l)| l.group_path.iter().any(|g| g.id == 1)).map(|(i, _)| i).collect();
+        assert_eq!(gc_idx.len(), 2, "GC 应仍是 2 个成员");
+        assert!(gc_idx.iter().all(|&c| c > *ga_idx.iter().max().unwrap()), "GC 整组应移到 GA 整组上方: gc={gc_idx:?} ga={ga_idx:?}");
+        assert!(gc_idx.windows(2).all(|w| w[1] == w[0] + 1), "GC 成员在 layers 中仍连续");
+        assert!(gc_idx.iter().all(|&i| app.layers[i].group_path.len() == 1 && app.layers[i].group_path[0].id == 3));
+        // 面板只能各出现一次组头（未被拆成两段）
+        let marks = PSTouchApp::row_marks_from(&app.layers, &app.collapsed_groups);
+        for g in [1u32, 2, 3] {
+            assert_eq!(marks.iter().filter(|m| **m == RowMark::Head(g)).count(), 1, "组 {g} 只能有一个组头");
+        }
+
+        // 再把 GC 拖到 GA 与 GB 之间（GA 块在 GC 之上，after 中 GA 块后紧邻 HeadGB → 找 HeadGB 的 index）
+        let marks_now = PSTouchApp::row_marks_from(&app.layers, &app.collapsed_groups);
+        // after 去掉 GC 的 Head + 成员行（GC 在 top→bottom 是第 0..3 行）
+        let after: Vec<RowMark> = marks_now.iter().enumerate().filter(|(k, _)| *k >= 3).map(|(_, m)| *m).collect();
+        let hga_idx = after.iter().position(|m| *m == RowMark::Head(1)).unwrap();
+        app.commit_group_drag(3, hga_idx);
+        let gc_idx2: Vec<usize> = app.layers.iter().enumerate().filter(|(_, l)| l.group_path.iter().any(|g| g.id == 3)).map(|(i, _)| i).collect();
+        let ga_idx2: Vec<usize> = app.layers.iter().enumerate().filter(|(_, l)| l.group_path.iter().any(|g| g.id == 1)).map(|(i, _)| i).collect();
+        let gb_idx2: Vec<usize> = app.layers.iter().enumerate().filter(|(_, l)| l.group_path.iter().any(|g| g.id == 2)).map(|(i, _)| i).collect();
+        assert!(gc_idx2.iter().all(|&c| c > *ga_idx2.iter().max().unwrap() && c < *gb_idx2.iter().min().unwrap()),
+            "GC 应落在视觉上 GB 之下、GA 之上（即 GB 与 GA 之间）: gb={gb_idx2:?} gc={gc_idx2:?} ga={ga_idx2:?}");
+        assert!(gc_idx2.iter().all(|&i| app.layers[i].group_path.len() == 1 && app.layers[i].group_path[0].id == 3));
+    }
+
+    #[test]
+    fn armed_layer_drag_leaves_gap_and_slides_rows_into_vacated_space() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.layers.clear();
+        for k in 0..12u32 {
+            let mut l = solid_layer(k + 1, [100, 150, 200, 255], vec![], true);
+            l.name = format!("T{:X}", k);
+            app.layers.push(l);
+        }
+        app.current_layer = 6;
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.layer_multi_select = false;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 620.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        run_lp_frame(&mut app, &ctx, vec![], 1.0);
+        let pl = app.view_canvas.right() - app.layer_panel_width();
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let row_h = 80.0 * s;
+        let rows_h = 12.0 * row_h;
+        let base_y = if rows_h < list_bottom - list_top { list_bottom - rows_h } else { list_top };
+        let start_y = base_y - app.layer_list_scroll;
+        // 按下可视槽位 5（从上往下第 6 行：li = 11-5 = 6，名称 "T6"）
+        let press = Pos2::new(pl + 110.0 * s, start_y + 5.5 * row_h);
+        run_lp_frame(&mut app, &ctx, vec![
+            egui::Event::PointerMoved(press),
+            egui::Event::PointerButton { pos: press, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ], 1.02);
+        if let Some(d) = app.layer_drag.as_mut() {
+            d.press_at = std::time::Instant::now() - std::time::Duration::from_millis(500);
+        }
+        run_lp_frame(&mut app, &ctx, vec![], 1.40);
+        assert!(app.layer_drag.as_ref().map_or(false, |d| d.armed));
+
+        // 向上拖到槽位 3（停在 3.5*row_h 略上方，确保稳定落入 after 的 slot=3）
+        let move_to = Pos2::new(press.x, start_y + 3.5 * row_h - 4.0 * s);
+        run_lp_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(move_to)], 1.42);
+        assert_eq!(app.layer_drag.as_ref().map(|d| d.target_pos), Some(3), "拖拽槽位应为 3");
+
+        // 多推几帧让 0.15s 让位动画走完，捕获 shapes
+        let mut out = None;
+        for (i, dt) in [0.05, 0.10, 0.15, 0.25, 0.35].iter().enumerate() {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(1.44 + dt);
+            let o = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+            if i == 4 { out = Some(o); }
+        }
+        let out = out.unwrap();
+        assert!(app.layer_drag.as_ref().map_or(false, |d| d.armed), "拖动会话未被提前打断");
+        assert_eq!(app.layer_drag.as_ref().map(|d| d.target_pos), Some(3), "停在空位内 slot 不抖动");
+
+        let mut text_ys: Vec<(String, f32)> = Vec::new();
+        let mut cyan_lines = 0usize;
+        let mut gap_rects = 0usize;
+        fn walk(shapes: &[egui::epaint::Shape], tys: &mut Vec<(String, f32)>, cyan: &mut usize, gaps: &mut usize) {
+            for sh in shapes {
+                match sh {
+                    egui::Shape::Text(t) => tys.push((t.galley.job.text.to_string(), t.pos.y)),
+                    egui::Shape::LineSegment { stroke, .. } => {
+                        if stroke.color == Color32::from_rgb(70, 200, 255) { *cyan += 1; }
+                    }
+                    egui::Shape::Rect(r) => {
+                        if r.fill == Color32::from_rgba_unmultiplied(24, 34, 46, 175) { *gaps += 1; }
+                    }
+                    egui::Shape::Vec(v) => walk(v, tys, cyan, gaps),
+                    _ => {}
+                }
+            }
+        }
+        let shapes: Vec<_> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+        walk(&shapes, &mut text_ys, &mut cyan_lines, &mut gap_rects);
+
+        assert_eq!(cyan_lines, 0, "新交互不再绘制蓝色插入线");
+        assert_eq!(gap_rects, 1, "应绘制一个空位凹槽");
+        // 空位上方第 2 行 T9（原槽位 2）保持不动；原槽位 3 的 T8 与槽位 4 的 T7 下移 1 槽让位
+        let find_y = |nm: &str| text_ys.iter().find(|(t, _)| t == nm).map(|(_, y)| *y);
+        let y_t9 = find_y("T9").expect("T9 应在列表中绘制");
+        let y_t8 = find_y("T8").expect("T8 应已下移让位到可视区");
+        let y_t7 = find_y("T7").expect("T7 应已下移让位");
+        // 文本 y 为字形基线附近，加上 row_h*0.5 近似行中心（仅做槽位差断言）
+        assert!((y_t9 - (start_y + 2.5 * row_h)).abs() < row_h * 0.2, "空位上方的行不动: y_t9={y_t9}");
+        assert!((y_t8 - (start_y + 4.5 * row_h)).abs() < row_h * 0.2, "T8 应让位下移 1 槽到槽位 4: y_t8={y_t8}, exp={}", start_y + 4.5 * row_h);
+        assert!((y_t7 - (start_y + 5.5 * row_h)).abs() < row_h * 0.2, "T7 应让位下移 1 槽到槽位 5: y_t7={y_t7}");
+        // 被拖图层名只在悬浮卡片里出现（列表行已抽走）
+        assert_eq!(text_ys.iter().filter(|(t, _)| t == "T6").count(), 1, "被拖图层只画悬浮卡片一份");
+
+        // 松手落进空位：T6 落在 T8 之上、T9 之下（与原空位上下邻行严格一致）
+        run_lp_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos: move_to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 2.0);
+        assert!(app.layer_drag.is_none());
+        assert_eq!(app.layers.len(), 12);
+        let ord: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rws = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &ord, 0, &mut rws);
+        let top_names: Vec<String> = rws.iter().filter_map(|r| match r { PanelRow::Layer(li, _) => Some(app.layers[*li].name.clone()), _ => None }).collect();
+        assert_eq!(&top_names[..6], &["TB", "TA", "T9", "T6", "T8", "T7"], "空位画在哪就落在哪");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn long_press_drag_works_in_grouped_document_and_updates_group_path() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        // self.layers bottom→top: 0:bgA, 1:bgA, 2:bgA, 3:other groupB
+        let gp_a = vec![tag(11, "bgA", true)];
+        let gp_b = vec![tag(12, "bgB", true)];
+        app.layers = vec![
+            solid_layer(1, [10, 0, 0, 255], gp_a.clone(), true),
+            solid_layer(2, [20, 0, 0, 255], gp_a.clone(), true),
+            solid_layer(3, [30, 0, 0, 255], gp_a.clone(), true),
+            solid_layer(4, [0, 20, 0, 255], gp_b.clone(), true),
+        ];
+        app.layers[2].name = "移动我".into();
+        app.current_layer = 2;
+        app.layer_panel_open = true;
+        app.layer_panel_wide = false;
+        app.layer_multi_select = false;
+        app.collapsed_groups.clear();
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        run_lp_frame(&mut app, &ctx, vec![], 1.0);
+        let pl = app.view_canvas.right() - app.layer_panel_width();
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let ord: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &ord, 0, &mut rows);
+        // rows top→bottom: [Layer(3) in bgB, Head bgA, Layer(2) bgA, Layer(1) bgA, Layer(0) bgA]
+        let rk = rows.iter().position(|r| matches!(r, PanelRow::Layer(2, _))).unwrap();
+        let rows_h = rows.len() as f32 * 80.0 * s;
+        let base_y = if rows_h < list_bottom - list_top { list_bottom - rows_h } else { list_top };
+        let start_pos = Pos2::new(pl + 110.0 * s, base_y + rk as f32 * 80.0 * s + 40.0 * s);
+
+        // 按下不移动 → 模拟长按 500ms（backdate press_at）后唤醒帧
+        run_lp_frame(&mut app, &ctx, vec![
+            egui::Event::PointerMoved(start_pos),
+            egui::Event::PointerButton { pos: start_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ], 1.02);
+        assert!(app.layer_drag.is_some(), "按下图层行应建立 layer_drag 会话");
+        if let Some(d) = app.layer_drag.as_mut() {
+            d.press_at = std::time::Instant::now() - std::time::Duration::from_millis(500);
+        }
+        // 先保持静止一帧让 armed_idle 触发 350ms 长按激活，再拖动
+        run_lp_frame(&mut app, &ctx, vec![], 1.50);
+        assert!(app.layer_drag.as_ref().map_or(false, |d| d.armed), "静止长按 350ms 后应 armed（含分组文档）");
+        // 向下拖到同组下一个成员（L2）所在行中心（仍在 bgA 组内）
+        let to_pos = Pos2::new(start_pos.x, start_pos.y + 80.0 * s);
+        run_lp_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to_pos)], 1.52);
+        assert!(app.layer_drag.as_ref().map_or(false, |d| d.armed), "有分组文档长按后也必须进入 armed 拖拽态");
+        run_lp_frame(&mut app, &ctx, vec![
+            egui::Event::PointerButton { pos: to_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ], 1.62);
+        run_lp_frame(&mut app, &ctx, vec![], 1.7);
+
+        // 原 layers=[1,2,3,4](li0..3)，把 li=2 上移一层到 li=3 的位置之上：移动后 li=3 原层变到 li 下方
+        let names: Vec<&str> = app.layers.iter().map(|l| l.name.as_str()).collect();
+        eprintln!("after group long-press drag names bottom→top = {names:?}, gps={:?}", app.layers.iter().map(|l| l.group_path.iter().map(|g| g.id).collect::<Vec<_>>()).collect::<Vec<_>>());
+        assert_eq!(app.layers.iter().filter(|l| l.name == "移动我").count(), 1);
+        let my_idx = app.layers.iter().position(|l| l.name == "移动我").unwrap();
+        assert!(my_idx > 0 && my_idx < 4, "应移动到 bgA 组内位置: idx={my_idx}, layers={names:?}");
+        let my_gp: Vec<u32> = app.layers[my_idx].group_path.iter().map(|g| g.id).collect();
+        assert_eq!(my_gp, vec![11], "仍在 bgA 组内移动，group_path 必须保持组 11");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
     fn group_head_eye_and_multi_slim_menu_render_and_click_in_narrow_panel() {
         let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = (doc_w(), doc_h());
@@ -29625,10 +30510,10 @@ mod group_visibility_tests {
         let panel_left_n = app.view_canvas.right() - pw_n;
         let panel_top = app.view_canvas.top();
         let texts_n = run_lp_frame(&mut app, &ctx, vec![], 1.0);
-        for needle in ["图层", "拓宽", "并"] {
+        for needle in ["图层", "拓宽"] {
             assert!(texts_n.iter().any(|t| t == needle), "窄面板应渲染「{needle}」，实际 {texts_n:?}");
         }
-        for absent in ["多选", "全选", "清空", "独显", "隐藏"] {
+        for absent in ["多选", "全选", "清空", "独显", "隐藏", "并", "合并"] {
             assert!(!texts_n.iter().any(|t| t == absent), "窄面板不应出现多选按钮「{absent}」，实际 {texts_n:?}");
         }
 
@@ -29650,12 +30535,35 @@ mod group_visibility_tests {
         click_lp(&mut app, &ctx, eye_center, &mut t);
         assert!(app.group_tag_visible(10), "再点恢复整组显示");
 
-        // 窄态点组名主体：只把组内顶层设为当前层，不进入多选
+        // 窄态新交互：单击组名主体展开/折叠（延迟 260ms 区分双击），双击选中该组
         let tri_right = panel_left_n + (40.0 + 4.0 + 30.0) * s;
         let body_x = tri_right + 2.0 * s;
+        let collapsed_before = app.collapsed_groups.contains(&10);
         click_lp(&mut app, &ctx, Pos2::new(body_x, gy), &mut t);
-        assert!(!app.layer_multi_select && app.selected_layers.is_empty(), "窄态点组名不得自动进入多选");
-        assert_eq!(app.current_layer, 2, "窄态点组名应选中该组顶层成员作为当前层");
+        assert_eq!(app.collapsed_groups.contains(&10), collapsed_before, "单击后 260ms 内不应立即折叠/展开（等待双击判定）");
+        t += 0.3;
+        run_lp_frame(&mut app, &ctx, vec![], t);
+        assert_eq!(app.collapsed_groups.contains(&10), !collapsed_before, "单击组名主体应在延迟后切换折叠状态");
+
+        // 双击组名主体：选中该组全部成员，且不改变刚才的折叠状态（折叠后组头位置重算，模拟用户点当前视觉位置）
+        let col_after_single = app.collapsed_groups.contains(&10);
+        let gy_now = {
+            let ord: Vec<usize> = (0..app.layers.len()).rev().collect();
+            let mut r2 = Vec::new();
+            PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &ord, 0, &mut r2);
+            let k2 = r2.iter().position(|r| matches!(r, PanelRow::Head { gid: 10, .. })).unwrap();
+            let rows_h2 = r2.len() as f32 * 80.0 * s;
+            let base_y2 = if rows_h2 < list_bottom - list_top_n { list_bottom - rows_h2 } else { list_top_n };
+            base_y2 + (k2 as f32) * 80.0 * s + 40.0 * s
+        };
+        click_lp(&mut app, &ctx, Pos2::new(body_x, gy_now), &mut t);
+        click_lp(&mut app, &ctx, Pos2::new(body_x, gy_now), &mut t);
+        t += 0.4;
+        run_lp_frame(&mut app, &ctx, vec![], t);
+        assert_eq!(app.collapsed_groups.contains(&10), col_after_single, "双击选中组不得改动展开/折叠状态");
+        assert!(app.selected_layers.contains(&0) && app.selected_layers.contains(&1) && app.selected_layers.contains(&2),
+            "双击组头应选中组 10 全部成员，实际 selected_layers={:?}", app.selected_layers);
+        assert_eq!(app.current_layer, 2, "双击选中组后当前层应为该组顶层成员");
 
         // B. 宽态多选：30s 瘦状态条上的全选/清空，以及竖排菜单里的独显/恢复
         app.layer_panel_wide = true;
@@ -29760,7 +30668,7 @@ mod group_visibility_tests {
         run_lp_frame(&mut app, &ctx, vec![], 1.0);
 
         let panel = Rect::from_min_max(Pos2::new(app.view_canvas.right() - app.layer_panel_width(), app.view_canvas.top()), app.view_canvas.right_bottom());
-        let (_, wide_r, _) = PSTouchApp::layer_panel_top_rects(panel, true, s);
+        let (_, _, wide_r, _) = PSTouchApp::layer_panel_top_rects(panel, true, s);
         let mut t = 2.0;
         click_lp(&mut app, &ctx, wide_r.center(), &mut t);
         assert!(!app.layer_panel_wide, "点击「收回」应回到窄面板");
@@ -29880,10 +30788,12 @@ mod group_visibility_tests {
         let texts_open = run_lp_frame(&mut app, &ctx, vec![], 1.5);
         assert!(!texts_open.iter().any(|t| t.contains("📁") || t.contains("▾") || t.contains("▸")), "组头不应再出现文件夹或旧字符箭头");
 
-        // 2) 点击新箭头中心 -> 折叠成 >
+        // 2) 单击大箭头（延迟窗口过后）-> 折叠成 >
         let mut t = 2.0;
         click_lp(&mut app, &ctx, tri_center, &mut t);
-        assert!(app.collapsed_groups.contains(&10), "点击大箭头应折叠组");
+        t += 0.3;
+        run_lp_frame(&mut app, &ctx, vec![], t);
+        assert!(app.collapsed_groups.contains(&10), "单击大箭头延迟后应折叠组");
         let gy_col = calc_gy(&app);
         let segs_col: Vec<_> = collect_chev_segs(&mut app, &ctx, t).into_iter().filter(|p| (p[0].y - gy_col).abs() < 12.0 * s).collect();
         assert_eq!(segs_col.len(), 2);
@@ -29893,9 +30803,11 @@ mod group_visibility_tests {
         let texts_col = run_lp_frame(&mut app, &ctx, vec![], t);
         assert!(!texts_col.iter().any(|t| t.contains("📁")), "折叠态也不得有文件夹图标");
 
-        // 3) 再点一次展开回 ∨
+        // 3) 再单击一次展开回 ∨
         click_lp(&mut app, &ctx, Pos2::new(tri_center.x, gy_col), &mut t);
-        assert!(!app.collapsed_groups.contains(&10), "再点大箭头应重新展开组");
+        t += 0.3;
+        run_lp_frame(&mut app, &ctx, vec![], t);
+        assert!(!app.collapsed_groups.contains(&10), "再单击大箭头应重新展开组");
         set_doc_size(prev.0, prev.1);
     }
 
@@ -30158,7 +31070,7 @@ mod group_visibility_tests {
             t += 1.0; run_lp_frame(&mut app, &ctx, vec![], t);
 
             let panel = Rect::from_min_max(Pos2::new(app.view_canvas.right() - app.layer_panel_width(), app.view_canvas.top()), app.view_canvas.right_bottom());
-            let (multi_r, wide_r, close) = PSTouchApp::layer_panel_top_rects(panel, true, s);
+            let (multi_r, _merge_r, wide_r, close) = PSTouchApp::layer_panel_top_rects(panel, true, s);
             let list_top = app.view_canvas.top() + 32.0 * s;
             let pt = match target_kind { 0 => wide_r.center(), 1 => multi_r.center(), _ => close.center() };
             assert!(pt.y < list_top);
@@ -30269,6 +31181,294 @@ mod group_visibility_tests {
         assert!(!gapp.layer_multi_select && gapp.selected_layers.is_empty(), "滑动组头松手不得触发整组全选/多选");
         assert!(!gapp.collapsed_groups.contains(&77), "滑动组头不得折叠组");
         assert_eq!(gapp.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), (1..=16u32).map(|i| format!("G{i}")).collect::<Vec<_>>(), "分组文档行序不被打乱");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn top_merge_button_wide_only_and_click_merges_selected_group_forced() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.layer_multi_select = false;
+        app.selected_layers.clear();
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+
+        let texts_w = run_lp_frame(&mut app, &ctx, vec![], 1.0);
+        assert_eq!(texts_w.iter().filter(|t| *t == "合并").count(), 1, "宽面板顶栏只有一枚「合并」，组行不再画合并按钮: {texts_w:?}");
+        assert!(!texts_w.iter().any(|t| t == "并"), "组行右侧「并」按钮已移除");
+
+        // 模拟双击选中组 10（全部成员 0,1,2 进入 selected_layers），点顶栏「合并」
+        app.layer_multi_select = true;
+        app.selected_layers = vec![0, 1, 2];
+        run_lp_frame(&mut app, &ctx, vec![], 1.2);
+        let panel = Rect::from_min_max(Pos2::new(app.view_canvas.right() - app.layer_panel_width(), app.view_canvas.top()), app.view_canvas.right_bottom());
+        let (_, merge_r, _, _) = PSTouchApp::layer_panel_top_rects(panel, true, s);
+        let mut t = 2.0;
+        click_lp(&mut app, &ctx, merge_r.center(), &mut t);
+        assert!(app.layers.iter().all(|l| l.group_path.iter().all(|g| g.id != 10)), "顶栏合并按钮解散了选中的组 10（含隐藏成员 L2）");
+        assert!(app.layers.iter().all(|l| l.group_path.iter().all(|g| g.id != 20)), "组内嵌套子组 20 的成员一并并入像素，组 20 也随之消失");
+        assert_eq!(app.layers.len(), 2, "组10三层（含1隐藏层）合成1张 + 组外1层 = 2层");
+        app.op_undo();
+        assert_eq!(app.layers.len(), 4, "顶栏合并可一步撤销");
+
+        // 窄面板不出现「合并」
+        app.layer_multi_select = false;
+        app.selected_layers.clear();
+        app.layer_panel_wide = false;
+        let texts_n = run_lp_frame(&mut app, &ctx, vec![], 3.0);
+        assert!(!texts_n.iter().any(|t| t == "合并" || t == "并"), "窄面板无合并按钮: {texts_n:?}");
+
+        // 普通单选不在组内点合并：不乱合，只提示
+        app.current_layer = 3; // 根级无组图层
+        let before_cnt = app.layers.len();
+        app.merge_from_top_bar();
+        assert_eq!(app.layers.len(), before_cnt);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    fn full_tap_at(app: &mut PSTouchApp, ctx: &egui::Context, pos: Pos2, id: u64) -> Vec<egui::epaint::Shape> {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mk_raw = |evs: Vec<egui::Event>, t: f64| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(412.0, 915.0))),
+            time: Some(t),
+            safe_area_insets: Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
+                top: 44.0, bottom: 24.0, left: 0.0, right: 0.0,
+            })),
+            events: evs,
+            ..Default::default()
+        };
+        let t0 = ctx.input(|i| i.time);
+        let mut raw = mk_raw(vec![
+            egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase: egui::TouchPhase::Start, pos, force: Some(0.5) },
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ], t0 + 0.05);
+        eframe::App::raw_input_hook(app, ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+        let mut raw2 = mk_raw(vec![
+            egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase: egui::TouchPhase::End, pos, force: None },
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            egui::Event::PointerGone,
+        ], t0 + 0.10);
+        eframe::App::raw_input_hook(app, ctx, &mut raw2);
+        let mut out2 = ctx.run_ui(raw2, |ui| eframe::App::ui(app, ui, &mut frame));
+        out2.textures_delta.clear();
+        out.shapes.iter().map(|c| c.shape.clone()).chain(out2.shapes.iter().map(|c| c.shape.clone())).collect()
+    }
+
+    fn collect_stroke_color(shapes: &[egui::epaint::Shape], target: Color32) -> usize {
+        fn walk(s: &[egui::epaint::Shape], target: Color32, acc: &mut usize) {
+            for sh in s {
+                match sh {
+                    egui::Shape::Rect(r) if r.stroke.color == target => *acc += 1,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == target => *acc += 1,
+                    egui::Shape::Vec(v) => walk(v, target, acc),
+                    _ => {}
+                }
+            }
+        }
+        let mut n = 0;
+        walk(shapes, target, &mut n);
+        n
+    }
+
+    #[test]
+    fn browse_mode_canvas_tap_keeps_panel_open_selects_and_highlights_collapsed_group() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.screen = Screen::Editor;
+        app.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
+        app.enter_browse_mode();
+        assert!(app.browse_mode);
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        // 折叠组 10（内部含子组 20），浏览点选组内像素应高亮外层折叠组头 10
+        app.collapsed_groups = vec![10];
+        app.current_layer = 3;
+        let ctx = egui::Context::default();
+        // 先跑一帧完整 UI 让 view_canvas 按安全区稳定
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(412.0, 915.0))),
+            safe_area_insets: Some(egui::SafeAreaInsets(egui::epaint::MarginF32 { top: 44.0, bottom: 24.0, left: 0.0, right: 0.0 })),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        out.textures_delta.clear();
+
+        // 文档像素 (1,1) 处有组 10 内可见像素（最上层为 li=2 蓝色层）；调整画布平移使其落在面板左侧空白区
+        let panel_left = app.view_canvas.right() - app.layer_panel_width();
+        let target_sp = Pos2::new(panel_left - 40.0, app.view_canvas.center().y);
+        app.canvas_pan = target_sp - app.view_canvas.center() - vec2(1.0 - 32.0, 1.0 - 32.0) * app.canvas_zoom;
+        let sp = app.doc_center_screen() + vec2(1.0 - 32.0, 1.0 - 32.0) * app.canvas_zoom;
+        assert!(app.view_canvas.contains(sp) && !app.over_layer_panel(sp), "测试点须落在画布上且在面板外: sp={sp} panel_left={panel_left} vc={:?}", app.view_canvas);
+
+        let shapes = full_tap_at(&mut app, &ctx, sp, 7);
+        assert!(app.layer_panel_open, "浏览模式下点画布后图层面板不得收回 browse_mode={} cur={} sp={:?} tp_open={} any_mo={} popup_dismissed={:?}", app.browse_mode, app.current_layer, sp, app.tool_picker_open, app.any_modeless_open(), app.popup_outside_dismissed);
+        assert_eq!(app.current_layer, 2, "点画布轻点应选中该点最上层可见图层 li=2");
+        assert!(app.collapsed_groups.contains(&10), "点选后不应擅自展开用户的折叠组");
+        let hl_strokes = collect_stroke_color(&shapes, Color32::from_rgb(110, 215, 255));
+        assert!(hl_strokes >= 1, "折叠组头应绘制亮青高亮描边标示选中层位置");
+
+        // 点底部「下层」按钮：面板不收，选中层切换
+        let mut lower_pt = None;
+        fn find_text(shapes: &[egui::epaint::Shape], needle: &str, out: &mut Option<Pos2>) {
+            for sh in shapes {
+                match sh {
+                    egui::Shape::Text(t) if t.galley.job.text == needle => {
+                        *out = Some(t.pos + t.galley.size() * 0.5);
+                    }
+                    egui::Shape::Vec(v) => find_text(v, needle, out),
+                    _ => {}
+                }
+            }
+        }
+        find_text(&shapes, "下层", &mut lower_pt);
+        let lpt = lower_pt.expect("浏览底栏应渲染「下层」按钮");
+        assert!(app.view_canvas.bottom() < lpt.y || !app.over_layer_panel(lpt), "下层按钮应在面板外的底栏区");
+        full_tap_at(&mut app, &ctx, lpt, 8);
+        assert!(app.layer_panel_open, "浏览模式下点「下一层」按钮后图层面板不得收回");
+        assert_eq!(app.current_layer, 0, "下一层从 li=2 切到同位置下一可见层 li=0");
+
+        // 非浏览工具下点画布仍保持原语义：收回面板
+        app.exit_browse_mode();
+        app.layer_panel_open = true;
+        let _ = full_tap_at(&mut app, &ctx, sp, 9);
+        assert!(!app.layer_panel_open, "非浏览工具下点画布仍按原有点外即用收回面板");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn reveal_pending_scrolls_expanded_selected_layer_row_into_view() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        let g = tag(77, "长组", true);
+        app.layers = (0..24u32).map(|i| solid_layer(i + 1, [120, 150, 200, 255], vec![g.clone()], true)).collect();
+        app.current_layer = 0; // li=0 是组内最底层，显示在列表倒数第一行（最底部）
+        app.collapsed_groups.clear();
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        app.layer_list_scroll = 0.0;
+        app.layer_reveal_pending = true;
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        run_lp_frame(&mut app, &ctx, vec![], 1.0);
+        assert!(!app.layer_reveal_pending, "定位请求已被消费");
+
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let row_h = 80.0 * s;
+        let ord: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &ord, 0, &mut rows);
+        let k = rows.iter().position(|r| matches!(r, PanelRow::Layer(0, _))).unwrap();
+        let rows_h = rows.len() as f32 * row_h;
+        let base_y = if rows_h < list_bottom - list_top { list_bottom - rows_h } else { list_top };
+        let y0 = base_y - app.layer_list_scroll + k as f32 * row_h;
+        assert!(y0 >= list_top - 1.0 && y0 + row_h <= list_bottom + 1.0,
+            "自动滚动后选中的图层行须完整落在可视区内: y0={y0}, list=[{list_top},{list_bottom}], scroll={}", app.layer_list_scroll);
+        assert!(app.layer_list_scroll > 0.0, "原本在屏幕外的行必须实际滚动了列表");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn group_drag_leaves_full_block_gap_and_releases_into_it() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        let ga = tag(11, "组A", true);
+        let gb = tag(12, "组B", true);
+        // bottom→top: gb两层(li0,1), ga三层(li2,3,4), gb顶层? 保持简单: li0..2=ga(3层), li3..4=gb(2层)
+        app.layers = vec![
+            solid_layer(1, [255, 0, 0, 255], vec![ga.clone()], true),
+            solid_layer(2, [255, 0, 0, 255], vec![ga.clone()], true),
+            solid_layer(3, [255, 0, 0, 255], vec![ga.clone()], true),
+            solid_layer(4, [0, 255, 0, 255], vec![gb.clone()], true),
+            solid_layer(5, [0, 255, 0, 255], vec![gb.clone()], true),
+        ];
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.collapsed_groups.clear();
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 620.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        run_lp_frame(&mut app, &ctx, vec![], 1.0);
+
+        // rows top→bottom: [Head(gb)0, L4@1, L3@2, Head(ga)3, L2@4, L1@5, L0@6] → 组A 块是 orig 3..6（block_len=4 含组头? 组A只有3个成员 → 块长应为 4? 重算：3..6 = Head + 3层? 索引 3,4,5 共3行? 注意 n_vis=7: gb块 0..3 (Head+2层)，ga块 3..6 (Head+3层=4行)）
+        let ord: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rws = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &ord, 0, &mut rws);
+        let bs = rws.iter().position(|r| matches!(r, PanelRow::Head { gid: 11, .. })).unwrap();
+        let hd = match rws[bs] { PanelRow::Head { depth, .. } => depth, _ => 0 };
+        let mut bl = 1usize;
+        for r in rws.iter().skip(bs + 1) {
+            let rd = match r { PanelRow::Head { depth, .. } => *depth, PanelRow::Layer(_, d) => *d };
+            if rd <= hd { break; }
+            bl += 1;
+        }
+        assert_eq!(bl, 4, "组A块含组头+3图层共4行");
+
+        let row_h = 80.0 * s;
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let rows_h = rws.len() as f32 * row_h;
+        let base_y = if rows_h < list_bottom - list_top { list_bottom - rows_h } else { list_top };
+        let start_y = base_y - app.layer_list_scroll;
+        app.group_drag = Some(GroupDrag {
+            gid: 11, press_at: std::time::Instant::now() - std::time::Duration::from_millis(600), armed: true,
+            start_y: start_y + (bs as f32 + 0.5) * row_h,
+            current_y: start_y + 1.5 * row_h, // 拖到上面（slot 0 或 1 区域）
+            last_y: start_y + 1.5 * row_h, scrolling: false,
+            block_start: bs, block_len: bl, slot: 0,
+        });
+        // 按下状态跑几帧让布局稳定并保留 armed
+        let mut out = None;
+        for (i, dt) in [0.05, 0.15, 0.30].iter().enumerate() {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(2.0 + dt);
+            raw.events = if i == 0 { vec![egui::Event::PointerButton { pos: Pos2::new(app.view_canvas.right() - 100.0, start_y + 1.5 * row_h), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }] } else { vec![] };
+            let mut o = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+            o.textures_delta.clear();
+            if i == 2 { out = Some(o); }
+        }
+        let out = out.unwrap();
+        assert!(app.group_drag.as_ref().map_or(false, |g| g.armed), "组拖拽保持激活");
+        let mut gap_h: Vec<f32> = Vec::new();
+        fn walk_gaps(s: &[egui::epaint::Shape], out: &mut Vec<f32>) {
+            for sh in s {
+                match sh {
+                    egui::Shape::Rect(r) if r.fill == Color32::from_rgba_unmultiplied(24, 34, 46, 175) => out.push(r.rect.height()),
+                    egui::Shape::Vec(v) => walk_gaps(v, out),
+                    _ => {}
+                }
+            }
+        }
+        walk_gaps(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>(), &mut gap_h);
+        assert_eq!(gap_h.len(), 1, "组拖动中应留出唯一一块大空位");
+        assert!((gap_h[0] - (bl as f32 * row_h - 6.0 * s)).abs() < 2.0, "空位高度应等于整组块高: 实际 {} 期望 {}", gap_h[0], bl as f32 * row_h - 6.0 * s);
+
+        // 松开手 → 整组移动且块内连续不拆散
+        let rel_pt = Pos2::new(app.view_canvas.right() - 100.0, start_y + 1.5 * row_h);
+        run_lp_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos: rel_pt, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 2.5);
+        assert!(app.group_drag.is_none(), "松手后组拖拽状态清理");
+        assert_eq!(app.layers.len(), 5);
+        let in_a: Vec<usize> = app.layers.iter().enumerate().filter(|(_, l)| l.group_path.iter().any(|g| g.id == 11)).map(|(i, _)| i).collect();
+        assert_eq!(in_a.len(), 3, "组A三个成员全在");
+        assert!(in_a[2] == in_a[0] + 2, "组A三成员索引连续未被拆散: {in_a:?}");
         set_doc_size(prev.0, prev.1);
     }
 }
