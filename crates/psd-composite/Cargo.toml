@@ -1,0 +1,10 @@
+[package]
+name = "psd-composite"
+description = "Pure-Rust Photoshop blend modes and compositing for the Android replica"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde = { workspace = true }
+rust-motion-psd = { path = "../psd" }

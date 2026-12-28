@@ -11,6 +11,8 @@ tracedraw-render.workspace = true
 thiserror.workspace = true
 base64 = "0.22"
 flate2 = "1"
+rust-motion-psd.workspace = true
+psd-composite.workspace = true
 tiny-skia.workspace = true
 usvg = { version = "0.48", default-features = false }
 lopdf = { version = "0.46", default-features = false }

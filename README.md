@@ -9,10 +9,10 @@
 
 ## 下载 APK
 
-- **v0.53.30（arm64-v8a，debug 签名，可直接安装）**：[PSTouch-0.53.30-arm64-v8a-debug.apk](https://github.com/mingwuyan/PS_Touch_Android/releases/download/v0.53.30/PSTouch-0.53.30-arm64-v8a-debug.apk)
+- **v0.53.34（arm64-v8a，debug 签名，可直接安装）**：[PSTouch-0.53.34-arm64-v8a-debug.apk](https://github.com/mingwuyan/PS_Touch_Android/releases/download/v0.53.34/PSTouch-0.53.34-arm64-v8a-debug.apk)
 - 全部构建版本见 [Releases](https://github.com/mingwuyan/PS_Touch_Android/releases)。
 
-安装：`adb install -r PSTouch-0.53.30-arm64-v8a-debug.apk`
+安装：`adb install -r PSTouch-0.53.34-arm64-v8a-debug.apk`
 
 ---
 
@@ -56,7 +56,7 @@
 
 ### 图层
 
-新增 / 复制 / 删除 / 向下合并 / 选区建层 / 长按拖拽排序；不透明度、显示隐藏、缩略图、9 种混合模式（正常、变暗、正片叠底、变亮、滤色、线性减淡(添加)、叠加、差值、减去）。隐藏层禁画；画布外像素保留，移回不丢。
+新增 / 复制 / 删除 / 向下合并 / 选区建层 / 长按拖拽排序；不透明度、显示隐藏、缩略图、26 种混合模式（原 9 种 PS Touch 模式顺序不变，末尾追加 17 种 Photoshop 模式）。隐藏层禁画；画布外像素保留，移回不丢。
 
 ### 导入导出
 

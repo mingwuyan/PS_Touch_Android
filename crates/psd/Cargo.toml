@@ -1,0 +1,20 @@
+[package]
+name = "rust-motion-psd"
+description = "Faithful, lossless reader and writer for Adobe Photoshop PSD (v1) and PSB (v2) files"
+version = "1.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sjkim1127/rust-motion"
+
+[features]
+default = []
+serde = ["dep:serde"]
+testgen = []
+
+[dependencies]
+thiserror = "2"
+flate2 = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+proptest = "1"

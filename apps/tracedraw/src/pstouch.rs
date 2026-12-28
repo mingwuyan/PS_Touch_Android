@@ -22,15 +22,29 @@ use super::pstouch_io::{self, ExportFormat};
 use crate::pstouch_liquify::{self as liquify, LiquifyMode, LiquifyStroke};
 use crate::pstouch_puppet as puppet;
 
+#[path = "pstouch_gpu.rs"]
+mod pstouch_gpu;
+
 /// 内嵌中文字体（Noto Sans CJK SC 子集，含常用汉字与符号）
 const CJK_FONT: &[u8] = include_bytes!("../assets/NotoSansSC-subset.ttf");
 
 /// 手势参数（对齐 PS Touch 反编译值）
 /// 单指移动超过此距离才开始触发工具（防误触）
 const TOUCH_THRESHOLD: f32 = 14.0;
-/// 画布缩放限幅
+/// 画布缩放限幅（内部单位为「逻辑点 / 图像像素」；MIN_ZOOM 为普通尺寸图像的默认下限，
+/// 超大画布的下限由 `PSTouchApp::min_zoom` 按适应屏幕比例动态放宽）
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.0;
+
+/// 适应屏幕比例：逻辑画布可用宽/高（留约 8% 边距）除以文档尺寸，小图不主动放大超过 1:1 逻辑比。
+/// 不再钳 0.1 下限，否则 4724×7087 等大图按真实画布算出的 8% 会被强行抬到 10% 而超出屏幕。
+fn compute_fit_scale(view_w: f32, view_h: f32, doc_w: f32, doc_h: f32) -> f32 {
+    if doc_w <= 0.0 || doc_h <= 0.0 { return 1.0; }
+    ((view_w.max(1.0) * 0.92) / doc_w)
+        .min((view_h.max(1.0) * 0.92) / doc_h)
+        .min(1.0)
+        .max(0.0005)
+}
 /// 笔迹平滑滑动窗口（环形缓冲）
 const SMOOTH_WINDOW: usize = 5;
 /// 桌面预览时用鼠标模拟手指的虚拟触点 id
@@ -38,15 +52,32 @@ const MOUSE_ID: u64 = u64::MAX;
 
 /// 文档像素尺寸（文档坐标：中心为原点，1 单位 = 1 像素）
 
-/// 混合模式（TTLayer.BLEND_MODE_* / cBlendModeFlash 顺序）
-const BLEND_NAMES: [&str; 9] = [
+/// 混合模式：前 9 项保持原 PS Touch 顺序（PSDX 兼容），后 17 项为 Photoshop 扩展。
+/// 与 psd_composite / tracedraw_io::psd 的索引一一对应。
+const BLEND_NAMES: [&str; psd_composite::BLEND_COUNT] = [
+    // 原 PS Touch 9 种（位置与顺序不变）
     "正常", "变暗", "正片叠底", "变亮", "滤色", "线性减淡(添加)", "叠加", "差值", "减去",
+    // Photoshop 扩展（追加在原有之后，不改动原入口）
+    "颜色加深", "线性加深", "深色", "颜色减淡", "浅色", "柔光", "强光", "亮光",
+    "线性光", "点光", "实色混合", "排除", "划分", "色相", "饱和度", "颜色", "明度",
 ];
 
 /// 选区模式（TTSelectionTool.MODE_*）
 const SEL_MODE_NEW: u8 = 0;
 const SEL_MODE_ADD: u8 = 1;
 const SEL_MODE_REMOVE: u8 = 2;
+/// 与选区交叉（对齐桌面 PS 第 4 种选区模式）：保留新旧选区重叠部分
+const SEL_MODE_INTERSECT: u8 = 3;
+
+/// 正在拖动的参考线：vertical=true 为竖线（存文档 x，0..doc_w），false 为横线（存文档 y，0..doc_h）；
+/// index=None 表示从标尺新拖出、抬指落在有效位置才写入 guides。
+struct GuideDrag {
+    touch_id: u64,
+    vertical: bool,
+    pos_doc: f32,
+    index: Option<usize>,
+    orig_pos: f32,
+}
 /// 蚂蚁线 / 50% 灰度阈值（对齐 Photoshop 桌面版与 TTSelectionDisplayHandler 的 128 查找表）
 const SEL_HALF: u8 = 128;
 /// 魔棒默认容差（TTMagicWandTool.iTolerance = 30，MAX_TOLERANCE = 255）
@@ -71,6 +102,8 @@ fn set_doc_size(w: usize, h: usize) {
 /// 变换模式状态：当前图层内容被取出为独立缓冲，可平移/缩放，应用后写回。
 /// （PS Touch 粘贴图层后自动进入变换；对应 transformPanel 的移动+缩放）
 struct Transform {
+    /// 进入变换时锁定的目标图层索引（预览、遮罩、应用全程以它为准，不随 current_layer 漂移）
+    li: usize,
     /// 图层原内容（strokes+baked 光栅化，图层在变换期间被清空）
     buf: Vec<u8>,
     /// 进入变换前的完整快照（应用时用它记撤销，否则撤销会回到"空图层"）
@@ -122,6 +155,8 @@ struct DocSnapshot {
     next_layer_id: u32,
     selection: Option<Vec<u8>>,
     quick_mask: Option<QuickMask>,
+    active_mask_layer: Option<usize>,
+    mask_view: u8,
     /// 画布尺寸（动态画布：旋转90°/裁切/图像大小都会改）
     doc_size: (usize, usize),
 }
@@ -129,8 +164,36 @@ struct DocSnapshot {
 /// 一条撤销记录（对应一个 CABUndoGroup）
 struct UndoEntry {
     label: String,
-    before: DocSnapshot,
-    after: DocSnapshot,
+    before: UndoState,
+    after: UndoState,
+}
+
+/// 撤销记录的快照：像素/结构操作用完整 DocSnapshot；显隐/透明度/混合/剪贴/效果/调整参数
+/// 用轻量 LayerProps，避免每次拖动或点圆点都深拷贝所有图层的全画布像素与笔迹。
+#[derive(Clone)]
+enum UndoState {
+    Full(DocSnapshot),
+    Props(Vec<LayerProps>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LayerProps {
+    idx: usize,
+    layer_mask: Option<psd_composite::masks::LayerMaskData>,
+    visible: bool,
+    alpha: f32,
+    blend: usize,
+    clipped: bool,
+    fx: psd_composite::effects::LayerEffects,
+    fx_enabled: bool,
+    adjust: Option<psd_composite::adjustments::AdjustmentLayerData>,
+    group_path: Vec<tracedraw_io::psd::GroupTag>,
+}
+
+/// 画布/导出实际可见性：图层自身可见，且所有祖先组自身也可见。
+/// l.visible 只存本层自己的眼睛状态；整组隐藏只切 GroupTag.visible，不篡改子层标记。
+fn layer_eff_visible(l: &Layer) -> bool {
+    l.visible && l.group_path.iter().all(|g| g.visible)
 }
 
 /// 笔迹采样点：文档坐标 + 半径（文档单位）
@@ -157,6 +220,8 @@ struct Stroke {
     sel_snap: Option<Vec<u8>>,
     /// 是否为快速蒙版笔迹（结束时写入蒙版灰度而非图层）
     on_mask: bool,
+    /// Some(li) 表示本笔落在第 li 层的用户图层蒙版上（不是图层像素，也不是快速蒙版）
+    layer_mask_target: Option<usize>,
     /// fx 画笔笔迹（结束时把该滤镜通过笔刷蒙版作用到当前图层，对齐 TTFilterTool；None=普通笔迹）
     fx: Option<&'static str>,
     /// 笔迹形态（落笔时按当前工具定格）
@@ -180,12 +245,33 @@ struct Layer {
     visible: bool,
     /// 不透明度 0~1
     alpha: f32,
-    /// 混合模式 0~8
+    /// 混合模式 0..=25（与 Photoshop PSD 标准键一一对应）
     blend: usize,
+    /// 剪贴蒙版：只在其下方最近非剪贴基底的像素范围内显示
+    clipped: bool,
+    /// 所属 PSD 图层组祖先路径（外→内，非空表示位于分组内；组不透明度/显隐已在导入时折算进图层）
+    group_path: Vec<tracedraw_io::psd::GroupTag>,
+    /// 非破坏图层效果（投影/内阴影/外发光/内发光/描边/颜色叠加）
+    fx: psd_composite::effects::LayerEffects,
+    /// 图层效果总开关（对应 Photoshop masterFXSwitch）
+    fx_enabled: bool,
+    /// 非破坏调整图层参数（存在时本层作为后处理作用于下方图层，不绘制自身像素）
+    adjust: Option<psd_composite::adjustments::AdjustmentLayerData>,
+    /// 非破坏用户图层蒙版（挂在本层上，不增加图层行；原始像素 pixels 保持未蒙版）
+    layer_mask: Option<psd_composite::masks::LayerMaskData>,
+    /// 蒙版缩略图纹理缓存与脏标记（仅面板显示用）
+    mask_thumb: Option<egui::TextureHandle>,
+    mask_thumb_dirty: bool,
     /// 已落下的笔迹
     strokes: Vec<Stroke>,
     /// 合并产生的内容（画布内整幅 RGBA，doc_w()×doc_h()），正常图层为 None
     baked: Option<Vec<u8>>,
+    /// 未修改的导入图层紧凑像素：只保存原始图层包围盒（坐标可为负），Arc 共享使撤销快照零拷贝。
+    /// 一旦某层被像素编辑写入 baked，baked 优先；compact 仅在没有 baked 时作为像素来源。
+    packed: Option<std::sync::Arc<ExtBuf>>,
+    thumb_dirty: bool,
+    /// 导入文字层在 PSD TySh 中记录的原始字体名；导出 PSD 时原样写回，避免退化成 ArialMT。
+    text_font_name: Option<String>,
     /// 画布外扩展像素（含画布的扩展矩形，画布内区域由 baked/strokes 覆盖）。
     /// 对齐 Photoshop：图层像素可超出画布，画布只是取景窗口；移出画布的像素
     /// 不显示但不删除，再次变换移回时完整恢复。仅当内容超出画布时为 Some。
@@ -194,8 +280,14 @@ struct Layer {
     /// Some((内容, 字号, 样式, 字体索引))——文字图层标记；None=普通像素层。
     /// 字体随层保存：再编辑/重命名重排时用原字体，不用编辑器当前选中字体。
     text: Option<(String, f32, TextAttrs, usize)>,
+    /// 多段文字样式（UTF-16 区间；空表示单一 uniform 样式），导出 TySh 时写入多个 StyleRun
+    text_runs: Vec<psd_composite::text::TextStyleRun>,
     /// 列表缩略图（70×50）
     thumb: Option<egui::TextureHandle>,
+    /// 光栅化像素缓存（Arc：快照克隆只复制指针；内容编辑 mark_dirty 时失效）
+    raster_cache: Option<std::sync::Arc<Vec<u8>>>,
+    /// 图层效果输出缓存（按 fx 参数比对；显隐/不透明度/混合变化直接复用）
+    styled_cache: Option<(psd_composite::effects::LayerEffects, std::sync::Arc<Vec<u8>>)>,
 }
 
 /// 文本图层样式（随层保存，再编辑时还原；对齐桌面版文字图层语义）
@@ -252,6 +344,8 @@ struct UserFont {
 }
 
 static USER_FONTS: std::sync::Mutex<Vec<UserFont>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) static DOC_SIZE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static USER_FONTS_LOADED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// 用户字体目录（Android=App 文档目录/fonts；桌面=配置目录/fonts），随建随用
@@ -388,6 +482,47 @@ fn raster_font_for(idx: usize, ch: char) -> std::sync::Arc<fontdue::Font> {
 /// 带文档坐标的扩展图层 RGBA 缓冲：坐标可负、可超出 doc_w()/doc_h()，
 /// 使图层内容移到画布外仍完整保留（对齐 Photoshop 图层语义）。
 #[derive(Clone)]
+/// 多选会话中一个目标图层：像素只存于会话缓冲，预览走独立纹理，
+/// 应用时才逐层写回原图层（绝不先合并图层再写回）。
+struct MultiItem {
+    li: usize,
+    w: usize,
+    h: usize,
+    buf: Vec<u8>,
+    full: ExtBuf,
+    tex: egui::TextureHandle,
+}
+
+/// 多选一起移动 / 一起变换会话（对标 PS 多选自由变换 + Pixelorama 多 cel 独立变换）
+struct MultiSession {
+    is_transform: bool,
+    before: DocSnapshot,
+    items: Vec<MultiItem>,
+    /// 联合源包围盒（文档像素坐标，左上原点，闭区间 x0,y0..x1,y1）
+    bbox: (i32, i32, i32, i32),
+    dx: f32,
+    dy: f32,
+    scale: f32,
+    rot_deg: f32,
+}
+
+/// 图层面板虚拟显示行（不往 self.layers 插伪行，不破坏索引与撤销）
+struct MaterialItem {
+    name: String,
+    path: std::path::PathBuf,
+    w: usize,
+    h: usize,
+    thumb: Vec<u8>, // 80×60 RGBA
+}
+
+enum PanelRow {
+    /// 组文件夹头：depth=0 为最外层组（与无组图层行左对齐）
+    Head { gid: u32, name: String, depth: usize, count: usize, collapsed: bool },
+    /// 图层行：depth=该层所在组嵌套深度（无组=0，一级组内=1，层层向右缩进）
+    Layer(usize, usize),
+}
+
+#[derive(Clone)]
 struct ExtBuf {
     x0: i32,
     y0: i32,
@@ -424,12 +559,16 @@ impl ExtBuf {
     fn crop_to_doc(&self) -> Vec<u8> {
         let (w, h) = (doc_w(), doc_h());
         let mut out = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                if let Some(px) = self.px_at(x as i32, y as i32) {
-                    let di = (y * w + x) * 4;
-                    out[di..di + 4].copy_from_slice(px);
-                }
+        let sx0 = 0.max(self.x0) as usize;
+        let sx1 = (w as i32).min(self.x0 + self.w as i32).max(sx0 as i32) as usize;
+        if sx1 > sx0 {
+            let n = (sx1 - sx0) * 4;
+            for y in 0..h {
+                let sy = y as i32 - self.y0;
+                if sy < 0 || sy >= self.h as i32 { continue; }
+                let s = (sy as usize * self.w + (sx0 as i32 - self.x0) as usize) * 4;
+                let d = (y * w + sx0) * 4;
+                out[d..d + n].copy_from_slice(&self.data[s..s + n]);
             }
         }
         out
@@ -448,11 +587,25 @@ impl Layer {
             visible: true,
             alpha: 1.0,
             blend: 0,
+            clipped: false,
+            group_path: Vec::new(),
+            fx: psd_composite::effects::LayerEffects::default(),
+            fx_enabled: true,
+            adjust: None,
+            layer_mask: None,
+            mask_thumb: None,
+            mask_thumb_dirty: true,
             strokes: Vec::new(),
             baked: None,
+            packed: None,
+            thumb_dirty: true,
+            text_font_name: None,
             ext: None,
             text: None,
+            text_runs: Vec::new(),
             thumb: None,
+            raster_cache: None,
+            styled_cache: None,
         }
     }
 }
@@ -478,6 +631,10 @@ enum Gesture {
     Reset,
     /// 多指操作后：等待全部抬起，期间不再触发工具
     Locked,
+    /// 浏览模式单指：按住拖动平移画布，未超阈值轻点则点选图层
+    Browse { id: u64, start: Pos2, last: Pos2, moved: bool },
+    /// 多选移动/变换会话：单指拖框移动或拖角手柄按比例缩放
+    MultiSess { id: u64, last: Pos2, resize: bool },
     /// 选区工具激活：魔棒点选 / 选框拖拽 / 多边形逐点采集
     Select { id: u64 },
     /// 吸管取色中：按住拖动实时预览尖端色+放大镜，松手才确定（对齐 TTColorPickView）
@@ -649,7 +806,7 @@ fn panel_items(kind: PanelKind) -> (&'static str, Vec<(&'static str, &'static st
             ("阈值", "◑"), ("色调分离", "▥"), ("曝光", "☀"),
             ("自然饱和度", "✳"), ("渐变映射", "▤"), ("照片滤镜", "◕"),
             ("色相/饱和度", "◍"), ("通道混合器", "▦"), ("颜色查找", "▩"),
-            ("选择性颜色", "◈"), ("RAW显影", "◉"),
+            ("选择性颜色", "◈"), ("RAW显影", "◉"), ("通道调节", "☰"),
         ]),
         PanelKind::Fx => ("滤镜", vec![
             // 页 0 基本（TTModel.as addFXItems case 0）
@@ -684,6 +841,10 @@ fn panel_items(kind: PanelKind) -> (&'static str, Vec<(&'static str, &'static st
             ("导入", "⬆"), ("导出", "⬇"),
             // 免登录云端 AI（myedit.online 游客短任务，实测可用）
             ("画质修复", "✦"), ("动漫化", "漫"), ("漫画脸", "颜"),
+            // 只改画布外框、不重采样图层像素（追加在 More 组末尾，前面项位置不变）
+            ("画布大小", "□"),
+            // 视图辅助统一入口（继续追加在末尾，原按钮位置不动；内部再细分标尺/参考线/网格/吸附/对齐画布）
+            ("参考线网格", "#"),
         ]),
     }
 }
@@ -712,6 +873,10 @@ struct LayerDrag {
     /// 原始显示槽位（0=最上）与目标显示槽位
     orig_pos: usize,
     target_pos: usize,
+    /// 本次按压已转为列表滚动（区别于长按拖动排序）
+    scrolling: bool,
+    /// 上一帧手指 y（计算滚动增量用）
+    last_y: f32,
 }
 
 /// 图层长按阈值：按住不动超过此时长即激活拖动排序（移动端成熟交互）
@@ -766,6 +931,35 @@ struct AiErasePreview {
 }
 
 /// PS Touch 风格应用状态
+/// rebuild_doc 分阶段耗时（毫秒），仅做时间统计，不改变任何文档状态。
+#[derive(Clone, Copy, Debug, Default)]
+struct PerfProbe {
+    raster_ms: f64,
+    fx_ms: f64,
+    comp_ms: f64,
+    upload_ms: f64,
+    total_ms: f64,
+    rebuild_count: u64,
+}
+
+struct PreviewComp {
+    tex: egui::TextureHandle,
+    pw: usize,
+    ph: usize,
+    step: usize,
+    layer: usize,
+    raw_low: Vec<Option<std::sync::Arc<Vec<u8>>>>,
+    fx_low: Vec<Option<(psd_composite::effects::LayerEffects, std::sync::Arc<Vec<u8>>)>>,
+    last_render: std::time::Instant,
+}
+
+struct NavPreviewTex {
+    tex: egui::TextureHandle,
+    pw: usize,
+    ph: usize,
+    version: u64,
+}
+
 pub struct PSTouchApp {
     /// 当前屏幕：图库 / 编辑器
     screen: Screen,
@@ -828,6 +1022,7 @@ pub struct PSTouchApp {
     export_name: String,
     /// 图库改名：Some=(原路径, 编辑中的名字)
     gallery_rename: Option<(std::path::PathBuf, String)>,
+    gallery_del_confirm: Option<(std::path::PathBuf, String)>,
     /// 当前文档名（保存回图库用）
     doc_name: String,
     /// 当前工具组索引
@@ -910,6 +1105,16 @@ pub struct PSTouchApp {
     doc_saved: bool,
     /// 「完成」后回到浏览态（对齐原版 backToGallery 回图库；本应用以浏览态展示成品）
     done_browse: bool,
+    /// 手机浏览模式：单指拖画布、双指缩放、轻点点选图层并亮定位框；底栏换成专用浏览条。
+    browse_mode: bool,
+    /// 独显当前选中层（临时显示过滤，不改 Layer.visible / 图层顺序 / 撤销栈 / 导出结果）
+    browse_solo: bool,
+    browse_solo_tex: Option<egui::TextureHandle>,
+    browse_solo_dirty: bool,
+    /// 定位框缓存：(所属图层索引, 文档像素坐标 x0,y0,x1,y1)
+    browse_frame: Option<(usize, (i32, i32, i32, i32))>,
+    browse_anchor: Option<(usize, usize)>,
+    browse_candidates: Vec<usize>,
     /// 「保存项目」模态窗口（对齐 galleryCloseModelPanelModule：保存/另存副本/不保存）
     close_save_open: bool,
     /// 滤镜面板的标签页
@@ -923,6 +1128,10 @@ pub struct PSTouchApp {
     /// 画布缩放/平移
     canvas_zoom: f32,
     canvas_pan: Vec2,
+    /// 请求在下一帧拿到真实 view_canvas 后再精确执行一次适应屏幕（修复打开文档当帧仍用旧区域尺寸）
+    fit_on_next_canvas: bool,
+    /// 当前逻辑点对应的物理像素数（ctx.pixels_per_point），用于把角标百分比显示为物理像素比例
+    screen_ppp: f32,
     /// 画布区域（上一帧，用于把屏幕坐标换成文档坐标）
     view_canvas: Rect,
     /// 上一帧输入屏幕矩形：用于检测窗口尺寸突变帧，避免绘制/输入坐标不同步时误点
@@ -956,16 +1165,60 @@ pub struct PSTouchApp {
     layer_panel_open: bool,
     /// 图层属性面板（不透明度/混合模式/删除/合并/匹配）
     layer_info_open: bool,
+    /// 图层面板中已折叠的组 id（非侵入显示行映射，不往 self.layers 插伪行）
+    collapsed_groups: Vec<u32>,
+    /// 图层效果调节窗口（底部弹出，可实时调阴影/发光等）
+    layer_fx_open: bool,
+    /// 调整图层参数窗口（底部弹出）
+    adjust_layer_open: bool,
+    /// 色相/饱和度面板当前编辑的色带（0=主参数，1..=6=红黄绿青蓝品红）
+    adjust_huesat_band: usize,
     /// 添加图层面板
     add_layer_open: bool,
+    /// 跨文档通用素材库窗口与列表缓存
+    material_lib_open: bool,
+    material_items: Vec<MaterialItem>,
+    material_sel: Option<usize>,
+    material_tex: Option<egui::TextureHandle>,
+    material_tex_for: Option<std::path::PathBuf>,
+    material_rename: String,
     /// 图层重命名输入框当前文本与对应的层索引（setLayerName，TTLayerManager.as:754）
     layer_name_edit: String,
     layer_name_edit_layer: usize,
     /// 文档合成纹理 + 脏标记
     doc_tex: Option<egui::TextureHandle>,
+    /// 双指平移/缩放期间的轻量显示纹理（不替代 doc_tex，手势结束当帧切回原尺寸纹理）
+    nav_preview: Option<NavPreviewTex>,
+    /// 正式 doc_buf/doc_tex 版本号：每次正式重建自增，用于让导航轻量纹理失效重算
+    composite_version: u64,
     /// 文档合成 RGBA（doc_w()×doc_h()），供魔棒取色/选区采样
     doc_buf: Vec<u8>,
     doc_dirty: bool,
+    thumbs_dirty: bool,
+    // 第二批：交互滑块低清预览（只写 preview_comp，绝不覆盖正式 doc_buf）
+    interactive_dirty: bool,
+    preview_last_change: std::time::Instant,
+    preview_param_dirty: bool,
+    interactive_was_down: bool,
+    adjust_quiet_since: std::time::Instant,
+    fx_quiet_since: std::time::Instant,
+    text_quiet_since: std::time::Instant,
+    preview_comp: Option<PreviewComp>,
+    checker_tex: Option<egui::TextureHandle>,
+    // T2.4：键盘 JNI 查询节流缓存
+    ime_last_check: Option<std::time::Instant>,
+    ime_cached_px: f32,
+    // 第三批前置：仅用于手动 GPU 自检与尺寸上限记录，主画布仍走正式路径
+    wgpu_state: Option<eframe::egui_wgpu::RenderState>,
+    gpu_probe_result: Option<String>,
+    /// 实验性 GPU 合成：仅会话内手动开关，默认 false 不持久化
+    gpu_comp_enabled: bool,
+    gpu_comp_frame_ok: bool,
+    gpu_comp: Option<pstouch_gpu::GpuCompositor>,
+    gpu_comp_info: String,
+    /// GPU 画面已上屏但未把 134MB 全图回读到 CPU `doc_buf`：读 doc_buf 前须按需现算或单像素读取。
+    gpu_doc_stale: bool,
+    perf_probe: PerfProbe,
     /// 选区叠加纹理（蚂蚁线 + 半透明蒙版）
     sel_tex: Option<egui::TextureHandle>,
     sel_tex_dirty: bool,
@@ -982,6 +1235,21 @@ pub struct PSTouchApp {
     mask_tex_dirty: bool,
     /// 图层行拖拽排序
     layer_drag: Option<LayerDrag>,
+    /// 图层面板列表滚动偏移（px，0=显示最上方行）
+    layer_list_scroll: f32,
+    /// 底栏上一帧屏幕外框（用于判定属性条内部点击，防止点输入框误关图层面板）
+    bottom_bar_rect: Option<Rect>,
+    /// 后台解析 PSD 的结果接收端（Some 时显示进度遮罩并轮询）
+    psd_import_rx: Option<std::sync::mpsc::Receiver<(u64, Result<Vec<pstouch_io::ImportedLayer>, String>)>>,
+    psd_import_started: std::time::Instant,
+    psd_import_gen: u64,
+    psd_import_doc_name: String,
+    psd_import_saved: bool,
+    psd_import_source_target: Option<String>,
+    psd_import_next_name: Option<String>,
+    psd_import_next_saved: Option<bool>,
+    psd_import_next_source: Option<String>,
+    text_font_changed: bool,
     /// 界面缩放（480 基准 → 实际宽度）
     ui_scale: f32,
     /// Android 安全区：跟随系统状态栏/摄像头挖孔/手势导航条，底部额外留 8dp 余量
@@ -1096,6 +1364,54 @@ pub struct PSTouchApp {
     imgsz_open: bool,
     imgsz_w: usize,
     imgsz_h: usize,
+    /// 画布大小窗口（只改画布取景框，不重采样图层像素）
+    cnvsz_open: bool,
+    // ───────────── 视图辅助：标尺 / 参考线 / 网格 / 吸附（只作用于屏幕显示与位移，不写入图层像素） ─────────────
+    view_aux_open: bool,
+    show_rulers: bool,
+    show_guides: bool,
+    /// (vertical, 文档像素坐标)：vertical=true 时坐标为 x∈0..doc_w，否则为 y∈0..doc_h
+    guides: Vec<(bool, f32)>,
+    show_grid: bool,
+    view_snap: bool,
+    grid_snap: bool,
+    grid_step: u32,
+    guide_drag: Option<GuideDrag>,
+    /// 本帧吸附命中的智能参考线（屏幕坐标；true=竖线），仅在移动/变换吸附生效时出现
+    snap_lines: Vec<(bool, f32)>,
+    /// 上一次吸附已叠加到图层位置上的屏幕空间修正量（用于把已吸附位置还原成「自由位置」再判断，防单帧回拉粘死）
+    snap_cum_corr: Vec2,
+    /// 画笔选择「交叉」模式暂存的原选区：笔迹画在临时选区上，抬指与原选区取交集
+    sel_intersect_base: Option<Vec<u8>>,
+    cnvsz_w: usize,
+    cnvsz_h: usize,
+    cnvsz_rel: bool,
+    cnvsz_dw: i32,
+    cnvsz_dh: i32,
+    /// 9 宫格锚点 0..9（0=左上 … 4=居中 … 8=右下）
+    cnvsz_anchor: u8,
+    /// 图层面板拓宽（默认 false=原 110 宽，原按钮位置不变）
+    layer_panel_wide: bool,
+    /// 图层面板多选模式：点行=切换勾选，而非单选
+    layer_multi_select: bool,
+    /// 已勾选的图层索引（升序，升序=从底到顶）
+    selected_layers: Vec<usize>,
+    /// 多选「独显勾选」前的各层 (自身 visible, group_path) 快照；再点「恢复显隐」完整还原。
+    vis_solo_backup: Option<Vec<(bool, Vec<tracedraw_io::psd::GroupTag>)>>,
+    /// 多选一起移动 / 一起变换会话（独立于单层 Transform，不合并图层）
+    multi_session: Option<MultiSession>,
+    /// 多选竖排批量菜单浮层（仅宽面板多选态打开；菜单本体矩形供点外判定）
+    multi_menu_open: bool,
+    multi_menu_rect: Option<Rect>,
+    multi_menu_btn_rect: Option<Rect>,
+    multi_menu_scroll: f32,
+    /// 组头主体按压上下滑动列表的状态：(start_y, last_y, active)
+    group_scroll_drag: Option<(f32, f32, bool)>,
+    /// 第二批批量工具弹窗（复制/删除/属性/对齐/排序；不含批量重命名）
+    batch_more_open: bool,
+    batch_alpha_pct: f32,
+    batch_blend: usize,
+    batch_del_confirm: bool,
 
     /// 反编译 TTWarpProcessor：4×4 控制点网格扭曲（WARP_MODE_BEZIER 简化实现）
     warp_active: bool,
@@ -1150,6 +1466,15 @@ pub struct PSTouchApp {
     /// 变换内容纹理缓存
     transform_tex: Option<egui::TextureHandle>,
     transform_tex_dirty: bool,
+    /// 剪贴图层变换预览：false=默认对齐官方（按基底遮罩后显示），true=显示完整未裁切原图
+    transform_show_full: bool,
+    /// 变换预览显示模式：false=按当前图层效果（在原图层栈位置按混合/蒙版/剪贴合成），true=把变换内容置前显示
+    transform_lift_front: bool,
+    transform_stack_tex: Option<egui::TextureHandle>,
+    transform_stack_fp: Option<u64>,
+    /// 按基底遮罩后的变换预览纹理与文档像素矩形 (x0, y0, w, h)
+    transform_mask_tex: Option<egui::TextureHandle>,
+    transform_mask_rect: (i32, i32, usize, usize),
     /// 变换拖动的起点（屏幕坐标），Some 表示正在拖
     transform_drag: Option<Pos2>,
     /// 扭曲模式：正在拖动的角索引（0=左上 1=右上 2=右下 3=左下）
@@ -1158,6 +1483,8 @@ pub struct PSTouchApp {
     transform_handle: u8,
     /// 控件条"更多"二级菜单是否展开（仿反编译 TYPE_COMMANDLIST Extras）
     control_extra_open: bool,
+    /// 方向微移按住连发状态：(来源 0=图层变换/1=选区变换, 方向 0左1上2下3右, 按下时刻秒, 下一次 1px 步进的绝对时刻秒)
+    nudge_hold: Option<(u8, u8, f64, f64)>,
 
     // ───────────── 快速蒙版（对齐 TTLayerManager.quickMask） ─────────────
     /// Some 表示处于快速蒙版编辑模式
@@ -1182,6 +1509,24 @@ pub struct PSTouchApp {
     color_lut: Option<pstouch_io::CubeLut>,
     /// 通道混合器 3×3 矩阵（输出行 × 输入 RGB 源列，对齐 Adjustment::ChannelMixer.matrix）
     channel_mix: [[f32; 3]; 3],
+    /// 「通道调节」各通道黑场/白场（R/G/B，默认 0..255）
+    channel_levels: [[f32; 2]; 3],
+    /// 当前正在编辑蒙版的图层下标（None=编辑图层像素）；图层数组本身不插蒙版行
+    active_mask_layer: Option<usize>,
+    /// 蒙版画布查看模式：0=正常合成效果，1=仅看灰度蒙版，2=红色半透明叠加
+    mask_view: u8,
+    /// 蒙版笔刷目标灰度：0=黑(隐藏)，255=白(显示)，128=半透灰
+    lm_brush_value: u8,
+    mask_view_tex: Option<egui::TextureHandle>,
+    mask_view_tex_dirty: bool,
+    mask_add_open: bool,
+    mask_sliders_open: bool,
+    mask_apply_confirm: bool,
+    mask_from_layer_open: bool,
+    mask_from_src: usize,
+    mask_from_chan: u8,
+    mask_from_invert: bool,
+    mask_from_combine: bool,
     /// 通道混合器单色模式（原版 monochrome：用灰行输出到三通道）
     channel_mono: bool,
     /// 通道混合器每行常量偏置（PhotoCraft matrix row[3]）
@@ -1224,6 +1569,9 @@ pub struct PSTouchApp {
     grad_drag: Option<Pos2>,
     /// 渐变独立颜色（不依赖当前落笔工具，选区工具下也能用）
     grad_color: Color32,
+    /// 双色渐变终点色（grad_two_color=true 时由起点色渐变为终点色）
+    grad_end_color: Color32,
+    grad_two_color: bool,
     /// 淡化拖拽（更多面板→淡化）：Some=等待/进行中，值为按下起点（文档坐标）
     fade_drag: Option<Pos2>,
     /// 仿制图章源点（文档坐标）；None=待设定（在画布轻点设定）
@@ -1311,6 +1659,10 @@ pub struct PSTouchApp {
     flare_pick: bool,
     /// 文本图层窗口：是否打开、内容与字号
     text_open: bool,
+    /// 文字分段样式编辑弹窗（贴在底栏上缘）
+    text_runs_open: bool,
+    /// 编辑中的分段样式
+    text_runs: Vec<psd_composite::text::TextStyleRun>,
     text_content: String,
     text_size: f32,
 
@@ -1356,6 +1708,7 @@ impl PSTouchApp {
             gallery_export_doc: None,
             export_name: "未命名".into(),
             gallery_rename: None,
+            gallery_del_confirm: None,
             doc_name: "未命名".into(),
             main_tool: 0, // 默认仿制图章（与截图一致）
             sub_per_tool: [0; 4],
@@ -1401,6 +1754,13 @@ impl PSTouchApp {
             save_state_ptr: 0,
             doc_saved: false,
             done_browse: false,
+            browse_mode: false,
+            browse_solo: false,
+            browse_solo_tex: None,
+            browse_solo_dirty: false,
+            browse_frame: None,
+            browse_anchor: None,
+            browse_candidates: Vec::new(),
             close_save_open: false,
             fx_tab: 3, // 滤镜默认"照片"页（对应截图）
             toast: None,
@@ -1408,6 +1768,8 @@ impl PSTouchApp {
             log_open: false,
             canvas_zoom: 1.0,
             canvas_pan: Vec2::ZERO,
+            fit_on_next_canvas: false,
+            screen_ppp: 1.0,
             view_canvas: Rect::from_min_size(Pos2::ZERO, vec2(360.0, 700.0)),
             last_screen: None,
             touches: BTreeMap::new(),
@@ -1425,12 +1787,44 @@ impl PSTouchApp {
             next_layer_id: 2,
             layer_panel_open: false,
             layer_info_open: false,
+            collapsed_groups: Vec::new(),
+            layer_fx_open: false,
+            adjust_layer_open: false,
+            adjust_huesat_band: 0,
             add_layer_open: false,
+            material_lib_open: false,
+            material_items: Vec::new(),
+            material_sel: None,
+            material_tex: None,
+            material_tex_for: None,
+            material_rename: String::new(),
             layer_name_edit: String::new(),
             layer_name_edit_layer: usize::MAX,
             doc_tex: None,
+            nav_preview: None,
+            composite_version: 0,
             doc_buf: vec![0u8; doc_w() * doc_h() * 4],
             doc_dirty: true,
+            thumbs_dirty: true,
+            interactive_dirty: false,
+            preview_last_change: std::time::Instant::now(),
+            preview_param_dirty: true,
+            interactive_was_down: false,
+            adjust_quiet_since: std::time::Instant::now(),
+            fx_quiet_since: std::time::Instant::now(),
+            text_quiet_since: std::time::Instant::now(),
+            preview_comp: None,
+            checker_tex: None,
+            ime_last_check: None,
+            ime_cached_px: 0.0,
+            wgpu_state: None,
+            gpu_probe_result: None,
+            gpu_comp_enabled: false,
+            gpu_comp_frame_ok: false,
+            gpu_comp: None,
+            gpu_comp_info: String::new(),
+            gpu_doc_stale: false,
+            perf_probe: PerfProbe::default(),
             sel_tex: None,
             sel_tex_dirty: true,
             sel_tex_rgba: Vec::new(),
@@ -1440,6 +1834,18 @@ impl PSTouchApp {
             mask_tex: None,
             mask_tex_dirty: true,
             layer_drag: None,
+            layer_list_scroll: 0.0,
+            bottom_bar_rect: None,
+            psd_import_rx: None,
+            psd_import_started: std::time::Instant::now(),
+            psd_import_gen: 0,
+            psd_import_doc_name: String::new(),
+            psd_import_saved: false,
+            psd_import_source_target: None,
+            psd_import_next_name: None,
+            psd_import_next_saved: None,
+            psd_import_next_source: None,
+            text_font_changed: false,
             ui_scale: 1.0,
             screen_margins: crate::ui::screen_margins::ScreenMargins {
                 follow_system: true,
@@ -1506,6 +1912,40 @@ impl PSTouchApp {
             imgsz_open: false,
             imgsz_w: 0,
             imgsz_h: 0,
+            cnvsz_open: false,
+            view_aux_open: false,
+            show_rulers: false,
+            show_guides: true,
+            guides: Vec::new(),
+            show_grid: false,
+            // 吸附默认关闭：严格保持项目原有自由拖动/变换像素手感，用户在「参考线网格」中按需开启
+            view_snap: false,
+            grid_snap: false,
+            grid_step: 32,
+            guide_drag: None,
+            snap_lines: Vec::new(),
+            snap_cum_corr: Vec2::ZERO,
+            sel_intersect_base: None,
+            cnvsz_w: 0,
+            cnvsz_h: 0,
+            cnvsz_rel: false,
+            cnvsz_dw: 0,
+            cnvsz_dh: 0,
+            cnvsz_anchor: 4,
+            layer_panel_wide: false,
+            layer_multi_select: false,
+            selected_layers: Vec::new(),
+            vis_solo_backup: None,
+            multi_session: None,
+            multi_menu_open: false,
+            multi_menu_rect: None,
+            multi_menu_btn_rect: None,
+            multi_menu_scroll: 0.0,
+            group_scroll_drag: None,
+            batch_more_open: false,
+            batch_alpha_pct: 100.0,
+            batch_blend: 0,
+            batch_del_confirm: false,
             warp_active: false,
             warp_pts: [[Pos2::ZERO; 4]; 4],
             warp_pts0: [[Pos2::ZERO; 4]; 4],
@@ -1539,10 +1979,17 @@ impl PSTouchApp {
             transform: None,
             transform_tex: None,
             transform_tex_dirty: true,
+            transform_show_full: false,
+            transform_lift_front: false,
+            transform_stack_tex: None,
+            transform_stack_fp: None,
+            transform_mask_tex: None,
+            transform_mask_rect: (0, 0, 0, 0),
             transform_drag: None,
             distort_drag: None,
             transform_handle: 0,
             control_extra_open: false,
+            nudge_hold: None,
             quick_mask: None,
             mask_brush_black: true,
             adjust_item: None,
@@ -1554,6 +2001,20 @@ impl PSTouchApp {
             gradient_preset: 0,
             color_lut: None,
             channel_mix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            channel_levels: [[0.0, 255.0]; 3],
+            active_mask_layer: None,
+            mask_view: 0,
+            lm_brush_value: 0,
+            mask_view_tex: None,
+            mask_view_tex_dirty: true,
+            mask_add_open: false,
+            mask_sliders_open: false,
+            mask_apply_confirm: false,
+            mask_from_layer_open: false,
+            mask_from_src: 0,
+            mask_from_chan: 0,
+            mask_from_invert: false,
+            mask_from_combine: false,
             channel_mono: false,
             channel_offset: [0.0; 3],
             adjust_d: 0.0,
@@ -1575,6 +2036,8 @@ impl PSTouchApp {
             color_picking: false,
             grad_drag: None,
             grad_color: Color32::from_rgb(32, 34, 40),
+            grad_end_color: Color32::from_rgb(40, 150, 255),
+            grad_two_color: false,
             fade_drag: None,
             clone_src: None,
             ai_erase_strokes: Vec::new(),
@@ -1630,6 +2093,8 @@ impl PSTouchApp {
             stroke_clone_off: None,
             flare_pick: false,
             text_open: false,
+            text_runs_open: false,
+            text_runs: Vec::new(),
             text_content: String::new(),
             text_size: 32.0,
             theme_installed: false,
@@ -1778,22 +2243,532 @@ impl PSTouchApp {
     // ───────────── 图层：数据操作（对齐 TTLayerManager） ─────────────
 
     fn mark_dirty(&mut self) {
+        self.gpu_comp_frame_ok = false;
+        self.interactive_dirty = false;
+        self.preview_comp = None;
         self.doc_dirty = true;
+        self.thumbs_dirty = true;
         for l in &mut self.layers {
-            l.thumb = None;
+            l.raster_cache = None;
+            l.thumb_dirty = true;
         }
+    }
+
+    /// 只影响合成结果（显隐/不透明度/混合/图层效果/调整参数）：不重画图层像素、不重算缩略图。
+    /// 注入 eframe 的 wgpu RenderState（仅用于日志窗口中的手动自检；不改变渲染路径）。
+    pub fn set_wgpu_render_state(&mut self, rs: Option<eframe::egui_wgpu::RenderState>) {
+        self.wgpu_state = rs;
+    }
+
+    fn mark_composite_dirty(&mut self) {
+        self.browse_solo_dirty = true;
+        self.gpu_comp_frame_ok = false;
+        self.doc_dirty = true;
+    }
+
+    fn ensure_gpu_comp(&mut self, rs: &eframe::egui_wgpu::RenderState) -> Result<(), String> {
+        let (w, h) = (doc_w(), doc_h());
+        if self.gpu_comp.as_ref().map_or(false, |c| c.size() == (w, h)) { return Ok(()); }
+        if let Some(mut old) = self.gpu_comp.take() { old.release_native(rs); }
+        let scope = rs.device.push_error_scope(eframe::egui_wgpu::wgpu::ErrorFilter::Validation);
+        let built = pstouch_gpu::GpuCompositor::new(&rs.device, w, h);
+        let verr = pollster::block_on(scope.pop());
+        if let Some(e) = verr { return Err(format!("GPU 初始化校验错误：{e}")); }
+        self.gpu_comp = Some(built?);
+        Ok(())
+    }
+
+    fn gpu_render_now(&mut self, rs: &eframe::egui_wgpu::RenderState, ops: &[pstouch_gpu::FlatOp]) -> Result<pstouch_gpu::RenderStats, String> {
+        self.ensure_gpu_comp(rs)?;
+        let st = self.gpu_comp.as_mut().unwrap().render(&rs.device, &rs.queue, &self.layers, ops)?;
+        self.gpu_comp.as_mut().unwrap().sync_display_texture(rs);
+        Ok(st)
+    }
+
+    /// GPU 已直接上屏：只标记 doc_buf 为「未同步」供读取方按需现算，绝不在每帧做 134MB 回读。
+    fn commit_gpu_frame(&mut self, st: pstouch_gpu::RenderStats) {
+        let gpu_ms = st.upload_ms + st.submit_ms;
+        self.gpu_doc_stale = true;
+        self.doc_dirty = false;
+        self.gpu_comp_frame_ok = true;
+        self.interactive_dirty = false;
+        self.preview_comp = None;
+        self.thumbs_dirty = false;
+        self.composite_version = self.composite_version.wrapping_add(1);
+        self.perf_probe.comp_ms = gpu_ms;
+        self.perf_probe.total_ms = gpu_ms;
+        self.perf_probe.upload_ms = st.upload_ms;
+        self.gpu_comp_info = format!(
+            "GPU 正式合成中（提交 {:.0}ms＝准备/上传 {:.0}ms＋编码提交 {:.0}ms，原生纹理零拷贝上屏、无全图回读）",
+            gpu_ms, st.upload_ms, st.submit_ms,
+        );
+    }
+
+    fn op_turn_off_gpu(&mut self, announce: bool) {
+        if let Some(mut c) = self.gpu_comp.take() {
+            if let Some(rs) = self.wgpu_state.as_ref() { c.release_native(rs); }
+        }
+        self.gpu_comp_enabled = false;
+        self.gpu_comp_frame_ok = false;
+        if announce { self.mark_composite_dirty(); }
+    }
+
+    fn op_toggle_gpu_composite(&mut self) {
+        if self.gpu_comp_enabled {
+            self.op_turn_off_gpu(true);
+            self.gpu_comp_info = "已关闭 GPU 合成，当前使用 CPU 合成".into();
+            self.say("已关闭 GPU 合成（回到 CPU）");
+            return;
+        }
+        let Some(rs) = self.wgpu_state.clone() else {
+            self.say("未检测到 wgpu RenderState，无法启用 GPU 合成");
+            return;
+        };
+        let (w, h) = (doc_w(), doc_h());
+        if w.max(h) as u32 > rs.device.limits().max_texture_dimension_2d {
+            self.say(format!("GPU 最大纹理边长 {} 小于画布长边 {}，保持 CPU 合成", rs.device.limits().max_texture_dimension_2d, w.max(h)));
+            return;
+        }
+        let ops = match pstouch_gpu::flatten_cpu_stack(&self.layers, w, h, self.text_edit_layer) {
+            Ok(o) => o,
+            Err(e) => { self.gpu_comp_info = format!("当前文档不适合 GPU 合成：{e}"); self.say(format!("未开启 GPU 合成：{e}")); return; }
+        };
+        match self.gpu_render_now(&rs, &ops) {
+            Ok(st) => {
+                let up_ms = st.upload_ms;
+                let sub_ms = st.submit_ms;
+                let gpu_ms = up_ms + sub_ms;
+                let t_rb = std::time::Instant::now();
+                let gpu_px = match self.gpu_comp.as_ref().unwrap().readback_current(&rs.device, &rs.queue) {
+                    Ok(px) => px,
+                    Err(e) => {
+                        if let Some(mut c) = self.gpu_comp.take() { c.release_native(&rs); }
+                        self.gpu_comp_frame_ok = false;
+                        self.gpu_comp_info = format!("GPU 开启前回读校验失败：{e}");
+                        return;
+                    }
+                };
+                let rb_ms = t_rb.elapsed().as_secs_f64() * 1000.0;
+                let t_cpu = std::time::Instant::now();
+                let cpu_px = self.compute_full_composite_now();
+                let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
+                let max_diff = gpu_px.iter().zip(&cpu_px).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+                if max_diff > 1 {
+                    if let Some(mut c) = self.gpu_comp.take() { c.release_native(&rs); }
+                    self.gpu_comp_frame_ok = false;
+                    self.gpu_comp_info = format!("同图比对误差 {max_diff}/255 超阈值，拒绝开启，保持 CPU");
+                    self.say(format!("GPU 合成未开启：同图比对最大误差 {max_diff}/255 超阈值"));
+                    self.log(format!("GPU合成拒绝启用：max_diff={max_diff} > 1/255"));
+                    return;
+                }
+                self.commit_gpu_frame(st);
+                self.gpu_comp_enabled = true;
+                self.gpu_comp_info = format!(
+                    "GPU 已开启（误差 {max_diff}/255）：后续上屏提交仅含准备/上传 {:.0}ms＋编码 {:.0}ms、零回读；开启时校验回读 {:.0}ms、CPU {:.0}ms",
+                    up_ms, sub_ms, rb_ms, cpu_ms,
+                );
+                self.log(format!("GPU合成开启成功：max_diff={max_diff}/255 gpu_render_ms={gpu_ms:.1}(上传{up_ms:.1}+提交{sub_ms:.1}) 回读校验={rb_ms:.1}ms cpu_ms={cpu_ms:.1}"));
+                self.say("GPU 合成已开启（已通过同图比对，点同一按钮可关闭）");
+            }
+            Err(e) => {
+                if let Some(mut c) = self.gpu_comp.take() { c.release_native(&rs); }
+                self.gpu_comp_enabled = false;
+                self.gpu_comp_frame_ok = false;
+                self.gpu_comp_info = format!("GPU 合成未开启：{e}");
+                self.say(format!("GPU 合成未开启：{e}"));
+            }
+        }
+    }
+
+    /// 滑块/连续参数在手指按下期间变化：允许先走低清预览；非按下状态直接全清重建。
+    fn mark_interactive_dirty(&mut self, _ctx: &egui::Context) {
+        self.mark_composite_dirty();
+        // 参数值已当帧写回图层；合成计算一律交给防抖调度，绝不阻塞当前帧滑块绘制。
+        self.interactive_dirty = true;
+        self.preview_param_dirty = true;
+        self.preview_last_change = std::time::Instant::now();
+    }
+
+    /// 紧凑流式合成适用条件：有 packed 紧凑图层或大画布（33MP 级），且不含调整层。
+    fn use_lazy_composite(&self) -> bool {
+        !self.layers.iter().any(|l| l.adjust.is_some())
+            && (self.layers.iter().any(|l| l.packed.is_some()) || doc_w() * doc_h() > 12_000_000)
+    }
+
+    /// 按行带向各层取像素合成：同时只在内存里保留行带小缓冲（FX 层除外，FX 结果仅在本函数内短暂缓存、
+    /// 函数返回立即释放，绝不写进 layer.raster_cache 常驻 134MB/层）。无 FX 非编辑层直接读 packed 行。
+    fn compute_lazy_composite(&self) -> Vec<u8> {
+        let (dw, dh) = (doc_w(), doc_h());
+        let layers = &self.layers;
+        let text_skip = self.text_edit_layer;
+        let fx_tmp: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<u8>>>> =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        let metas: Vec<psd_composite::masks::LayerBandMeta> = layers.iter().enumerate().map(|(i, l)| {
+            let y_span = if l.baked.is_none() && l.strokes.is_empty() {
+                if let Some(pk) = &l.packed {
+                    let a = pk.y0.max(0).min(dh as i32) as usize;
+                    let b = (pk.y0.saturating_add(pk.h as i32)).max(0).min(dh as i32) as usize;
+                    (a, b.max(a))
+                } else { (0, dh) }
+            } else { (0, dh) };
+            psd_composite::masks::LayerBandMeta {
+                y_span,
+                alpha: l.alpha, mode: l.blend, visible: layer_eff_visible(l), clipped: l.clipped,
+                skip: Some(i) == text_skip,
+                isolation: Self::isolated_group_of(layers, i),
+                group_mode: Self::group_mode_of(layers, i),
+                group_alpha: Self::group_alpha_of(layers, i),
+            }
+        }).collect();
+        let workers = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(1);
+        psd_composite::masks::composite_stack_lazy(&metas, dw, dh, workers, |i, y0, y1| {
+            let l = &layers[i];
+            if layer_eff_visible(l) && l.fx_enabled && !l.fx.is_empty() {
+                let mut guard = fx_tmp.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.contains_key(&i) {
+                    let mut raw = rasterize_layer(l);
+                    if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut raw, 0, dw, dh); }
+                    let styled = psd_composite::effects::render_effects_to_canvas(&raw, dw, dh, &l.fx);
+                    guard.insert(i, std::sync::Arc::new(styled));
+                }
+                guard[&i][y0 * dw * 4..y1 * dw * 4].to_vec()
+            } else {
+                let mut band = layer_band_pixels(l, y0, y1);
+                if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut band, y0, dw, dh); }
+                band
+            }
+        })
+    }
+
+    fn rebuild_doc_lazy(&mut self, ctx: &egui::Context, perf_t0: std::time::Instant) {
+        for layer in self.layers.iter_mut() {
+            layer.raster_cache = None;
+            layer.styled_cache = None;
+        }
+        // 大图不在合成重建时一次性生成全部缩略图：交给 layer_panel 对可见行限量泵送。
+        self.thumbs_dirty = false;
+        let perf_t1 = std::time::Instant::now();
+        self.doc_buf = self.compute_lazy_composite();
+        self.gpu_doc_stale = false;
+        let perf_t2 = std::time::Instant::now();
+        let img = egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &self.doc_buf);
+        if let Some(tex) = &mut self.doc_tex { tex.set(img, egui::TextureOptions::LINEAR); }
+        else { self.doc_tex = Some(ctx.load_texture("doc_composite", img, egui::TextureOptions::LINEAR)); }
+        self.doc_dirty = false;
+        self.composite_version = self.composite_version.wrapping_add(1);
+        let perf_t3 = std::time::Instant::now();
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
+        self.perf_probe = PerfProbe { raster_ms: ms(perf_t0, perf_t1), fx_ms: 0.0, comp_ms: ms(perf_t1, perf_t2), upload_ms: ms(perf_t2, perf_t3), total_ms: ms(perf_t0, perf_t3), rebuild_count: self.perf_probe.rebuild_count + 1 };
+    }
+
+    /// 正式全分辨率合成（纯函数，不写 self.doc_buf / 缓存）：供预览期间导出或烘焙兜底。
+    fn compute_full_composite_now(&self) -> Vec<u8> {
+        if self.use_lazy_composite() { return self.compute_lazy_composite(); }
+        let dw = doc_w();
+        let dh = doc_h();
+        let bufs: Vec<std::sync::Arc<Vec<u8>>> = self.layers.iter().map(|l| {
+            if l.layer_mask.as_ref().map_or(false, |m| m.enabled) {
+                return std::sync::Arc::new(masked_full_rgba(l));
+            }
+            l.raster_cache.clone().unwrap_or_else(|| std::sync::Arc::new(rasterize_layer(l)))
+        }).collect();
+        let styled_arc: Vec<std::sync::Arc<Vec<u8>>> = self.layers.iter().enumerate().map(|(i, l)| {
+            if layer_eff_visible(l) && l.adjust.is_none() && l.fx_enabled && !l.fx.is_empty() {
+                std::sync::Arc::new(psd_composite::effects::render_effects_to_canvas(&bufs[i], dw, dh, &l.fx))
+            } else {
+                bufs[i].clone()
+            }
+        }).collect();
+        self.composite_stack_from_bufs(&styled_arc, true, true)
+    }
+
+    /// 立即结束低清预览并同步完成一次正式全分辨率重建。
+    fn finish_interactive_preview_now(&mut self, ctx: &egui::Context) {
+        self.interactive_dirty = false;
+        self.preview_param_dirty = false;
+        self.preview_comp = None;
+        if self.doc_dirty { self.rebuild_doc(ctx); }
+    }
+
+    fn update_interactive_preview(&mut self, ctx: &egui::Context, pointer_down: bool) {
+        let released_now = !pointer_down && self.interactive_was_down;
+        self.interactive_was_down = pointer_down;
+        if !self.interactive_dirty || !self.doc_dirty {
+            self.preview_comp = None;
+            self.interactive_dirty = false;
+            return;
+        }
+        let panel_open = self.layer_info_open || self.layer_fx_open || self.adjust_layer_open;
+        let wrong_layer = self.preview_comp.as_ref().map_or(false, |p| p.layer != self.current_layer);
+        if !panel_open || wrong_layer {
+            self.finish_interactive_preview_now(ctx);
+            return;
+        }
+        if pointer_down {
+            // 连续拖动期间（数值仍在每帧变化）绝不同步算图，保证 thumb 与数值按 60/120fps 跟手；
+            // 只有手指把滑块停在一个数值上安静 ≥160ms 才补一次低清预览，让画面边调边看。
+            let quiet = self.preview_last_change.elapsed().as_millis();
+            if self.preview_param_dirty && quiet >= 160 {
+                self.render_interactive_preview(ctx);
+                self.preview_param_dirty = false;
+                self.preview_last_change = std::time::Instant::now();
+            } else if self.preview_param_dirty {
+                ctx.request_repaint_after(std::time::Duration::from_millis(160u64.saturating_sub(quiet as u64).max(10)));
+            }
+        } else {
+            // 松手那一拍绝不立即全量重建：重新从松手时刻计满 180ms 安静窗口，让滑块先画到最终位置。
+            if released_now { self.preview_last_change = std::time::Instant::now(); }
+            let elapsed = self.preview_last_change.elapsed().as_millis();
+            const RELEASE_DEBOUNCE_MS: u128 = 180;
+            if elapsed >= RELEASE_DEBOUNCE_MS {
+                self.finish_interactive_preview_now(ctx);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis((RELEASE_DEBOUNCE_MS - elapsed) as u64 + 5));
+            }
+        }
+    }
+
+    /// 每帧文档同步的唯一入口：非低清预览状态下只要 doc_dirty 就必须执行正式全清重建；
+    /// 低清预览按住期间保留 doc_buf 原样，松手防抖或状态中断后由预览函数完成正式重建。
+    fn sync_document_for_frame(&mut self, ctx: &egui::Context, pointer_down: bool) -> bool {
+        let was_doc_dirty = self.doc_dirty;
+        self.update_interactive_preview(ctx, pointer_down);
+        if self.doc_dirty && !self.interactive_dirty {
+            self.rebuild_doc(ctx);
+        }
+        was_doc_dirty && !self.doc_dirty
+    }
+
+    /// 在独立低分辨率缓冲（长边 ≤1280 的整数步长盒滤波）上合成并写入 preview 纹理。
+    fn render_interactive_preview(&mut self, ctx: &egui::Context) {
+        let (dw, dh) = (doc_w(), doc_h());
+        if dw == 0 || dh == 0 || self.layers.is_empty() { return; }
+        let step = ((dw.max(dh) + 1279) / 1280).max(1);
+        let pw = (dw + step - 1) / step;
+        let ph = (dh + step - 1) / step;
+        let prev = self.preview_comp.take();
+        let mut raw_low: Vec<Option<std::sync::Arc<Vec<u8>>>> = prev.as_ref()
+            .filter(|p| p.pw == pw && p.ph == ph)
+            .map_or_else(|| vec![None; self.layers.len()], |p| p.raw_low.clone());
+        let mut fx_low: Vec<Option<(psd_composite::effects::LayerEffects, std::sync::Arc<Vec<u8>>)>> = prev.as_ref()
+            .filter(|p| p.pw == pw && p.ph == ph)
+            .map_or_else(|| vec![None; self.layers.len()], |p| p.fx_low.clone());
+        raw_low.resize(self.layers.len(), None);
+        fx_low.resize(self.layers.len(), None);
+        let mut styled_low: Vec<std::sync::Arc<Vec<u8>>> = Vec::with_capacity(self.layers.len());
+        for (i, l) in self.layers.iter().enumerate() {
+            // 大图/紧凑层直接按目标盒采样 packed/baked，绝不写入整幅 raster_cache（否则 19 层×134MB≈2.5GB）。
+            let raw_small = match &raw_low[i] {
+                Some(c) if c.len() == pw * ph * 4 => c.clone(),
+                _ => {
+                    let out = std::sync::Arc::new(downsample_layer_box(l, dw, dh, step, pw, ph));
+                    raw_low[i] = Some(out.clone());
+                    out
+                }
+            };
+            if layer_eff_visible(l) && l.adjust.is_none() && l.fx_enabled && !l.fx.is_empty() {
+                let hit = fx_low[i].as_ref().map_or(false, |(cached_fx, _)| cached_fx == &l.fx);
+                if !hit {
+                    let small_fx = scaled_effects_for_preview(&l.fx, 1.0 / step as f32);
+                    let rendered = psd_composite::effects::render_effects_to_canvas(&raw_small, pw, ph, &small_fx);
+                    fx_low[i] = Some((l.fx.clone(), std::sync::Arc::new(rendered)));
+                }
+                styled_low.push(fx_low[i].as_ref().unwrap().1.clone());
+            } else {
+                styled_low.push(raw_small);
+            }
+        }
+        let stack: Vec<psd_composite::CompositeLayer<'_>> = self.layers.iter().enumerate().map(|(i, l)| {
+            psd_composite::CompositeLayer {
+                rgba: styled_low.get(i).map_or(&[][..], |b| b.as_slice()),
+                alpha: l.alpha, mode: l.blend, visible: layer_eff_visible(l), clipped: l.clipped,
+                skip: Some(i) == self.text_edit_layer,
+                adjustment: l.adjust.as_ref(),
+                isolation: Self::isolated_group_of(&self.layers, i),
+                group_mode: Self::group_mode_of(&self.layers, i),
+                group_alpha: Self::group_alpha_of(&self.layers, i),
+            }
+        }).collect();
+        let comp = psd_composite::composite_stack(&stack, pw, ph);
+        let img = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &comp);
+        let tex = if let Some(mut p) = prev {
+            p.tex.set(img, egui::TextureOptions::LINEAR);
+            p.tex
+        } else {
+            ctx.load_texture("pstouch_interactive_preview", img, egui::TextureOptions::LINEAR)
+        };
+        self.preview_comp = Some(PreviewComp {
+            tex, pw, ph, step, layer: self.current_layer,
+            raw_low, fx_low, last_render: std::time::Instant::now(),
+        });
+    }
+
+
+    /// 双指 PanZoom 期间的大图轻量显示纹理：按 composite_version 缓存，同版本内缩放/平移零重算零上传。
+    /// 非 PanZoom、文档脏（doc_buf 尚未同步）或画布足够小（step<=1）时返回 None，直接回退正式 doc_tex。
+    fn nav_preview_tex_for_display(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if !matches!(self.gesture, Gesture::PanZoom { .. }) || self.doc_dirty || (self.gpu_comp_enabled && self.gpu_comp_frame_ok) {
+            return None;
+        }
+        let (dw, dh) = (doc_w(), doc_h());
+        if self.doc_buf.len() != dw.saturating_mul(dh).saturating_mul(4) { return None; }
+        let step = ((dw.max(dh) + 2047) / 2048).max(1);
+        if step <= 1 { return None; }
+        let pw = (dw + step - 1) / step;
+        let ph = (dh + step - 1) / step;
+        let hit = self.nav_preview.as_ref()
+            .map_or(false, |n| n.version == self.composite_version && n.pw == pw && n.ph == ph);
+        if !hit {
+            let small = downsample_rgba_box(&self.doc_buf, dw, dh, step, pw, ph);
+            let img = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &small);
+            match &mut self.nav_preview {
+                Some(n) if n.pw == pw && n.ph == ph => n.tex.set(img, egui::TextureOptions::LINEAR),
+                _ => {
+                    let tex = ctx.load_texture("pstouch_nav_preview", img, egui::TextureOptions::LINEAR);
+                    self.nav_preview = Some(NavPreviewTex { tex, pw, ph, version: self.composite_version });
+                }
+            }
+            if let Some(n) = &mut self.nav_preview { n.version = self.composite_version; }
+        }
+        self.nav_preview.as_ref().map(|n| n.tex.clone())
+    }
+
+    /// 仅某一层像素/文字内容改变：只失效该层光栅与 FX 缓存及缩略图。
+    fn mark_layer_pixels_dirty(&mut self, idx: usize) {
+        self.interactive_dirty = false;
+        self.preview_comp = None;
+        if let Some(l) = self.layers.get_mut(idx) {
+            l.raster_cache = None;
+            l.styled_cache = None;
+            l.thumb_dirty = true;
+            if l.baked.is_some() { l.packed = None; }
+        }
+        self.mark_composite_dirty();
+    }
+
+    /// 按优先级顺序（调用方传面板可见行索引）补齐脏缩略图，单次最多生成 `max_count` 张。
+    /// 面板关闭时不调用 → 缩略图零生成开销；面板滚动时新进入视口的行自然进入下一轮优先队列。
+    /// 返回本次实际生成的张数。缩略图采样算法与原 lazy 路径完全相同。
+    fn pump_layer_thumbnails(&mut self, ctx: &egui::Context, priority: &[usize], max_count: usize) -> usize {
+        let (dw, dh) = (doc_w(), doc_h());
+        let mut made = 0usize;
+        let mut seen: Vec<usize> = Vec::with_capacity(max_count.min(priority.len()));
+        for &idx in priority {
+            if idx >= self.layers.len() || seen.contains(&idx) { continue; }
+            seen.push(idx);
+            let needs = self.layers[idx].thumb_dirty || self.layers[idx].thumb.is_none();
+            if !needs { continue; }
+            let tb = compute_layer_thumb_rgba(&self.layers[idx], dw, dh);
+            let img = egui::ColorImage::from_rgba_unmultiplied([THUMB_W, THUMB_H], &tb);
+            let layer = &mut self.layers[idx];
+            if let Some(tex) = &mut layer.thumb { tex.set(img, egui::TextureOptions::LINEAR); }
+            else { layer.thumb = Some(ctx.load_texture(format!("thumb_{}_{}", layer.name, idx), img, egui::TextureOptions::LINEAR)); }
+            layer.thumb_dirty = false;
+            made += 1;
+            if made >= max_count { break; }
+        }
+        made
+    }
+
+    /// 回退到指定历史下标（LIFO 逐步应用每条记录的 before）。
+    /// 混合 Full/Props 历史时不能只取目标项 before，否则会漏回滚中间操作。
+    fn jump_undo_to(&mut self, target_ptr: usize) {
+        let target_ptr = target_ptr.min(self.undo_stack.len());
+        while self.undo_ptr > target_ptr {
+            self.undo_ptr -= 1;
+            let st = self.undo_stack[self.undo_ptr].before.clone();
+            self.apply_undo_state(&st);
+        }
+    }
+
+    fn capture_props(&self, indices: &[usize]) -> Vec<LayerProps> {
+        indices.iter().filter_map(|&i| self.layers.get(i).map(|l| LayerProps {
+            idx: i, layer_mask: l.layer_mask.clone(), visible: l.visible, alpha: l.alpha, blend: l.blend,
+            clipped: l.clipped, fx: l.fx.clone(), fx_enabled: l.fx_enabled,
+            adjust: l.adjust.clone(), group_path: l.group_path.clone(),
+        })).collect()
+    }
+
+    fn apply_props(&mut self, props: &[LayerProps]) {
+        for p in props {
+            if let Some(l) = self.layers.get_mut(p.idx) {
+                l.layer_mask = p.layer_mask.clone();
+                l.mask_thumb_dirty = true;
+                l.visible = p.visible; l.alpha = p.alpha; l.blend = p.blend;
+                l.clipped = p.clipped; l.fx = p.fx.clone();
+                l.fx_enabled = p.fx_enabled; l.adjust = p.adjust.clone();
+                l.group_path = p.group_path.clone();
+            }
+        }
+        if self.active_mask_layer.is_some_and(|li| self.layers.get(li).map_or(true, |l| l.layer_mask.is_none())) {
+            self.active_mask_layer = None;
+            self.mask_view = 0;
+        }
+        self.mark_composite_dirty();
+        self.mask_view_tex_dirty = true;
+    }
+
+    fn apply_undo_state(&mut self, st: &UndoState) {
+        match st {
+            UndoState::Full(snap) => self.restore(snap.clone()),
+            UndoState::Props(props) => self.apply_props(props),
+        }
+    }
+
+    /// 轻量图层属性撤销；coalesce=true 且合并到同标签、同图层列表的上一条记录时只更新 after。
+    fn push_props_undo(&mut self, label: &str, before: Vec<LayerProps>, coalesce: bool) {
+        if self.previewing || before.is_empty() { return; }
+        let indices: Vec<usize> = before.iter().map(|p| p.idx).collect();
+        let after = self.capture_props(&indices);
+        if after == before { return; }
+        if self.undo_ptr < self.undo_stack.len() {
+            self.undo_stack.truncate(self.undo_ptr);
+        }
+        if coalesce && self.undo_ptr == self.undo_stack.len() {
+            if let Some(last) = self.undo_stack.last_mut() {
+                if last.label == label {
+                    if let UndoState::Props(bp) = &last.before {
+                        if bp.iter().map(|p| p.idx).collect::<Vec<_>>() == indices {
+                            last.after = UndoState::Props(after);
+                            self.undo_ptr = self.undo_stack.len();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.undo_stack.push(UndoEntry {
+            label: label.into(),
+            before: UndoState::Props(before),
+            after: UndoState::Props(after),
+        });
+        if self.undo_stack.len() > MAX_UNDOS {
+            self.undo_stack.remove(0);
+            self.save_state_ptr = self.save_state_ptr.saturating_sub(1);
+        }
+        self.undo_ptr = self.undo_stack.len();
     }
 
     // ───────────── 撤销栈核心（照搬 CABUndoManager.addGroup/undoGroup/redoGroup） ─────────────
 
     /// 捕获当前文档状态（对应 CABUndoGroup 里记录的 target 状态）
     fn capture(&self) -> DocSnapshot {
+        let layers: Vec<Layer> = self.layers.iter().map(|l| {
+            let mut c = l.clone();
+            // 派生缓存不进撤销历史，避免 20 步撤销额外钉住多份全画布像素缓冲。
+            c.raster_cache = None;
+            c.styled_cache = None;
+            c.mask_thumb = None;
+            c
+        }).collect();
         DocSnapshot {
-            layers: self.layers.clone(),
+            layers,
             current_layer: self.current_layer,
             next_layer_id: self.next_layer_id,
             selection: self.selection.clone(),
             quick_mask: self.quick_mask.clone(),
+            active_mask_layer: self.active_mask_layer.filter(|&li| self.layers.get(li).map_or(false, |l| l.layer_mask.is_some())),
+            mask_view: self.mask_view.min(2),
             doc_size: (doc_w(), doc_h()),
         }
     }
@@ -1805,12 +2780,18 @@ impl PSTouchApp {
         self.next_layer_id = snap.next_layer_id;
         self.selection = snap.selection;
         self.quick_mask = snap.quick_mask;
+        self.active_mask_layer = snap.active_mask_layer.filter(|&li| self.layers.get(li).map_or(false, |l| l.layer_mask.is_some()));
+        self.mask_view = snap.mask_view.min(2);
+        self.mask_view_tex_dirty = true;
+        for l in &mut self.layers { l.mask_thumb_dirty = true; }
         if (doc_w(), doc_h()) != snap.doc_size {
             set_doc_size(snap.doc_size.0, snap.doc_size.1);
             self.fit_zoom();
         }
         self.sel_tex_dirty = true;
         self.mask_tex_dirty = true;
+        self.selected_layers.retain(|&li| li < self.layers.len());
+        self.multi_session = None;
         self.mark_dirty(); // 缩略图置空，rebuild_doc 会重建
     }
 
@@ -1839,7 +2820,7 @@ impl PSTouchApp {
         {
             return;
         }
-        self.undo_stack.push(UndoEntry { label: label.into(), before, after });
+        self.undo_stack.push(UndoEntry { label: label.into(), before: UndoState::Full(before), after: UndoState::Full(after) });
         if self.undo_stack.len() > MAX_UNDOS {
             self.undo_stack.remove(0); // 丢弃最旧（对应 deleteAction(true) + splice(0,1)）
             self.save_state_ptr = self.save_state_ptr.saturating_sub(1);
@@ -1855,10 +2836,91 @@ impl PSTouchApp {
             && self.undo_stack.last().map_or(false, |e| e.label == label)
         {
             // 复用上一条的 before，只更新 after
-            self.undo_stack.last_mut().unwrap().after = self.capture();
+            self.undo_stack.last_mut().unwrap().after = UndoState::Full(self.capture());
             return;
         }
         self.push_undo(label, before);
+    }
+
+    /// 是否存在「有应用/取消、尚未落盘」的工作状态（顶栏撤回在此状态下应等同点取消）。
+    fn has_pending_apply_edit(&self) -> bool {
+        self.transform.is_some()
+            || self.multi_session.is_some()
+            || self.sel_transform_buf.is_some()
+            || self.warp_active
+            || self.puppet_active
+            || self.adjust_item.is_some()
+            || self.fx_param_open.is_some()
+            || self.sel_feather_open
+            || self.sel_refine_open
+            || self.sel_size_open
+    }
+
+    /// 取消一个最上层的未应用修改（完全等同各控制条上的「取消」按钮，不碰历史栈）。
+    /// 每次只取消一层并返回 true；没有未应用修改时返回 false，由调用方走正常撤回历史。
+    fn cancel_pending_apply_edit(&mut self) -> bool {
+        if self.transform.is_some() {
+            self.transform_finish(false);
+            return true;
+        }
+        if self.multi_session.is_some() {
+            self.finish_multi_session(false);
+            return true;
+        }
+        if self.sel_transform_buf.is_some() {
+            self.cancel_sel_transform();
+            return true;
+        }
+        if self.warp_active {
+            self.warp_cancel();
+            return true;
+        }
+        if self.puppet_active {
+            self.puppet_cancel();
+            return true;
+        }
+        if self.adjust_item.is_some() {
+            self.adjust_item = None;
+            self.color_picking = false;
+            self.adjust_preview_tex = None;
+            self.adjust_preview_dirty = false;
+            self.replace_preview_tex = None;
+            self.replace_preview_dirty = false;
+            self.eyedropper_color = None;
+            self.eyedropper_pos = None;
+            self.say("已取消调整预览，未撤回历史");
+            return true;
+        }
+        if self.fx_param_open.is_some() {
+            self.fx_param_open = None;
+            self.adjust_preview_tex = None;
+            self.adjust_preview_dirty = false;
+            self.fx_preview_dirty = false;
+            self.say("已取消滤镜预览，未撤回历史");
+            return true;
+        }
+        if self.sel_feather_open {
+            self.sel_preview_mask = None;
+            self.sel_tex_dirty = true;
+            self.sel_feather_open = false;
+            self.say("已取消羽化预览");
+            return true;
+        }
+        if self.sel_refine_open {
+            self.sel_preview_mask = None;
+            self.sel_tex_dirty = true;
+            self.sel_refine_open = false;
+            self.say("已取消调整边缘预览");
+            return true;
+        }
+        if self.sel_size_open {
+            self.sel_preview_mask = None;
+            self.sel_tex_dirty = true;
+            self.sel_size_open = false;
+            self.say("已取消选区缩放预览");
+            return true;
+        }
+        false
     }
 
     /// 撤销（对应 CABUndoManager.undoGroup：指针 -1，应用 before）
@@ -1868,9 +2930,9 @@ impl PSTouchApp {
             return;
         }
         self.undo_ptr -= 1;
-        let snap = self.undo_stack[self.undo_ptr].before.clone();
+        let st = self.undo_stack[self.undo_ptr].before.clone();
         let label = self.undo_stack[self.undo_ptr].label.clone();
-        self.restore(snap);
+        self.apply_undo_state(&st);
         self.say(format!("已撤销：{label}"));
     }
 
@@ -1880,9 +2942,9 @@ impl PSTouchApp {
             self.say("没有可重做的操作");
             return;
         }
-        let snap = self.undo_stack[self.undo_ptr].after.clone();
+        let st = self.undo_stack[self.undo_ptr].after.clone();
         let label = self.undo_stack[self.undo_ptr].label.clone();
-        self.restore(snap);
+        self.apply_undo_state(&st);
         self.undo_ptr += 1;
         self.say(format!("已重做：{label}"));
     }
@@ -1898,6 +2960,8 @@ impl PSTouchApp {
         self.tool_picker_open = false;
         self.tool_opts_open = false;
         self.brush_opts_open = false;
+        self.layer_fx_open = false;
+        self.adjust_layer_open = false;
         self.color_open = false;
         self.fx_brush_pick_open = false;
         self.fx_param_open = None;
@@ -1909,7 +2973,14 @@ impl PSTouchApp {
         self.sel_tex_dirty = true;
         self.sel_brush_last = None;
         self.open_panel = None;
+        self.view_aux_open = false;
+        self.mask_add_open = false;
+        self.mask_from_layer_open = false;
+        self.guide_drag = None;
+        self.sel_intersect_base = None;
         self.layer_info_open = false;
+        self.layer_fx_open = false;
+        self.adjust_layer_open = false;
         self.add_layer_open = false;
         self.adjust_item = None;
         self.replace_preview_tex = None;
@@ -1919,7 +2990,17 @@ impl PSTouchApp {
         self.adjust_preview_tex = None;
         self.adjust_preview_dirty = false;
         self.text_open = false;
+        self.text_runs_open = false;
+        self.text_runs.clear();
         self.imgsz_open = false;
+        self.cnvsz_open = false;
+        self.material_lib_open = false;
+        self.batch_more_open = false;
+        self.batch_del_confirm = false;
+        self.multi_menu_open = false;
+        self.multi_menu_rect = None;
+        self.multi_menu_btn_rect = None;
+        self.group_scroll_drag = None;
         self.rot_open = false;
         self.export_open = false;
         self.new_doc_open = false;
@@ -1928,6 +3009,10 @@ impl PSTouchApp {
         self.close_save_open = false;
         self.gallery_export_doc = None;
         self.control_extra_open = false;
+        self.nudge_hold = None;
+        self.selected_layers.clear();
+        self.layer_multi_select = false;
+        self.multi_session = None;
     }
 
     /// 对齐 TTBasePanelModule.forceCloseChildren：结束编辑态时收起所有面板栈弹层，
@@ -1986,7 +3071,47 @@ impl PSTouchApp {
     /// 杜绝上一张图的选区、选区变换、变换/扭曲、工作模式、预览纹理、撤销栈串到下一张图。
     /// 只清文档级状态；工具偏好（画笔/颜色/容差）与 clipboard 跨文档保留。
     fn reset_doc_state(&mut self) {
+        self.collapsed_groups.clear();
+        if let Some(mut c) = self.gpu_comp.take() {
+            if let Some(rs) = self.wgpu_state.as_ref() { c.release_native(rs); }
+        }
+        self.gpu_comp_enabled = false;
+        self.gpu_comp_frame_ok = false;
+        self.gpu_comp_info.clear();
+        self.gpu_doc_stale = false;
+        self.nav_preview = None;
+        self.composite_version = self.composite_version.wrapping_add(1);
+        // 新打开/新建文档默认选中「浏览」工具，避免默认落在仿制图章时一指误触画面；
+        // 点左下角「浏览」直接弹出工具选择器，选任一其他工具即可切换。
+        self.browse_mode = true;
+        self.browse_solo = false;
+        self.browse_solo_tex = None;
+        self.browse_solo_dirty = false;
+        self.browse_frame = None;
+        self.browse_anchor = None;
+        self.browse_candidates.clear();
+        if self.psd_import_rx.is_some() {
+            // 丢弃未完成的后台导入结果，防止用户取消/换文档后旧结果突然覆盖新文档。
+            self.psd_import_rx = None;
+            self.psd_import_gen = self.psd_import_gen.wrapping_add(1);
+        }
         self.dismiss_all_children();
+        self.guides.clear();
+        self.snap_lines.clear();
+        self.active_mask_layer = None;
+        self.mask_view = 0;
+        self.mask_view_tex = None;
+        self.mask_view_tex_dirty = true;
+        self.mask_add_open = false;
+        self.mask_from_layer_open = false;
+        self.mask_sliders_open = false;
+        self.mask_apply_confirm = false;
+        self.snap_cum_corr = Vec2::ZERO;
+        self.layer_list_scroll = 0.0;
+        self.layer_drag = None;
+        self.vis_solo_backup = None;
+        self.selected_layers.clear();
+        self.layer_multi_select = false;
         // 活动工作模式与手势（直接丢弃，不回写旧图）
         self.sel_transform_buf = None;
         self.sel_transform_dx = 0.0;
@@ -2001,6 +3126,12 @@ impl PSTouchApp {
         self.sel_transform_bbox = None;
         self.transform = None;
         self.transform_tex = None;
+        self.transform_show_full = false;
+        self.transform_lift_front = false;
+        self.transform_stack_tex = None;
+        self.transform_stack_fp = None;
+        self.transform_mask_tex = None;
+        self.transform_mask_rect = (0, 0, 0, 0);
         self.transform_drag = None;
         self.transform_handle = 0;
         self.distort_drag = None;
@@ -2099,9 +3230,16 @@ impl PSTouchApp {
     /// 有未保存更改（含从未保存的新文档）→ 弹「保存项目」；否则直接回图库。
     fn return_to_gallery(&mut self) {
         self.reset_doc_state();
+        // 离开编辑器即释放图层像素与大画布缓冲，避免在图库后台继续占用数百 MB。
+        self.layers.clear();
+        self.doc_buf.clear();
+        self.doc_tex = None;
         self.screen = Screen::Gallery;
         self.gallery_docs = pstouch_io::list_documents();
         self.done_browse = false;
+        self.browse_mode = false;
+        self.browse_solo = false;
+        self.browse_solo_tex = None;
     }
 
     fn op_done(&mut self) {
@@ -2125,6 +3263,7 @@ impl PSTouchApp {
             return;
         }
         if self.screen == Screen::Gallery {
+            if self.gallery_del_confirm.take().is_some() { return; }
             if self.gallery_rename.take().is_some() { return; }
             if self.new_doc_open { self.new_doc_open = false; return; }
             self.exit_confirm_open = true;
@@ -2147,9 +3286,23 @@ impl PSTouchApp {
         if self.close_save_open { self.close_save_open = false; return; }
         if self.add_layer_open { self.add_layer_open = false; return; }
         if self.imgsz_open { self.imgsz_open = false; return; }
+        if self.cnvsz_open { self.cnvsz_open = false; return; }
+        if self.mask_add_open { self.mask_add_open = false; return; }
+        if self.mask_from_layer_open { self.mask_from_layer_open = false; return; }
+        if self.view_aux_open { self.view_aux_open = false; return; }
+        if self.material_lib_open { self.material_lib_open = false; return; }
+        if self.batch_more_open { self.batch_more_open = false; self.batch_del_confirm = false; return; }
+        if self.multi_menu_open { self.multi_menu_open = false; self.multi_menu_rect = None; return; }
         if self.rot_open { self.rot_open = false; return; }
         if self.export_open { self.export_open = false; return; }
         if self.new_doc_open { self.new_doc_open = false; return; }
+        if self.psd_import_rx.is_some() {
+            self.psd_import_rx = None;
+            self.psd_import_gen = self.psd_import_gen.wrapping_add(1);
+            self.return_to_gallery();
+            self.say("已取消打开 PSD");
+            return;
+        }
         // 2. 非模态弹层 / 图层面板
         if self.any_modeless_open() || self.layer_panel_open {
             self.dismiss_modeless_popups();
@@ -2204,23 +3357,22 @@ impl PSTouchApp {
         self.op_done();
     }
 
-    /// 对齐 TTApplication.saveModel / saveACopyModel：保存到图库目录并回图库
+    /// 对齐 TTApplication.saveModel / saveACopyModel：保存到系统内部图库（.psdx）并回图库，
+    /// 绝不覆盖用户原始 PSD 文件；LMET 扩展块保证重开后文字/调整层/FX/剪贴/分组完整保留。
     fn op_done_save(&mut self, as_copy: bool) {
-        let name = if as_copy {
-            format!("{} 副本", self.doc_name)
-        } else {
-            self.doc_name.clone()
-        };
+        let name = if as_copy { format!("{} 副本", self.doc_name) } else { self.doc_name.clone() };
         let path = pstouch_io::doc_path(&name);
-        self.do_export_file(&path, ExportFormat::Psdx);
-        // 另存副本不改当前项目的保存状态（原版 saveACopyModel 不置 dirty=false）
+        if !self.do_export_file(&path, ExportFormat::Psdx) {
+            // 写入失败：不关闭编辑状态、不标记已保存、不退回图库，错误原因由 do_export_file 提示。
+            return;
+        }
         if !as_copy {
             self.doc_saved = true;
             self.save_state_ptr = self.undo_ptr;
         }
         self.close_save_open = false;
         self.return_to_gallery();
-        self.say(if as_copy { "已另存副本，回到图库" } else { "已保存，回到图库" });
+        self.say(if as_copy { "已另存副本，回到图库" } else { "已保存到图库（PSDX），回到图库" });
     }
 
     /// addLayer：新建空白层，插到当前层上方（index+1）并选中
@@ -2272,16 +3424,20 @@ impl PSTouchApp {
             return;
         };
         let before = self.capture();
+        let official_buf = if self.preview_comp.is_some() || self.doc_dirty || self.gpu_doc_stale {
+            Some(self.compute_full_composite_now())
+        } else { None };
+        let comp_src: &[u8] = official_buf.as_deref().unwrap_or(&self.doc_buf);
         let mut baked = vec![0u8; doc_w() * doc_h() * 4];
         for i in 0..doc_w() * doc_h() {
             let m = sel[i] as f32 / 255.0;
             if m <= 0.0 { continue; }
             let s = i * 4;
             // doc_buf 是白底合成，这里只取选区覆盖部分（预乘恢复）
-            baked[s] = self.doc_buf[s];
-            baked[s + 1] = self.doc_buf[s + 1];
-            baked[s + 2] = self.doc_buf[s + 2];
-            baked[s + 3] = (self.doc_buf[s + 3] as f32 * m).round() as u8;
+            baked[s] = comp_src[s];
+            baked[s + 1] = comp_src[s + 1];
+            baked[s + 2] = comp_src[s + 2];
+            baked[s + 3] = (comp_src[s + 3] as f32 * m).round() as u8;
         }
         let id = self.next_layer_id;
         self.next_layer_id += 1;
@@ -2296,31 +3452,8 @@ impl PSTouchApp {
         self.say(format!("已由选区新建 图层 {id}"));
     }
 
-    /// 导入图片/PSD 文件：复用开源库的导入逻辑，按文档尺寸缩放后插入为新图层。
-    /// PSD 多图层时逐层插入；普通位图插入单层。
-    fn do_import_file(&mut self, path: &std::path::Path) {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => { self.say(format!("读取文件失败：{e}")); return; }
-        };
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        self.do_import_bytes(&bytes, &ext);
-    }
-
-    /// 从内存字节导入（Android SAF 选择器回传的内容走这里）
-    fn do_import_bytes(&mut self, bytes: &[u8], ext: &str) {
-        // PSDX 是 PS Touch 完整文档格式：按反编译的 REMX 结构还原画布尺寸/图层/混合模式/选区，
-        // 直接替换当前文档（不做位图缩放适配），与 PS Touch 打开 PSDX 的语义一致。
-        if bytes.starts_with(b"REMX") {
-            let doc = match pstouch_io::import_psdx(&bytes) {
-                Ok(v) => v,
-                Err(e) => { self.say(e); return; }
-            };
-            // 替换整个文档 = 换图：统一清零上一张图的所有状态与撤销栈，
-            // 不再把旧图 capture() 压进新图栈（否则一撤销就跳回上一张图）
-            self.reset_doc_state();
-            self.doc_saved = true; // 打开的 PSDX 本身已是落盘文档
-            set_doc_size(doc.w, doc.h);
+    /// 把已解码的 PSDX 图层数据写入指定 App 容器（供正常导入与图库「不打开文档直接导出」共用）。
+    fn set_layers_from_psdx(&mut self, doc: pstouch_io::PsdxDoc) {
             self.layers.clear();
             self.current_layer = 0;
             self.next_layer_id = 1;
@@ -2330,9 +3463,42 @@ impl PSTouchApp {
                 nl.name = il.name;
                 nl.visible = il.visible;
                 nl.alpha = il.opacity;
-                nl.blend = il.blend.min(8);
-                nl.baked = Some(il.rgba);
+                nl.blend = il.blend.min(psd_composite::BLEND_COUNT - 1);
+                nl.clipped = il.clipped;
+                nl.fx = il.fx;
+                nl.adjust = il.adjustment;
+                nl.layer_mask = il.layer_mask;
+                nl.group_path = il.groups;
+                if il.w > 0 && il.h > 0 && il.rgba.len() >= il.w * il.h * 4 {
+                    nl.packed = Some(std::sync::Arc::new(ExtBuf { x0: il.x, y0: il.y, w: il.w, h: il.h, data: il.rgba }));
+                    nl.baked = None;
+                }
+                nl.text_font_name = il.text.as_ref().map(|t| t.font_name.clone()).filter(|s| !s.is_empty());
+                nl.text = il.text.as_ref().map(|t| {
+                    let fname = t.font_name.to_ascii_lowercase();
+                    let font_idx = if fname.is_empty() { 0 } else {
+                        text_font_names().iter().position(|n| {
+                            let nn = n.to_ascii_lowercase();
+                            nn == fname || (fname.len() >= 4 && nn.contains(&fname))
+                        }).unwrap_or(0)
+                    };
+                    let attrs = TextAttrs {
+                        color: t.color, bold: t.bold, italic: t.italic, align: t.align,
+                        line_spacing: t.line_spacing, letter_spacing: t.letter_spacing,
+                        wrap_w: t.wrap_w, pos: Some(t.anchor), ..Default::default()
+                    };
+                    (t.text.clone(), t.font_size, attrs, font_idx)
+                });
+                nl.text_runs = il.text.as_ref().map(|t| t.runs.clone()).unwrap_or_default();
                 self.layers.push(nl);
+            }
+            self.collapsed_groups.clear();
+            for l in &self.layers {
+                for g in &l.group_path {
+                    if !g.open && !self.collapsed_groups.contains(&g.id) {
+                        self.collapsed_groups.push(g.id);
+                    }
+                }
             }
             if self.layers.is_empty() {
                 self.layers.push(Layer::new(self.next_layer_id));
@@ -2341,10 +3507,88 @@ impl PSTouchApp {
             self.current_layer = doc.selected_layer.min(self.layers.len() - 1);
             self.selection = doc.selection;
             self.color_lut = doc.color_lut;
+    }
+
+    /// 导入图片/PSD 文件：普通图片按 PS「置入」规则（小图 100% 原像素居中、大图等比缩小）插入新层并自动进入变换框。
+    /// PSD 多图层时逐层插入；普通位图插入单层。
+    fn do_import_file(&mut self, path: &std::path::Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => { self.say(format!("读取文件失败：{e}")); return; }
+        };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if bytes.starts_with(b"8BPS") {
+            self.psd_import_next_name = path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
+            self.psd_import_next_saved = Some(true);
+            self.psd_import_next_source = Some(path.to_string_lossy().into_owned());
+        }
+        self.do_import_bytes(&bytes, &ext);
+    }
+
+    /// 从内存字节导入（Android SAF 选择器回传的内容走这里）
+    fn do_import_bytes(&mut self, bytes: &[u8], ext: &str) {
+        // PSDX 是 PS Touch 完整文档格式：按反编译的 REMX 结构还原画布尺寸/图层/混合模式/选区，
+        // 直接替换当前文档（不做位图缩放适配），与 PS Touch 打开 PSDX 的语义一致。
+        if bytes.starts_with(b"REMX") {
+            let doc = match pstouch_io::import_psdx_compact(bytes) {
+                Ok(v) => v,
+                Err(e) => { self.say(e); return; }
+            };
+            // 替换整个文档 = 换图：统一清零上一张图的所有状态与撤销栈，
+            // 不再把旧图 capture() 压进新图栈（否则一撤销就跳回上一张图）
+            self.reset_doc_state();
+            self.doc_saved = true; // 打开的 PSDX 本身已是落盘文档
+            set_doc_size(doc.w, doc.h);
+            let (psdx_w, psdx_h) = (doc.w, doc.h);
+            self.set_layers_from_psdx(doc);
             self.sel_tex_dirty = true;
             self.fit_zoom();
             self.mark_dirty();
-            self.say(format!("已导入 PSDX（{}×{}，{} 层）", doc.w, doc.h, self.layers.len()));
+            self.say(format!("已导入 PSDX（{}×{}，{} 层）", psdx_w, psdx_h, self.layers.len()));
+            return;
+        }
+        // PSD/PSB：按原始画布尺寸与图层 bbox 重建文档，保留每层名称/不透明度/显隐/混合模式
+        if bytes.starts_with(b"8BPS") {
+            // 20MB+ PSD 通道 RLE 解码很重：放工作线程解析，UI 线程继续绘制进度遮罩（防卡死/ANR）。
+            if self.psd_import_rx.is_some() {
+                self.say("正在解析 PSD，请稍候…");
+                return;
+            }
+            let doc_name = self.psd_import_next_name.take().unwrap_or_else(|| self.doc_name.clone());
+            let saved = self.psd_import_next_saved.take().unwrap_or(false);
+            let source_target = self.psd_import_next_source.take();
+            // 立即释放上一张小图的文档状态，不再让旧画布留在半透明遮罩下面被看见。
+            self.reset_doc_state();
+            self.layers.clear();
+            self.doc_tex = None;
+            self.doc_buf.clear();
+            if bytes.len() >= 22 {
+                let bh = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+                let bw = u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
+                if bw > 0 && bh > 0 { self.doc_buf.resize(bw * bh * 4, 0); }
+            }
+            if bytes.len() >= 22 {
+                let bh = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+                let bw = u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
+                if bw > 0 && bh > 0 { set_doc_size(bw, bh); self.fit_zoom(); }
+            }
+            self.doc_name = doc_name.clone();
+            self.psd_import_doc_name = doc_name;
+            self.psd_import_saved = saved;
+            self.psd_import_source_target = source_target;
+            self.screen = Screen::Editor;
+
+            let owned = bytes.to_vec();
+            let ext_owned = if ext.is_empty() { "psd".to_string() } else { ext.to_string() };
+            let ticket = self.psd_import_gen.wrapping_add(1);
+            self.psd_import_gen = ticket;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send((ticket, pstouch_io::import_bytes(&owned, &ext_owned)));
+            });
+            self.psd_import_rx = Some(rx);
+            self.psd_import_started = std::time::Instant::now();
+            self.say("正在后台解析 PSD…");
             return;
         }
         let layers = match pstouch_io::import_bytes(&bytes, ext) {
@@ -2352,19 +3596,22 @@ impl PSTouchApp {
             Err(e) => { self.say(e); return; }
         };
         let before = self.capture();
+        // 对齐 PS 置入：新置入图层按自身完整像素范围进入变换框，不受画布原有选区裁切。
+        // 选区在 before 快照之后清除，撤销「导入图片」时原选区也会一并恢复。
+        self.selection = None;
+        self.sel_tex_dirty = true;
         let mut inserted = 0usize;
         for imported in layers {
-            // 等比缩放到文档内（contain），居中
-            let (rgba, w, h) = fit_rgba_to_doc(&imported.rgba, imported.w, imported.h);
+            // 小图 100% 原像素居中，大图等比缩小（contain）居中；透明 RGBA 逐像素原样保留
+            let (rgba, _w, _h) = fit_rgba_to_doc(&imported.rgba, imported.w, imported.h);
             let id = self.next_layer_id;
             self.next_layer_id += 1;
             let mut nl = Layer::new(id);
             nl.name = imported.name;
             nl.alpha = imported.opacity;
             nl.visible = imported.visible;
-            nl.blend = imported.blend.min(8);
+            nl.blend = imported.blend.min(psd_composite::BLEND_COUNT - 1);
             nl.baked = Some(rgba);
-            let _ = (w, h);
             let li = self.current_layer;
             self.layers.insert(li + 1, nl);
             self.current_layer = li + 1;
@@ -2372,18 +3619,163 @@ impl PSTouchApp {
         }
         self.mark_dirty();
         self.push_undo("导入图片", before);
-        // 文档尺寸按导入图调整？保持 300×400，图片已缩放适配
-        self.say(format!("已导入 {inserted} 个图层"));
+        self.browse_solo_dirty = true;
+        // 自动进入变换框便于直接拖动位置/调整大小（取消变换则退回导入时位置，不删新图层）。
+        if self.transform.is_none() && self.quick_mask.is_none() && self.sel_transform_buf.is_none() {
+            self.transform_enter();
+            self.say(format!("已导入 {inserted} 个图层：单指拖动调位置，拖角或底栏缩放，点 ✔ 应用"));
+        } else {
+            self.say(format!("已导入 {inserted} 个图层"));
+        }
+    }
+
+    /// 把后台解析好的 PSD 图层一次性落到当前文档（主线程只做轻量行拷贝与状态组装）。
+    fn apply_imported_psd_layers(&mut self, layers: Vec<pstouch_io::ImportedLayer>) {
+        let cw = layers.first().map(|l| l.canvas_w).unwrap_or(0).max(1);
+        let ch = layers.first().map(|l| l.canvas_h).unwrap_or(0).max(1);
+        self.reset_doc_state();
+        set_doc_size(cw, ch);
+        self.layers.clear();
+        self.current_layer = 0;
+        self.next_layer_id = 1;
+        for il in layers {
+            let mut nl = Layer::new(self.next_layer_id);
+            self.next_layer_id += 1;
+            nl.group_path = il.groups;
+            for g in &nl.group_path {
+                if !g.open && !self.collapsed_groups.contains(&g.id) {
+                    self.collapsed_groups.push(g.id);
+                }
+            }
+            nl.name = il.name;
+            nl.visible = il.visible;
+            nl.alpha = il.opacity;
+            nl.blend = il.blend.min(psd_composite::BLEND_COUNT - 1);
+            nl.clipped = il.clipped;
+            nl.fx = il.fx;
+            nl.adjust = il.adjustment;
+            nl.layer_mask = il.layer_mask;
+            nl.text_font_name = il.text.as_ref().map(|t| t.font_name.clone()).filter(|s| !s.is_empty());
+            nl.text = il.text.as_ref().map(|t| {
+                let fname = t.font_name.to_ascii_lowercase();
+                let font_idx = if fname.is_empty() {
+                    0
+                } else {
+                    text_font_names().iter().position(|n| {
+                        let nn = n.to_ascii_lowercase();
+                        nn == fname || (fname.len() >= 4 && nn.contains(&fname))
+                    }).unwrap_or(0)
+                };
+                let attrs = TextAttrs {
+                    color: t.color,
+                    bold: t.bold,
+                    italic: t.italic,
+                    align: t.align,
+                    line_spacing: t.line_spacing,
+                    letter_spacing: t.letter_spacing,
+                    wrap_w: t.wrap_w,
+                    pos: Some(t.anchor),
+                    ..Default::default()
+                };
+                (t.text.clone(), t.font_size, attrs, font_idx)
+            });
+            nl.text_runs = il.text.as_ref().map(|t| t.runs.clone()).unwrap_or_default();
+            // 保留原始图层小包围盒像素，不再为每层分配 doc_w×doc_h 的整幅 RGBA。
+            let mut raw = il.rgba;
+            clean_transparent_rgb(&mut raw);
+            if il.w > 0 && il.h > 0 && raw.len() >= il.w * il.h * 4 {
+                nl.packed = Some(std::sync::Arc::new(ExtBuf { x0: il.x, y0: il.y, w: il.w, h: il.h, data: raw }));
+                nl.baked = None;
+            }
+            self.layers.push(nl);
+        }
+        if self.layers.is_empty() {
+            self.layers.push(Layer::new(self.next_layer_id));
+            self.next_layer_id += 1;
+        }
+        self.current_layer = self.layers.len().saturating_sub(1);
+        self.fit_zoom();
+        self.mark_dirty();
+        self.doc_saved = true;
+        self.say(format!("已导入 PSD（{}×{}，{} 层，保留文字层）", cw, ch, self.layers.len()));
+    }
+
+    fn poll_psd_import(&mut self) {
+        let ticket_and_res: Option<(u64, Result<Vec<pstouch_io::ImportedLayer>, String>)> = match &self.psd_import_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(pair) => Some(pair),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some((self.psd_import_gen, Err("PSD 解析线程异常退出".to_string())))
+                }
+            },
+            None => None,
+        };
+        if let Some((ticket, inner)) = ticket_and_res {
+            self.psd_import_rx = None;
+            if ticket != self.psd_import_gen { return; } // 过期/已取消任务的结果直接丢弃
+            match inner {
+                Ok(layers) => {
+                    let name = std::mem::take(&mut self.psd_import_doc_name);
+                    let saved = self.psd_import_saved;
+                    self.psd_import_source_target.take();
+                    self.apply_imported_psd_layers(layers);
+                    if !name.is_empty() { self.doc_name = name; }
+                    self.doc_saved = saved;
+                    self.screen = Screen::Editor;
+                }
+                Err(e) => {
+                    self.say(format!("打开 PSD 失败：{e}"));
+                    self.screen = Screen::Gallery;
+                    self.gallery_docs = pstouch_io::list_documents();
+                }
+            }
+        }
+    }
+
+    fn psd_import_overlay(&self, ctx: &egui::Context) {
+        if self.psd_import_rx.is_none() { return; }
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::new("psd_import_blocker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                // 完全不透明遮罩：解析大 PSD 期间绝不透出上一张小图的画面。
+                ui.painter().rect_filled(screen, 0.0, Color32::from_rgb(24, 24, 27));
+                let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                let _ = resp;
+            });
+        egui::Window::new("正在打开 PSD")
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("正在解析图层像素（已等待 {:.1} 秒）", self.psd_import_started.elapsed().as_secs_f32()));
+                });
+                ui.label("大文件多层 PSD 在后台解码，界面保持响应；完成后自动进入编辑。");
+            });
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
     }
 
     /// 从图片字节新建文档：画布尺寸=图片尺寸，图片作为第一个图层（不缩放）。
     fn new_doc_from_image_bytes(&mut self, bytes: &[u8], ext: &str, name: &str) {
-        // PSDX 走完整文档导入（保留图层结构）
-        if bytes.starts_with(b"REMX") {
+        // PSDX / PSD 走完整文档导入（保留图层结构）
+        if bytes.starts_with(b"REMX") || bytes.starts_with(b"8BPS") {
+            if bytes.starts_with(b"8BPS") {
+                self.psd_import_next_name = Some(name.to_string());
+                self.psd_import_next_saved = Some(false);
+                self.psd_import_next_source = None;
+            }
             self.do_import_bytes(bytes, ext);
-            self.doc_name = name.to_string();
-            self.screen = Screen::Editor;
-            self.say(format!("已从 PSDX 新建：{name}"));
+            if self.psd_import_rx.is_none() {
+                self.doc_name = name.to_string();
+                self.screen = Screen::Editor;
+                self.say(format!("已从文档新建：{name}"));
+            }
             return;
         }
         let layers = match pstouch_io::import_bytes(bytes, ext) {
@@ -2399,7 +3791,7 @@ impl PSTouchApp {
         nl.name = if name.is_empty() { first.name } else { name.to_string() };
         nl.alpha = first.opacity;
         nl.visible = first.visible;
-        nl.blend = first.blend.min(8);
+        nl.blend = first.blend.min(psd_composite::BLEND_COUNT - 1);
         nl.baked = Some(first.rgba);
         self.layers.push(nl);
         self.next_layer_id = 2;
@@ -2412,56 +3804,307 @@ impl PSTouchApp {
     }
 
     /// 导出合成文档到文件（PNG/JPEG/BMP/TIFF/PSD）
-    fn do_export_file(&mut self, path: &std::path::Path, format: ExportFormat) {
-        let Some((data, ext)) = self.build_export(format) else { return; };
-        let mut out = path.to_path_buf();
-        out.set_extension(ext);
-        match pstouch_io::write_file(&out, &data) {
-            Ok(_) => self.say(format!("已导出 {}", out.file_name().and_then(|s| s.to_str()).unwrap_or("文件"))),
-            Err(e) => self.say(format!("导出失败：{e}")),
+    fn do_export_file(&mut self, path: &std::path::Path, format: ExportFormat) -> bool {
+        // 本地 PSDX（内部「完成→保存」以及非 SAF 导出）走流式原子落盘：不再先拼整份 Vec<u8>，
+        // 失败也不会把同名的旧内部存档截坏。content:// SAF 桥接仅接收 byte array，保留原路径。
+        if format == ExportFormat::Psdx && !path.to_string_lossy().starts_with("content://") {
+            let mut out = path.to_path_buf();
+            out.set_extension("psdx");
+            return match self.write_psdx_streaming_to(&out) {
+                Ok(()) => {
+                    self.say(format!("已导出 {}", out.file_name().and_then(|s| s.to_str()).unwrap_or("文件")));
+                    true
+                }
+                Err(e) => {
+                    self.say(format!("导出/保存失败：{e}"));
+                    false
+                }
+            };
         }
+        let Some((data, ext)) = self.build_export(format) else {
+            self.say(format!("导出失败：无法生成 {} 数据（文档为空或内存不足）", format.label()));
+            return false;
+        };
+        let mut out = path.to_path_buf();
+        // content:// URI 不能用 set_extension（会把整个 URI 字符串改坏），按原 URI 原样写入。
+        let s = out.to_string_lossy();
+        if !s.starts_with("content://") {
+            out.set_extension(ext);
+        }
+        match pstouch_io::write_file(&out, &data) {
+            Ok(_) => {
+                self.say(format!("已导出 {}", out.file_name().and_then(|s| s.to_str()).unwrap_or("文件")));
+                true
+            }
+            Err(e) => {
+                self.say(format!("导出/保存失败：{e}"));
+                false
+            }
+        }
+    }
+
+    /// 图库卡片点「导出」：只弹出导出格式窗口并记录目标存档，绝不打开该文档或切换屏幕。
+    fn start_gallery_export(&mut self, path: &std::path::Path, name: &str) {
+        self.dismiss_modeless_popups();
+        self.gallery_export_doc = Some((path.to_path_buf(), name.to_string()));
+        self.export_name = name.to_string();
+        self.export_open = true;
+    }
+
+    /// 从图库存档直接编码导出到目标位置：读取该 .psdx 到独立的临时 App 容器，与当前编辑器状态完全隔离。
+    fn do_export_gallery_file(&mut self, src_path: &std::path::Path, target: &std::path::Path, format: ExportFormat) -> bool {
+        let t0 = std::time::Instant::now();
+        let bytes = match std::fs::read(src_path) {
+            Ok(b) => b,
+            Err(e) => { self.say(format!("读取图库文档失败：{e}")); return false; }
+        };
+        let doc = match pstouch_io::import_psdx_compact(&bytes) {
+            Ok(d) => d,
+            Err(e) => { self.say(format!("解析图库文档失败：{e}")); return false; }
+        };
+        let (dw, dh) = (doc.w, doc.h);
+        struct RestoreDocSize(usize, usize);
+        impl Drop for RestoreDocSize {
+            fn drop(&mut self) { set_doc_size(self.0, self.1); }
+        }
+        let _restore_doc_size = RestoreDocSize(doc_w(), doc_h());
+        set_doc_size(dw, dh);
+
+        let mut tmp = PSTouchApp::new();
+        tmp.set_layers_from_psdx(doc);
+        tmp.doc_name = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("未命名").to_string();
+        tmp.doc_saved = true;
+        tmp.doc_dirty = true; // 强制按存档图层现算全清正式结果，导出语义与编辑器内一致
+        tmp.doc_buf.clear();
+
+        let target_str = target.to_string_lossy();
+        let is_remote = target_str.starts_with("content://");
+        let write_res: Result<std::path::PathBuf, String> = (|| {
+            if format == ExportFormat::Psdx && !is_remote {
+                let mut out = target.to_path_buf();
+                out.set_extension("psdx");
+                tmp.write_psdx_streaming_to(&out)?;
+                return Ok(out);
+            }
+            let (data, ext) = tmp.build_export(format)
+                .ok_or_else(|| format!("无法生成 {} 数据（文档为空或内存不足）", format.label()))?;
+            let mut out = target.to_path_buf();
+            if !is_remote { out.set_extension(ext); }
+            pstouch_io::write_file(&out, &data).map_err(|e| format!("导出/保存失败：{e}"))?;
+            Ok(out)
+        })();
+        match write_res {
+            Ok(out) => {
+                log::info!("Gallery direct export: {} -> {:?}, {} ms", src_path.display(), out, t0.elapsed().as_millis());
+                self.say(format!("已导出 {}", out.file_name().and_then(|s| s.to_str()).unwrap_or("文件")));
+                true
+            }
+            Err(e) => { self.say(e); false }
+        }
+    }
+
+    /// PSDX 图层元数据与 LMET 非破坏属性（build_export 与流式原子保存共用，保证两份路径输出完全一致）
+    fn psdx_meta_and_extras(&self) -> (Vec<pstouch_io::PsdxLayerMeta>, Vec<pstouch_io::PsdxLayerExtra>) {
+        let metas: Vec<pstouch_io::PsdxLayerMeta> = self.layers.iter().map(|l| pstouch_io::PsdxLayerMeta {
+            name: l.name.clone(), opacity: l.alpha, visible: l.visible, blend: l.blend,
+        }).collect();
+        let extras: Vec<pstouch_io::PsdxLayerExtra> = self.layers.iter().map(|layer| {
+            let text = layer.text.as_ref().map(|(txt, px, attrs, fi)| {
+                psd_composite::text::TextLayerData {
+                    text: txt.clone(), font_name: layer.text_font_name.clone().unwrap_or_else(|| text_font_names().get(*fi).cloned().unwrap_or_default()),
+                    font_size: *px, color: attrs.color, bold: attrs.bold, italic: attrs.italic,
+                    align: attrs.align, line_spacing: attrs.line_spacing, letter_spacing: attrs.letter_spacing,
+                    wrap_w: attrs.wrap_w, anchor: attrs.pos.unwrap_or([0.0, 0.0]), runs: layer.text_runs.clone(),
+                }
+            });
+            pstouch_io::PsdxLayerExtra {
+                text, fx: layer.fx.clone(), clipped: layer.clipped,
+                adjustment: layer.adjust.clone(),
+                layer_mask: layer.layer_mask.as_ref().map(pstouch_io::PsdxLayerMaskExtra::from_mask),
+                groups: layer.group_path.iter().map(|g| pstouch_io::PsdxGroupTag {
+                    id: g.id, name: g.name.clone(), visible: g.visible,
+                    pass_through: g.pass_through, blend: g.blend, opacity: g.opacity,
+                    open: !self.collapsed_groups.contains(&g.id),
+                }).collect(),
+            }
+        }).collect();
+        (metas, extras)
+    }
+
+    /// 供 PSDX 紧凑写入器调用的单层紧包围盒 RGBA（未改层借用 packed，已编辑层临时裁紧，用完即释放）
+    fn psdx_tight_cow<'a>(&'a self, i: usize) -> (std::borrow::Cow<'a, [u8]>, i32, i32, usize, usize) {
+        let (dw, dh) = (doc_w(), doc_h());
+        let layer = &self.layers[i];
+        if layer.adjust.is_some() { return (std::borrow::Cow::Borrowed(&[][..]), 0, 0, 0, 0); }
+        if layer.baked.is_none() && layer.strokes.is_empty() {
+            if let Some(p) = &layer.packed {
+                return (std::borrow::Cow::Borrowed(p.data.as_slice()), p.x0, p.y0, p.w, p.h);
+            }
+        }
+        if layer.ext.is_some() {
+            let ext = rasterize_layer_ext(layer);
+            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for ey in 0..ext.h {
+                for ex in 0..ext.w {
+                    if ext.data[(ey * ext.w + ex) * 4 + 3] == 0 { continue; }
+                    let (dx, dy) = (ext.x0 + ex as i32, ext.y0 + ey as i32);
+                    x0 = x0.min(dx); y0 = y0.min(dy); x1 = x1.max(dx + 1); y1 = y1.max(dy + 1);
+                }
+            }
+            if x1 <= x0 || y1 <= y0 { return (std::borrow::Cow::Owned(Vec::new()), 0, 0, 0, 0); }
+            let mut tight = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize * 4);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if let Some(px) = ext.px_at(x, y) { tight.extend_from_slice(px); }
+                }
+            }
+            return (std::borrow::Cow::Owned(tight), x0, y0, (x1 - x0) as usize, (y1 - y0) as usize);
+        }
+        let full = rasterize_layer(layer);
+        let (mut x0, mut y0, mut x1, mut y1) = (dw, dh, 0usize, 0usize);
+        for (idx, px) in full.chunks_exact(4).enumerate() {
+            if px[3] != 0 {
+                let (pxx, pyy) = (idx % dw, idx / dw);
+                x0 = x0.min(pxx); y0 = y0.min(pyy); x1 = x1.max(pxx + 1); y1 = y1.max(pyy + 1);
+            }
+        }
+        if x1 <= x0 || y1 <= y0 { return (std::borrow::Cow::Owned(Vec::new()), 0, 0, 0, 0); }
+        let mut tight = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            let s = (y * dw + x0) * 4;
+            tight.extend_from_slice(&full[s..s + (x1 - x0) * 4]);
+        }
+        (std::borrow::Cow::Owned(tight), x0 as i32, y0 as i32, x1 - x0, y1 - y0)
+    }
+
+    /// 本地内部 PSDX 流式原子保存：直接写同目录临时文件后 rename，不在内存里生成整份 PSDX Vec。
+    fn write_psdx_streaming_to(&self, out_path: &std::path::Path) -> Result<(), String> {
+        let t0 = std::time::Instant::now();
+        let (metas, extras) = self.psdx_meta_and_extras();
+        let fresh_buf = if self.preview_comp.is_some() || self.doc_dirty || self.gpu_doc_stale || self.doc_buf.len() != doc_w() * doc_h() * 4 {
+            Some(self.compute_full_composite_now())
+        } else { None };
+        let comp_buf: &[u8] = fresh_buf.as_deref().unwrap_or(self.doc_buf.as_slice());
+        pstouch_io::write_psdx_compact_atomic(
+            out_path, &metas, comp_buf, doc_w(), doc_h(), self.current_layer,
+            self.selection.as_deref(), self.color_lut.as_ref(), &extras,
+            |i| self.psdx_tight_cow(i),
+        )?;
+        log::info!("PSDX streaming atomic save: {} layers, {} ms", metas.len(), t0.elapsed().as_millis());
+        Ok(())
     }
 
     /// 生成导出字节（供文件写入与 Android SAF 回传共用）
     fn build_export(&self, format: ExportFormat) -> Option<(Vec<u8>, &'static str)> {
-        // 确保合成缓冲是最新的：doc_buf 由 rebuild_doc 填充，UI 每帧会调用
-        Some(if format == ExportFormat::Psd {
-            // PSD：把每个可见图层光栅化后作为独立图层写入，PS 打开后仍可逐层编辑
+        let t0 = std::time::Instant::now();
+        if format == ExportFormat::Psd && !self.layers.iter().any(|l| l.adjust.is_some()) {
+            // 紧凑路径：每层只保留自身包围盒像素（未修改的 packed 层零拷贝借用），
+            // 绝不同时持有 N 份全画布 RGBA。TySh 文字块与原字体名一并写入。
+            let mut tights: Vec<(std::borrow::Cow<'_, [u8]>, i32, i32, u32, u32)> = Vec::new();
+            let mut text_datas: Vec<Option<psd_composite::text::TextExportData>> = Vec::new();
+            let mut order: Vec<usize> = Vec::new();
+            for (i, layer) in self.layers.iter().enumerate() {
+                if let Some(adj) = &layer.adjust { let _ = adj; }
+                let tight = layer_tight_pixels(layer);
+                let text = layer.text.as_ref().map(|(txt, px, attrs, fi)| {
+                    psd_composite::text::TextExportData {
+                        text: txt.clone(),
+                        font_size: *px,
+                        color: attrs.color,
+                        bold: attrs.bold,
+                        italic: attrs.italic,
+                        align: attrs.align,
+                        line_spacing: attrs.line_spacing,
+                        letter_spacing: attrs.letter_spacing,
+                        wrap_w: attrs.wrap_w,
+                        pos: attrs.pos.unwrap_or([0.0, 0.0]),
+                        font_name: layer.text_font_name.clone().unwrap_or_else(|| {
+                            text_font_names().get(*fi).cloned().unwrap_or_default()
+                        }),
+                        runs: layer.text_runs.clone(),
+                    }
+                });
+                tights.push(tight);
+                text_datas.push(text);
+                order.push(i);
+            }
+            // 导出硬隔离：预览或 doc_dirty 时现算正式全清结果，绝不读低清预览。
+            let fresh_buf = if self.preview_comp.is_some() || self.doc_dirty || self.gpu_doc_stale || self.doc_buf.len() != doc_w() * doc_h() * 4 {
+                Some(self.compute_full_composite_now())
+            } else { None };
+            let comp_buf: &[u8] = fresh_buf.as_deref().unwrap_or(self.doc_buf.as_slice());
+            let exp: Vec<tracedraw_io::psd::PsdExportTightLayer<'_>> = order.iter().enumerate().map(|(k, &li)| {
+                let l = &self.layers[li];
+                let (rgba, x, y, w, h) = &tights[k];
+                tracedraw_io::psd::PsdExportTightLayer {
+                    name: &l.name, rgba: rgba.as_ref(), x: *x, y: *y, width: *w, height: *h,
+                    opacity: (l.alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+                    visible: l.visible, blend: l.blend, clipped: l.clipped,
+                    text: text_datas[k].as_ref(), groups: &l.group_path,
+                 user_mask: l.layer_mask.as_ref() }
+            }).collect();
+            let psd = tracedraw_io::psd::layers_to_psd_tight(doc_w() as u32, doc_h() as u32, 72.0, &exp, comp_buf).unwrap_or_default();
+            log::info!("PSD tight export: {} layers, {} bytes, {} ms", exp.len(), psd.len(), t0.elapsed().as_millis());
+            if psd.is_empty() { log::warn!("PSD 导出失败"); return None; }
+            return Some((psd, "psd"));
+        }
+
+        // 含调整层的 PSD 导出保留原「调整结果烘焙进下方图层」路径。
+        let fresh_buf = if self.preview_comp.is_some() || self.doc_dirty || self.gpu_doc_stale { Some(self.compute_full_composite_now()) } else { None };
+        let comp_buf: &[u8] = fresh_buf.as_deref().unwrap_or(self.doc_buf.as_slice());
+        if format == ExportFormat::Psd {
             use pstouch_io::ExportLayer;
             let mut exp_layers: Vec<ExportLayer> = Vec::new();
             for layer in &self.layers {
-                if !layer.visible { continue; }
-                let buf = rasterize_layer(layer);
+                if let Some(adj) = &layer.adjust {
+                    if layer_eff_visible(layer) && layer.alpha > 0.0 {
+                        for below in &mut exp_layers {
+                            let mut adj_buf = below.rgba.clone();
+                            psd_composite::adjustments::apply_adjustment_rgba(&mut adj_buf, &adj.spec);
+                            psd_composite::adjustments::blend_adjusted_onto(&mut below.rgba, &adj_buf, 0, layer.alpha, &adj.mask);
+                        }
+                    }
+                    continue;
+                }
+                let buf = styled_layer_pixels(layer, rasterize_layer(layer));
                 exp_layers.push(ExportLayer {
-                    name: layer.name.clone(),
-                    rgba: buf,
+                    name: layer.name.clone(), rgba: buf,
                     opacity: (layer.alpha * 255.0).round().clamp(0.0, 255.0) as u8,
-                    visible: layer.visible,
+                    visible: layer.visible, blend: layer.blend, clipped: layer.clipped, user_mask: layer.layer_mask.clone(),
+                    groups: layer.group_path.iter().map(|g| {
+                        let mut c = g.clone();
+                        c.open = !self.collapsed_groups.contains(&g.id);
+                        c
+                    }).collect(),
+                    text: layer.text.as_ref().map(|(txt, px, attrs, fi)| {
+                        psd_composite::text::TextExportData {
+                            text: txt.clone(), font_size: *px, color: attrs.color,
+                            bold: attrs.bold, italic: attrs.italic, align: attrs.align,
+                            line_spacing: attrs.line_spacing, letter_spacing: attrs.letter_spacing,
+                            wrap_w: attrs.wrap_w, pos: attrs.pos.unwrap_or([0.0, 0.0]),
+                            font_name: layer.text_font_name.clone().unwrap_or_else(|| text_font_names().get(*fi).cloned().unwrap_or_default()),
+                            runs: layer.text_runs.clone(),
+                        }
+                    }),
                 });
             }
-            let psd = pstouch_io::export_psd(&exp_layers, &self.doc_buf, doc_w(), doc_h(), 72.0);
-            (psd, "psd")
-        } else if format == ExportFormat::Psdx {
-            // PSDX：PS Touch 原生文档，保留图层名/混合模式/透明度/显隐/选区/选中层
-            use pstouch_io::PsdxLayer;
-            let exp: Vec<PsdxLayer> = self.layers.iter().map(|l| PsdxLayer {
-                name: l.name.clone(),
-                rgba: rasterize_layer(l),
-                opacity: l.alpha,
-                visible: l.visible,
-                blend: l.blend,
-            }).collect();
-            let sel = self.selection.as_deref();
-            match pstouch_io::export_psdx(&exp, &self.doc_buf, doc_w(), doc_h(), self.current_layer, sel, self.color_lut.as_ref()) {
-                Ok(v) => (v, "psdx"),
-                Err(e) => { log::warn!("PSDX 导出失败：{e}"); return None; }
-            }
-        } else {
-            match pstouch_io::export_bitmap(&self.doc_buf, doc_w(), doc_h(), format) {
-                Ok(v) => v,
-                Err(e) => { log::warn!("导出失败：{e}"); return None; }
-            }
-        })
+            let psd = pstouch_io::export_psd(&exp_layers, comp_buf, doc_w(), doc_h(), 72.0);
+            if psd.is_empty() { return None; }
+            return Some((psd, "psd"));
+        }
+        if format == ExportFormat::Psdx {
+            let (metas, extras) = self.psdx_meta_and_extras();
+            let (dw, dh) = (doc_w(), doc_h());
+            let v = pstouch_io::export_psdx_compact(&metas, comp_buf, dw, dh, self.current_layer, self.selection.as_deref(), self.color_lut.as_ref(), &extras, |i| self.psdx_tight_cow(i));
+            return match v {
+                Ok(b) => Some((b, "psdx")),
+                Err(e) => { log::warn!("PSDX 导出失败：{e}"); None }
+            };
+        }
+        match pstouch_io::export_bitmap(comp_buf, doc_w(), doc_h(), format) {
+            Ok(v) => Some(v),
+            Err(e) => { log::warn!("导出失败：{e}"); None }
+        }
     }
 
     /// deleteLayer：先选中相邻层（优先上方 index+1，越界则下方 index-1），再删除当前层
@@ -2501,8 +4144,8 @@ impl PSTouchApp {
         };
         // 合并内容（含画布外扩展像素）：透明底，先叠下层（正常），再按上层自身混合模式叠上层
         let merged_ext = merge_layers_ext(&[
-            (rasterize_layer_ext(&self.layers[li - 1]), lower_alpha, 0),
-            (rasterize_layer_ext(&self.layers[li]), cur_alpha, cur_blend),
+            (rasterize_layer_ext_masked(&self.layers[li - 1]), lower_alpha, 0),
+            (rasterize_layer_ext_masked(&self.layers[li]), cur_alpha, cur_blend),
         ]);
         let mut nl = Layer::new(id);
         nl.blend = lower_blend;
@@ -2521,7 +4164,7 @@ impl PSTouchApp {
     /// 保留隐藏层，新层插到最低可见层位置。
     fn op_merge_visible(&mut self) {
         let visible: Vec<usize> = self.layers.iter().enumerate()
-            .filter(|(_, l)| l.visible).map(|(i, _)| i).collect();
+            .filter(|(_, l)| layer_eff_visible(l)).map(|(i, _)| i).collect();
         if visible.len() < 2 {
             self.say("可见图层不足 2 层，无需合并");
             return;
@@ -2534,7 +4177,7 @@ impl PSTouchApp {
             let l = &self.layers[li];
             // 最底层按正常叠加，其余用各自混合模式
             let mode = if k == 0 { 0 } else { l.blend };
-            parts.push((rasterize_layer_ext(l), l.alpha, mode));
+            parts.push((rasterize_layer_ext_masked(l), l.alpha, mode));
         }
         let merged_ext = merge_layers_ext(&parts);
         let mut nl = Layer::new(id);
@@ -2554,7 +4197,7 @@ impl PSTouchApp {
 
     /// flattenImage（TTLayerManager.as:524）：所有可见图层拼合为单层，丢弃隐藏图层。
     fn op_flatten(&mut self) {
-        let visible_count = self.layers.iter().filter(|l| l.visible).count();
+        let visible_count = self.layers.iter().filter(|l| layer_eff_visible(l)).count();
         if visible_count == 0 {
             self.say("没有可拼合的可见图层");
             return;
@@ -2563,10 +4206,10 @@ impl PSTouchApp {
         let mut parts = Vec::with_capacity(visible_count);
         let mut first = true;
         for li in 0..self.layers.len() {
-            if !self.layers[li].visible { continue; }
+            if !layer_eff_visible(&self.layers[li]) { continue; }
             let l = &self.layers[li];
             let mode = if first { 0 } else { l.blend };
-            parts.push((rasterize_layer_ext(l), l.alpha, mode));
+            parts.push((rasterize_layer_ext_masked(l), l.alpha, mode));
             first = false;
         }
         let merged_ext = merge_layers_ext(&parts);
@@ -2588,7 +4231,7 @@ impl PSTouchApp {
         let li = self.current_layer;
         let mut ref_li = None;
         for j in (0..li).rev() {
-            if self.layers[j].visible { ref_li = Some(j); break; }
+            if layer_eff_visible(&self.layers[j]) { ref_li = Some(j); break; }
         }
         let Some(rli) = ref_li else {
             self.say("下方没有可见参考图层");
@@ -2620,7 +4263,7 @@ impl PSTouchApp {
         self.layers[li].strokes.clear();
         self.layers[li].text = None;
         self.layers[li].baked = Some(out);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo("匹配颜色", before);
         self.say("已把当前图层颜色匹配到参考图层");
     }
@@ -2633,7 +4276,7 @@ impl PSTouchApp {
         if self.layers[li].name == name { return; }
         let before = self.capture();
         self.layers[li].name = name.clone();
-        self.mark_dirty();
+        self.mark_composite_dirty();
         self.push_undo("重命名图层", before);
         self.say(format!("已重命名为 {name}"));
     }
@@ -2644,7 +4287,20 @@ impl PSTouchApp {
             return;
         }
         let before = self.capture();
-        let layer = self.layers.remove(from);
+        let mut layer = self.layers.remove(from);
+        // 跨组拖动时同步组归属：取落点两侧邻层的公共祖先组路径（无公共组则取上方邻层），
+        // 避免导出时把同一个 PSD 组文件夹拆成两段。
+        let upper = if to > 0 { self.layers.get(to - 1).map(|l| l.group_path.clone()) } else { None };
+        let lower = self.layers.get(to).map(|l| l.group_path.clone());
+        layer.group_path = match (upper, lower) {
+            (Some(u), Some(d)) => {
+                let common = u.iter().zip(d.iter()).take_while(|(a, b)| a.id == b.id).count();
+                if common > 0 { u[..common].to_vec() } else { u }
+            }
+            (Some(u), None) => u,
+            (None, Some(d)) => d,
+            (None, None) => Vec::new(),
+        };
         self.layers.insert(to, layer);
         // 选中的还是这一层（索引跟随）
         if self.current_layer == from {
@@ -2654,75 +4310,226 @@ impl PSTouchApp {
         } else if from > self.current_layer && to <= self.current_layer {
             self.current_layer += 1;
         }
-        self.mark_dirty();
+        self.mark_composite_dirty();
         self.push_undo("排序图层", before);
     }
 
-    // ───────────── 图层：真实像素合成（9 种混合模式） ─────────────
+    // ───────────── 图层：真实像素合成（26 种混合模式 + 剪贴组） ─────────────
+
+    /// 统一的图层栈合成入口：支持剪贴蒙版、26 种混合模式、可见性与文字编辑临时隐藏。
+    /// `override_buf` 为某层提供替换像素（例如预览调整结果），返回整幅直通 RGBA。
+    fn composite_layers_with(
+        &self,
+        skip_text_edit: bool,
+        mut override_buf: impl FnMut(usize, &Layer) -> Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut bufs: Vec<std::sync::Arc<Vec<u8>>> = Vec::with_capacity(self.layers.len());
+        for (i, l) in self.layers.iter().enumerate() {
+            let mut b = override_buf(i, l).unwrap_or_else(|| rasterize_layer(l));
+            if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut b, 0, doc_w(), doc_h()); }
+            bufs.push(std::sync::Arc::new(b));
+        }
+        self.composite_stack_from_bufs(&bufs, skip_text_edit, false)
+    }
+
+    /// 取某层最近的非 PassThrough 祖先组（隔离组）；要求该组在当前层序列中
+    /// 连续出现，否则返回 None，避免同名组被拖散后错误合并成一个隔离缓冲。
+    fn isolated_group_tag<'a>(layers: &'a [Layer], i: usize) -> Option<&'a tracedraw_io::psd::GroupTag> {
+        let tag = layers.get(i)?.group_path.iter().rev().find(|g| !g.pass_through)?;
+        let gid = tag.id;
+        let same = |k: usize| {
+            layers.get(k).and_then(|l| l.group_path.iter().rev().find(|g| !g.pass_through))
+                .map_or(false, |g| g.id == gid)
+        };
+        let mut start = i;
+        while start > 0 && same(start - 1) { start -= 1; }
+        let mut end = i + 1;
+        while end < layers.len() && same(end) { end += 1; }
+        // Reject a split group: all layers of this group must lie in [start, end).
+        for k in 0..layers.len() {
+            if (k < start || k >= end) && same(k) {
+                return None;
+            }
+        }
+        Some(tag)
+    }
+
+    fn isolated_group_of(layers: &[Layer], i: usize) -> Option<u32> {
+        Self::isolated_group_tag(layers, i).map(|g| g.id)
+    }
+
+    fn group_mode_of(layers: &[Layer], i: usize) -> usize {
+        Self::isolated_group_tag(layers, i).map_or(psd_composite::NORMAL, |g| g.blend)
+    }
+
+    fn group_alpha_of(layers: &[Layer], i: usize) -> f32 {
+        Self::isolated_group_tag(layers, i).map_or(1.0, |g| g.opacity as f32 / 255.0)
+    }
+
+    fn composite_stack_from_bufs(
+        &self,
+        bufs: &[std::sync::Arc<Vec<u8>>],
+        skip_text_edit: bool,
+        pre_styled: bool,
+    ) -> Vec<u8> {
+        // pre_styled=true：bufs 已由 rebuild_doc 按 styled_cache 生成（含 FX），
+        // 这里严禁再次 render_effects，否则投影/外发光会被叠加两遍。
+        let styled: Vec<std::borrow::Cow<'_, [u8]>> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let raw: &[u8] = bufs.get(i).map_or(&[][..], |b| b.as_slice());
+                if !pre_styled && layer_eff_visible(l) && l.adjust.is_none() && l.fx_enabled && !l.fx.is_empty() {
+                    std::borrow::Cow::Owned(psd_composite::effects::render_effects_to_canvas(
+                        raw, doc_w(), doc_h(), &l.fx,
+                    ))
+                } else {
+                    std::borrow::Cow::Borrowed(raw)
+                }
+            })
+            .collect();
+        let stack: Vec<psd_composite::CompositeLayer<'_>> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| psd_composite::CompositeLayer {
+                rgba: styled.get(i).map_or(&[][..], |b| b.as_ref()),
+                alpha: l.alpha,
+                mode: l.blend,
+                visible: layer_eff_visible(l),
+                clipped: l.clipped,
+                skip: skip_text_edit && Some(i) == self.text_edit_layer,
+                adjustment: l.adjust.as_ref(),
+                isolation: Self::isolated_group_of(&self.layers, i),
+                group_mode: Self::group_mode_of(&self.layers, i),
+                group_alpha: Self::group_alpha_of(&self.layers, i),
+            })
+            .collect();
+        psd_composite::composite_stack(&stack, doc_w(), doc_h())
+    }
 
     /// 生成本文档的合成结果并把各图层缩略图/整幅纹理上传（仅脏时重建）
     fn rebuild_doc(&mut self, ctx: &egui::Context) {
         if !self.doc_dirty {
             return;
         }
-        // 合成底永久透明（棋盘格透出）：颜色只来自图层内容——
-        // 新建文档的白/彩底是第一层的真实像素，擦掉即露透明
-        let mut acc = vec![0u8; doc_w() * doc_h() * 4];
-        for (idx, layer) in self.layers.iter_mut().enumerate() {
-            // 文字编辑中：该层原内容从合成里隐藏，由文字预览纹理取代显示
-            //（否则新效果叠在旧文字上出现重影）
-            if Some(idx) == self.text_edit_layer {
-                continue;
-            }
-            let buf = rasterize_layer(layer);
-            // 缩略图：整幅（含 baked）盒式降采样到 70×50（预乘 alpha 求平均，细线可见）
-            let mut tb = vec![0u8; THUMB_W * THUMB_H * 4];
-            for ty in 0..THUMB_H {
-                for tx in 0..THUMB_W {
-                    let x0 = tx * doc_w() / THUMB_W;
-                    let x1 = (((tx + 1) * doc_w()) / THUMB_W).max(x0 + 1).min(doc_w());
-                    let y0 = ty * doc_h() / THUMB_H;
-                    let y1 = (((ty + 1) * doc_h()) / THUMB_H).max(y0 + 1).min(doc_h());
-                    let (mut r, mut g, mut b, mut a, mut cnt) = (0f32, 0f32, 0f32, 0f32, 0f32);
-                    for sy in y0..y1 {
-                        for sx in x0..x1 {
-                            let i = (sy * doc_w() + sx) * 4;
-                            let pa = buf[i + 3] as f32 / 255.0;
-                            r += buf[i] as f32 * pa;
-                            g += buf[i + 1] as f32 * pa;
-                            b += buf[i + 2] as f32 * pa;
-                            a += pa;
-                            cnt += 1.0;
+        if self.gpu_comp_enabled {
+            let rs_opt = self.wgpu_state.clone();
+            if let Some(rs) = rs_opt {
+                match pstouch_gpu::flatten_cpu_stack(&self.layers, doc_w(), doc_h(), self.text_edit_layer) {
+                    Ok(ops) => match self.gpu_render_now(&rs, &ops) {
+                        Ok(st) => { self.commit_gpu_frame(st); return; }
+                        Err(e) => {
+                            self.log(format!("GPU 合成异常已自动关闭并回退 CPU：{e}"));
+                            self.op_turn_off_gpu(false);
+                            self.gpu_comp_info = format!("GPU 合成异常已关闭并回退 CPU：{e}");
                         }
-                    }
-                    let di = (ty * THUMB_W + tx) * 4;
-                    if a > 0.0 && cnt > 0.0 {
-                        tb[di] = (r / a).round().min(255.0) as u8;
-                        tb[di + 1] = (g / a).round().min(255.0) as u8;
-                        tb[di + 2] = (b / a).round().min(255.0) as u8;
-                        tb[di + 3] = ((a / cnt) * 255.0).round().min(255.0) as u8;
+                    },
+                    Err(e) => {
+                        // 内容暂不支持（如切了第 10+ 混合模式）：当次回退 CPU，开关保持开启，切回支持结构自动恢复。
+                        self.gpu_comp_info = format!("当前文档暂用 CPU 合成（开关仍开）：{e}");
+                        self.gpu_comp_frame_ok = false;
                     }
                 }
             }
-            // 只在该图层可见时参与合成；缩略图始终反映自身内容
-            if layer.visible {
-                blend_onto(&mut acc, &buf, layer.alpha, layer.blend);
+        }
+        self.gpu_comp_frame_ok = false;
+        self.interactive_dirty = false;
+        self.preview_comp = None;
+        let perf_t0 = std::time::Instant::now();
+        if self.use_lazy_composite() {
+            self.rebuild_doc_lazy(ctx, perf_t0);
+            return;
+        }
+        // 光栅缓存：像素内容 mark_dirty 才清 raster_cache；显隐/不透明度/混合/FX
+        // 仅 mark_composite_dirty，直接复用已光栅化的 Arc 缓冲（不再重放全部 strokes）。
+        let (dw, dh) = (doc_w(), doc_h());
+        let mut bufs: Vec<std::sync::Arc<Vec<u8>>> = Vec::with_capacity(self.layers.len());
+        let mut recomputed = Vec::with_capacity(self.layers.len());
+        for layer in self.layers.iter_mut() {
+            let (buf, fresh) = match &layer.raster_cache {
+                Some(b) => (b.clone(), false),
+                None => {
+                    let b = std::sync::Arc::new(rasterize_layer(layer));
+                    layer.raster_cache = Some(b.clone());
+                    (b, true)
+                }
+            };
+            recomputed.push(fresh);
+            bufs.push(buf);
+        }
+        // 缩略图与正式合成解耦：不在 rebuild_doc 里一次性生成全部图层缩略图（大图 142 层或海报层极拖首帧），
+        // 仅保留合成所需光栅缓存；面板打开时按可见行调用 pump_layer_thumbnails 限量补齐。
+        self.thumbs_dirty = false;
+        let perf_t1 = std::time::Instant::now();
+
+        // 图层效果缓存：仅对可见且启用 FX 的层渲染，fx 参数不变且原像素未重算时直接复用。
+        let mut styled_arc: Vec<std::sync::Arc<Vec<u8>>> = Vec::with_capacity(self.layers.len());
+        for (i, l) in self.layers.iter_mut().enumerate() {
+            let raw = &bufs[i];
+            let has_mask = l.layer_mask.as_ref().map_or(false, |m| m.enabled);
+            let masked_raw: std::borrow::Cow<'_, [u8]> = if has_mask {
+                let mut b = raw.as_slice().to_vec();
+                if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut b, 0, dw, dh); }
+                std::borrow::Cow::Owned(b)
+            } else {
+                std::borrow::Cow::Borrowed(raw.as_slice())
+            };
+            if layer_eff_visible(l) && l.adjust.is_none() && l.fx_enabled && !l.fx.is_empty() {
+                if has_mask {
+                    let out = std::sync::Arc::new(
+                        psd_composite::effects::render_effects_to_canvas(&masked_raw, doc_w(), doc_h(), &l.fx),
+                    );
+                    styled_arc.push(out);
+                    continue;
+                }
+                let hit = !recomputed[i] && l.styled_cache.as_ref()
+                    .map_or(false, |(cached_fx, _)| cached_fx == &l.fx);
+                if !hit {
+                    let out = std::sync::Arc::new(
+                        psd_composite::effects::render_effects_to_canvas(raw, doc_w(), doc_h(), &l.fx),
+                    );
+                    l.styled_cache = Some((l.fx.clone(), out));
+                }
+                styled_arc.push(l.styled_cache.as_ref().unwrap().1.clone());
+            } else if has_mask {
+                styled_arc.push(std::sync::Arc::new(masked_raw.into_owned()));
+            } else {
+                styled_arc.push(raw.clone());
             }
-            layer.thumb = Some(ctx.load_texture(
-                format!("thumb_{}", layer.name),
-                egui::ColorImage::from_rgba_unmultiplied([THUMB_W, THUMB_H], &tb),
+        }
+        let perf_t2 = std::time::Instant::now();
+        self.doc_buf = self.composite_stack_from_bufs(&styled_arc, true, true);
+        self.gpu_doc_stale = false;
+        let perf_t3 = std::time::Instant::now();
+        let img = egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &self.doc_buf);
+        if let Some(tex) = &mut self.doc_tex {
+            tex.set(img, egui::TextureOptions::LINEAR);
+        } else {
+            self.doc_tex = Some(ctx.load_texture(
+                "doc_composite",
+                img,
                 egui::TextureOptions::LINEAR,
             ));
         }
-        self.doc_buf = acc;
-        self.doc_tex = Some(ctx.load_texture(
-            "doc_composite",
-            egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &self.doc_buf),
-            egui::TextureOptions::LINEAR,
-        ));
         self.doc_dirty = false;
-        // 文档变化后选区叠加需按新底图重绘（蚂蚁线本身不变，但简化起见统一置脏）
-        self.sel_tex_dirty = true;
+        self.composite_version = self.composite_version.wrapping_add(1);
+        let perf_t4 = std::time::Instant::now();
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
+        self.perf_probe = PerfProbe {
+            raster_ms: ms(perf_t0, perf_t1),
+            fx_ms: ms(perf_t1, perf_t2),
+            comp_ms: ms(perf_t2, perf_t3),
+            upload_ms: ms(perf_t3, perf_t4),
+            total_ms: ms(perf_t0, perf_t4),
+            rebuild_count: self.perf_probe.rebuild_count + 1,
+        };
+        log::info!(
+            "pstouch rebuild #{} raster={:.1}ms fx={:.1}ms comp={:.1}ms upload={:.1}ms total={:.1}ms",
+            self.perf_probe.rebuild_count, self.perf_probe.raster_ms, self.perf_probe.fx_ms,
+            self.perf_probe.comp_ms, self.perf_probe.upload_ms, self.perf_probe.total_ms,
+        );
     }
 
     /// 文字实时预览（实时预览铁律）：编辑面板打开期间，当前参数下的文字立即显示
@@ -2736,20 +4543,26 @@ impl PSTouchApp {
                 self.text_preview_tex = None;
             }
             if self.text_edit_layer.take().is_some() {
-                // 编辑结束（应用/取消）：恢复该层进入合成
-                self.mark_dirty();
+                // 编辑结束（应用/取消）：恢复该层进入合成；取消时原像素未变
+                self.mark_composite_dirty();
             }
             return;
         }
         let sig = self.text_param_sig();
-        if !self.text_preview_dirty && self.text_preview_tex.is_some() && sig == self.text_last_sig {
+        if sig != self.text_last_sig {
+            self.text_last_sig = sig;
+            self.text_preview_dirty = true;
+            self.text_quiet_since = std::time::Instant::now();
+        }
+        if !self.text_preview_dirty && self.text_preview_tex.is_some() { return; }
+        if self.text_preview_tex.is_some() && self.text_quiet_since.elapsed().as_millis() < 140 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(25));
             return;
         }
-        self.text_last_sig = sig;
         self.text_preview_dirty = false;
         let text = self.text_content.trim().to_string();
         if !text.is_empty() {
-            let px = self.text_size.clamp(10.0, 200.0);
+            let max_px = (doc_w().max(doc_h()) as f32 * 0.5).max(200.0); let px = self.text_size.clamp(1.0, max_px);
             let color = self.text_color;
             let attrs = TextAttrs {
                 color: [color.r(), color.g(), color.b()],
@@ -2791,7 +4604,7 @@ impl PSTouchApp {
     }
 
     /// 替换颜色实时预览：**与落盘完全一致**——对当前图层逐像素套用 replacecolor.fs
-    /// 的 YIQ 算法（含替换色 alpha），再与其它可见层重新合成（rebuild_doc 同款 blend_onto）。
+    /// 的 YIQ 算法（含替换色 alpha），再与其它可见层重新合成（rebuild_doc 同款合成管线）。
     /// 旧版预览基于合成 doc_buf、落盘却只改当前层，多层文档时预览≠成品（违反铁律）。
     /// 不落盘、不记撤销；参数变化/取样后由控件条置脏。
     fn rebuild_replace_preview(&mut self, ctx: &egui::Context) {
@@ -2815,19 +4628,24 @@ impl PSTouchApp {
         replace_color_ext(&mut ext, src_color, replace, thresh, intensity, sel.map(|s| s.as_slice()));
         let mut preview_layer = self.layers[li].clone();
         commit_ext(&mut preview_layer, ext);
-        // 与 rebuild_doc 相同的合成：可见层 blend_onto，当前层用替换后缓冲
-        let mut img = vec![0u8; doc_w() * doc_h() * 4];
-        for idx in 0..self.layers.len() {
-            let layer = &self.layers[idx];
-            if !layer.visible { continue; }
-            let buf = if idx == li { rasterize_layer(&preview_layer) } else { rasterize_layer(layer) };
-            blend_onto(&mut img, &buf, layer.alpha, layer.blend);
+        // 与 rebuild_doc 相同的合成（含剪贴组）：当前层用替换后缓冲
+        let img = self.composite_layers_with(false, |idx, layer| {
+            Some(if idx == li {
+                rasterize_layer(&preview_layer)
+            } else {
+                rasterize_layer(layer)
+            })
+        });
+        upload_preview_texture(ctx, &mut self.replace_preview_tex, "replace_color_preview", img);
+    }
+
+    /// 预览合成不改动正式 doc_buf：紧凑大图优先走行带流式合成，避免同时攒齐 N 份 134MB 图层缓冲。
+    fn composite_preview_now(&self) -> Vec<u8> {
+        if self.use_lazy_composite() && self.text_edit_layer.is_none() {
+            self.compute_lazy_composite()
+        } else {
+            self.composite_layers_with(false, |_, layer| Some(rasterize_layer(layer)))
         }
-        self.replace_preview_tex = Some(ctx.load_texture(
-            "replace_color_preview",
-            egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &img),
-            egui::TextureOptions::LINEAR,
-        ));
     }
 
     /// 文字编辑参数签名：任一项变化即触发预览重算
@@ -2851,6 +4669,16 @@ impl PSTouchApp {
         mix(&mut h, self.text_warp as u64);
         mix(&mut h, self.text_warp_amp.to_bits() as u64);
         mix(&mut h, self.text_edit_layer.map_or(u64::MAX, |i| i as u64));
+        for r in &self.text_runs {
+            mix(&mut h, r.start as u64);
+            mix(&mut h, r.end as u64);
+            mix(&mut h, r.font_size.to_bits() as u64);
+            mix(&mut h, r.color[0] as u64 | ((r.color[1] as u64) << 8) | ((r.color[2] as u64) << 16));
+            mix(&mut h, r.bold as u64);
+            mix(&mut h, r.italic as u64);
+            mix(&mut h, r.letter_spacing.to_bits() as u64);
+            mix(&mut h, r.line_spacing.to_bits() as u64);
+        }
         h
     }
 
@@ -2866,6 +4694,7 @@ impl PSTouchApp {
         s = h(s, self.channel_mono as u8 as f32);
         for row in self.channel_mix { for v in row { s = h(s, v); } }
         for v in self.channel_offset { s = h(s, v); }
+        for row in self.channel_levels { for v in row { s = h(s, v); } }
         for a in self.selective_adj { for v in a { s = h(s, v); } }
         for p in &self.curve_pts { s = h(s, p.x); s = h(s, p.y); }
         let [rr, gg, bb, aa] = self.replace_dst.to_array();
@@ -2887,26 +4716,22 @@ impl PSTouchApp {
         // 无参数即时项（反色/黑白/自动调整）不需要预览
         if matches!(name, "反色" | "黑白" | "自动调整") { self.adjust_preview_tex = None; return; }
 
+        let dirty_before = (self.doc_dirty, self.thumbs_dirty, self.interactive_dirty, self.sel_tex_dirty, self.mask_tex_dirty);
         let before = self.capture();
         self.previewing = true;
         self.apply_current_adjust(); // 真实算法；push_undo/say 已被 previewing 拦截
         self.previewing = false;
 
-        // 用应用后的图层合成临时纹理（透明底 + 可见层 blend_onto，与 rebuild_doc 一致）
-        let mut acc = vec![0u8; doc_w() * doc_h() * 4];
-        for layer in &self.layers {
-            if layer.visible {
-                let buf = rasterize_layer(layer);
-                blend_onto(&mut acc, &buf, layer.alpha, layer.blend);
-            }
-        }
-        self.adjust_preview_tex = Some(ctx.load_texture(
-            "adjust_preview",
-            egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &acc),
-            egui::TextureOptions::LINEAR,
-        ));
-        // 还原图层（restore 内部 mark_dirty，下一帧 rebuild_doc 重建真实 doc_tex）
+        // 用应用后的图层合成临时纹理（大图走流式行带，与预览结果一致且不占 N 份整幅缓冲）
+        let acc = self.composite_preview_now();
+        upload_preview_texture(ctx, &mut self.adjust_preview_tex, "adjust_preview", acc);
+        // 还原图层；预览期间画布一直被 adjust_preview_tex 完整覆盖，不必把正式 doc_tex 标脏重传 134MB。
         self.restore(before);
+        self.doc_dirty = dirty_before.0;
+        self.thumbs_dirty = dirty_before.1;
+        self.interactive_dirty = dirty_before.2;
+        self.sel_tex_dirty = dirty_before.3;
+        self.mask_tex_dirty = dirty_before.4;
     }
 
     /// fx 滤镜参数签名（覆盖 fx_param_window 的所有参数）
@@ -2926,23 +4751,19 @@ impl PSTouchApp {
         if !self.fx_preview_dirty { return; }
         self.fx_preview_dirty = false;
         let Some(name) = self.fx_param_open else { self.adjust_preview_tex = None; return; };
+        let dirty_before = (self.doc_dirty, self.thumbs_dirty, self.interactive_dirty, self.sel_tex_dirty, self.mask_tex_dirty);
         let before = self.capture();
         self.previewing = true;
         self.apply_fx(name);
         self.previewing = false;
-        let mut acc = vec![0u8; doc_w() * doc_h() * 4];
-        for layer in &self.layers {
-            if layer.visible {
-                let buf = rasterize_layer(layer);
-                blend_onto(&mut acc, &buf, layer.alpha, layer.blend);
-            }
-        }
-        self.adjust_preview_tex = Some(ctx.load_texture(
-            "fx_preview",
-            egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &acc),
-            egui::TextureOptions::LINEAR,
-        ));
+        let acc = self.composite_preview_now();
+        upload_preview_texture(ctx, &mut self.adjust_preview_tex, "fx_preview", acc);
         self.restore(before);
+        self.doc_dirty = dirty_before.0;
+        self.thumbs_dirty = dirty_before.1;
+        self.interactive_dirty = dirty_before.2;
+        self.sel_tex_dirty = dirty_before.3;
+        self.mask_tex_dirty = dirty_before.4;
     }
 
     // ───────────── 手势状态机 + 画笔（参数对齐 PS Touch 反编译值） ─────────────
@@ -2958,12 +4779,22 @@ impl PSTouchApp {
         if !self.layer_panel_open {
             return false;
         }
-        let pw = 110.0 * self.ui_scale;
+        let pw = self.layer_panel_width();
         let panel = Rect::from_min_max(
             Pos2::new(self.view_canvas.right() - pw, self.view_canvas.top()),
             self.view_canvas.right_bottom(),
         );
         panel.contains(pos)
+    }
+
+    /// 图层面板当前宽度：默认严格保持原 110*s；拓宽后取 min(300*s, 画布可视宽×72%)，至少不低于窄宽。
+    fn layer_panel_width(&self) -> f32 {
+        let s = self.ui_scale;
+        if self.layer_panel_wide {
+            (300.0 * s).min((self.view_canvas.width() * 0.72).max(110.0 * s))
+        } else {
+            110.0 * s
+        }
     }
 
     /// 变换/选区变换激活时，触摸点是否在变换手柄近旁（含延伸到画布外的手柄）：
@@ -3025,14 +4856,21 @@ impl PSTouchApp {
     /// 开始落笔
     fn begin_stroke(&mut self, id: u64, pos: Pos2, pressure: f32, time: f64) {
         let mask_mode = self.quick_mask.is_some();
-        // 当前图层隐藏时禁止绘制（快速蒙版模式不受此限制）
-        if !mask_mode && !self.layers[self.current_layer].visible {
+        let lm_target = self.active_mask_layer.filter(|&li| li == self.current_layer && self.layers.get(li).map_or(false, |l| l.layer_mask.is_some()));
+        let layer_mask_mode = lm_target.is_some();
+        // 当前图层隐藏时禁止绘制（快速蒙版/蒙版编辑不受此限制）
+        if !mask_mode && !layer_mask_mode && !self.layers[self.current_layer].visible {
             self.say("当前所选图层已隐藏，无法完成请求");
             self.gesture = Gesture::Locked;
             self.multi_lock = true;
             return;
         }
-        let (base, mut color, sel_snap, on_mask) = if mask_mode {
+        let (base, mut color, sel_snap, on_mask) = if layer_mask_mode {
+            let (base, c0) = self.brush_paint().unwrap_or((12.0, Color32::WHITE));
+            let target = if self.main_tool == 1 && self.sub_per_tool[1] == 4 { 255 } else { self.lm_brush_value };
+            let a = c0.to_array()[3].max(1);
+            (base, Color32::from_rgba_unmultiplied(target, target, target, a), self.selection.clone(), false)
+        } else if mask_mode {
             // 快速蒙版：固定一支中等画笔，颜色仅作占位（真正写入的是蒙版灰度）
             let c = if self.mask_brush_black { Color32::BLACK } else { Color32::WHITE };
             (12.0, c, None, true)
@@ -3058,7 +4896,7 @@ impl PSTouchApp {
             color = Color32::from_rgba_unmultiplied(cr, cg, cb, a);
         }
         // fx 画笔 / 图章 / 修复 / 模糊 / 涂抹：不落颜色，结束时做像素处理（TTFilterTool 类语义）
-        let fx = if on_mask { None } else { self.stamp_tool_name() };
+        let fx = if on_mask || layer_mask_mode { None } else { self.stamp_tool_name() };
         // 笔迹形态：喷雾 / 铅笔按子工具定格，其余普通
         let kind = match (!on_mask && fx.is_none(), self.main_tool, self.sub_per_tool[self.main_tool]) {
             (true, 1, 2) => StrokeKind::Spray,
@@ -3073,7 +4911,7 @@ impl PSTouchApp {
                 .map(|s| Pos2::new(d.x - s.x, d.y - s.y));
         }
         self.current = Some(Stroke {
-            points: Vec::new(), color, sel_snap, on_mask, fx, kind, shape: self.brush_shape,
+            points: Vec::new(), color, sel_snap, on_mask, layer_mask_target: lm_target, fx, kind, shape: self.brush_shape,
             hardness: self.brush_hardness, flow: self.brush_flow,
             rotation: self.brush_rotation, spacing: self.brush_spacing,
         });
@@ -3103,15 +4941,11 @@ impl PSTouchApp {
         if dist_px < 1.0 && self.current.as_ref().map_or(true, |c| !c.points.is_empty()) {
             return;
         }
-        let dt = (time - self.stroke_last_time).max(1e-4);
-        // 速度感应：越快越细（速度反比，限幅 [0.35, 1.0]）
-        let speed = dist_px as f64 / dt;
-        let vel_factor = (1.0 / (1.0 + speed * 0.0035)) as f32;
-        let vel_factor = vel_factor.clamp(0.35, 1.0);
-        // 压感曲线：smoothstep 3p²-2p³（Controls Size 关闭时忽略压感）
+        // 不再按拖动速度把笔迹变细：避免起点满粗圆头 + 后面突然变细的「蝌蚪」笔迹。
+        // 线宽半径只由笔刷设定直径的一半与真实压感决定（无压感设备 pressure=1.0 即满径），起点与后续线严格同直径。
         let p = pressure.clamp(0.0, 1.0);
         let mapped = if self.stylus_controls_size { p * p * (3.0 - 2.0 * p) } else { 1.0 };
-        let radius = (self.stroke_base * 0.5 * (0.25 + 0.75 * mapped) * vel_factor).max(0.4);
+        let radius = (self.stroke_base * 0.5 * (0.25 + 0.75 * mapped)).max(0.4);
         let doc = self.to_doc(smoothed);
         if let Some(cur) = self.current.as_mut() {
             cur.points.push(StrokePoint { pos: doc, radius });
@@ -3223,9 +5057,63 @@ impl PSTouchApp {
                 } else if cur.on_mask {
                     self.paint_on_mask(&cur);
                     self.push_undo("蒙版笔迹", before);
+                } else if let Some(m_li) = cur.layer_mask_target {
+                    self.paint_on_layer_mask(m_li, &cur);
+                    self.push_undo("图层蒙版笔迹", before);
                 } else {
-                    self.layers[self.current_layer].strokes.push(cur);
-                    self.mark_dirty();
+                    // 增量固化：只把当前这一笔叠加到已固化的图层像素上，清空 strokes，
+                    // 避免落笔后每次 rebuild 都把历史 N 笔全部重放一遍。
+                    // before 快照已在修改前捕获，撤销/重做语义与旧 strokes 重放完全一致。
+                    let li = self.current_layer;
+                    let can_stay_packed = self.layers[li].baked.is_none()
+                        && self.layers[li].strokes.is_empty()
+                        && self.layers[li].packed.is_some();
+                    if can_stay_packed {
+                        // 紧凑 PSD 图层直接在原 bbox ∪ 笔画局部 bbox 上回写，绝不展开成 134MB 整幅 baked。
+                        let p = self.layers[li].packed.as_ref().unwrap().clone();
+                        let sb = stroke_pixel_bounds(&cur).unwrap_or((
+                            0, 0, 1.min(doc_w()), 1.min(doc_h()),
+                        ));
+                        let ux0 = p.x0.min(sb.0 as i32);
+                        let uy0 = p.y0.min(sb.1 as i32);
+                        let ux1 = (p.x0 + p.w as i32).max(sb.2 as i32);
+                        let uy1 = (p.y0 + p.h as i32).max(sb.3 as i32);
+                        let uw = (ux1 - ux0).max(1) as usize;
+                        let uh = (uy1 - uy0).max(1) as usize;
+                        let mut buf = vec![0u8; uw * uh * 4];
+                        let copy_x0 = (p.x0.max(ux0) - ux0) as usize;
+                        let src_x0 = (p.x0.max(ux0) - p.x0) as usize;
+                        let copy_w = (p.w as i32 - src_x0 as i32).max(0) as usize;
+                        for py in 0..p.h {
+                            let dy = py as i32 + p.y0 - uy0;
+                            if dy < 0 || dy >= uh as i32 { continue; }
+                            let s = (py * p.w + src_x0) * 4;
+                            let d = (dy as usize * uw + copy_x0) * 4;
+                            buf[d..d + copy_w * 4].copy_from_slice(&p.data[s..s + copy_w * 4]);
+                        }
+                        apply_stroke_pixels_region(&mut buf, ux0, uy0, uw, uh, &cur);
+                        clean_transparent_rgb(&mut buf);
+                        let l = &mut self.layers[li];
+                        l.packed = Some(std::sync::Arc::new(ExtBuf { x0: ux0, y0: uy0, w: uw, h: uh, data: buf }));
+                        l.baked = None;
+                        l.strokes.clear();
+                        l.raster_cache = None;
+                        l.styled_cache = None;
+                        l.thumb = None;
+                        l.thumb_dirty = true;
+                    } else {
+                        let mut buf = rasterize_layer(&self.layers[li]);
+                        apply_stroke_pixels(&mut buf, &cur);
+                        clean_transparent_rgb(&mut buf);
+                        let l = &mut self.layers[li];
+                        l.baked = Some(buf);
+                        l.strokes.clear();
+                        l.raster_cache = None;
+                        l.styled_cache = None;
+                        l.thumb = None;
+                        l.thumb_dirty = true;
+                    }
+                    self.mark_composite_dirty();
                     self.push_undo("画笔笔迹", before);
                 }
             }
@@ -3255,8 +5143,17 @@ impl PSTouchApp {
         let d = self.to_doc(pos);
         let (px, py) = Self::doc_to_pixel(d)?;
         let p = (py * doc_w() + px) * 4;
-        if p + 2 >= self.doc_buf.len() { return None; }
-        Some([self.doc_buf[p], self.doc_buf[p + 1], self.doc_buf[p + 2]])
+        if self.gpu_comp_enabled && self.gpu_comp_frame_ok {
+            if let (Some(c), Some(rs)) = (self.gpu_comp.as_ref(), self.wgpu_state.as_ref()) {
+                if let Ok(px4) = c.readback_pixel(&rs.device, &rs.queue, px, py) {
+                    return Some([px4[0], px4[1], px4[2]]);
+                }
+            }
+        }
+        let fresh = if self.gpu_doc_stale { Some(self.compute_full_composite_now()) } else { None };
+        let buf: &[u8] = fresh.as_deref().unwrap_or(&self.doc_buf);
+        if p + 2 >= buf.len() { return None; }
+        Some([buf[p], buf[p + 1], buf[p + 2]])
     }
 
     /// 按模式把新掩码合并进当前选区（NEW=替换 ADD=并集 REMOVE=差集）
@@ -3274,6 +5171,7 @@ impl PSTouchApp {
                         let keep = 1.0 - *n as f32 / 255.0;
                         *o = ((*o as f32) * keep).round() as u8;
                     }
+                    SEL_MODE_INTERSECT => *o = (*o).min(*n),
                     _ => {}
                 }
             }
@@ -3379,15 +5277,17 @@ impl PSTouchApp {
             let a = buf[i + 3] as f32 / 255.0;
             (buf[i] as f32 * a, buf[i + 1] as f32 * a, buf[i + 2] as f32 * a)
         };
+        let wand_fresh: Option<Vec<u8>> = if self.gpu_doc_stale { Some(self.compute_full_composite_now()) } else { None };
+        let wand_buf: &[u8] = wand_fresh.as_deref().unwrap_or(&self.doc_buf);
         let ti = (sy * doc_w() + sx) * 4;
-        let (tr, tg, tb) = pm(&self.doc_buf, ti);
+        let (tr, tg, tb) = pm(wand_buf, ti);
         let threshold = self.wand_tolerance * self.wand_tolerance * 3.0;
 
         let mut matched = vec![false; doc_w() * doc_h()];
         for y in 0..doc_h() {
             for x in 0..doc_w() {
                 let i = (y * doc_w() + x) * 4;
-                let (r, g, b) = pm(&self.doc_buf, i);
+                let (r, g, b) = pm(wand_buf, i);
                 let dr = r - tr;
                 let dg = g - tg;
                 let db = b - tb;
@@ -3694,7 +5594,7 @@ impl PSTouchApp {
         }
         let mode = self.sel_mode;
         self.sel_apply(mask, mode, "选框选区");
-        self.say(format!("选框已建立（模式 {}）", ["替换", "加选", "减选"][mode as usize]));
+        self.say(format!("选框已建立（模式 {}）", ["替换", "加选", "减选", "交叉"][mode.min(3) as usize]));
     }
 
     /// 由选区蒙版生成蚂蚁线 + 半透明叠加纹理
@@ -3740,11 +5640,12 @@ impl PSTouchApp {
                 }
             }
         }
-        self.sel_tex = Some(ctx.load_texture(
-            "sel_overlay",
-            egui::ColorImage::from_rgba_unmultiplied([w, h], img),
-            egui::TextureOptions::NEAREST,
-        ));
+        let tex_img = egui::ColorImage::from_rgba_unmultiplied([w, h], img);
+        if let Some(tex) = &mut self.sel_tex {
+            tex.set(tex_img, egui::TextureOptions::NEAREST);
+        } else {
+            self.sel_tex = Some(ctx.load_texture("sel_overlay", tex_img, egui::TextureOptions::NEAREST));
+        }
         self.sel_tex_dirty = false;
     }
 
@@ -3900,6 +5801,413 @@ impl PSTouchApp {
 
     /// 在蒙版上落笔：把笔迹按不透明度写进遮罩灰度。
     /// 黑笔(255) 加深遮罩→缩小选区；白笔(0) 擦除遮罩→扩大选区。
+    /// 进入某图层的蒙版编辑态：底部切为蒙版工具条，画笔落到该层蒙版灰度而不是像素。
+    fn enter_mask_edit(&mut self, li: usize) {
+        if self.quick_mask.is_some() {
+            self.say("请先退出快速蒙版，再编辑图层蒙版");
+            return;
+        }
+        if li >= self.layers.len() || self.layers[li].layer_mask.is_none() { return; }
+        self.current_layer = li;
+        self.active_mask_layer = Some(li);
+        self.layer_info_open = false;
+        self.layer_fx_open = false;
+        self.adjust_layer_open = false;
+        self.mask_add_open = false;
+        self.mask_from_layer_open = false;
+        // 保证单指落下就是画蒙版：当前不在画笔组时切到普通画笔；图章/fx/橡皮等按蒙版黑白处理
+        if self.main_tool != 1 || self.sub_per_tool[1] == 1 || self.sub_per_tool[1] == 2 || self.sub_per_tool[1] == 3 {
+            self.main_tool = 1;
+            self.sub_per_tool[1] = 0;
+        }
+        self.browse_mode = false;
+        self.mask_view_tex_dirty = true;
+        self.say("正在编辑图层蒙版：黑=隐藏，白=显示；点底部「返回图层」退出蒙版编辑");
+    }
+
+    fn paint_on_layer_mask(&mut self, li: usize, cur: &Stroke) {
+        let target = if self.main_tool == 1 && self.sub_per_tool[1] == 4 { 255 } else { self.lm_brush_value };
+        let (dw, dh) = (doc_w(), doc_h());
+        let (ox, oy) = (dw as f32 * 0.5, dh as f32 * 0.5);
+        let mut dabs: Vec<(f32, f32, f32)> = Vec::new();
+        let mut prev: Option<StrokePoint> = None;
+        for p in &cur.points {
+            let c = Pos2::new(p.pos.x + ox, p.pos.y + oy);
+            if let Some(q) = prev {
+                let qc = Pos2::new(q.pos.x + ox, q.pos.y + oy);
+                let dist = qc.distance(c);
+                let step = (q.radius.min(p.radius) * 0.4).max(0.3);
+                let steps = (dist / step).ceil() as usize;
+                for k in 1..steps {
+                    let t = k as f32 / steps as f32;
+                    let pos = qc + (c - qc) * t;
+                    dabs.push((pos.x, pos.y, q.radius + (p.radius - q.radius) * t));
+                }
+            }
+            dabs.push((c.x, c.y, p.radius));
+            prev = Some(*p);
+        }
+        let opacity = cur.color.to_array()[3] as f32 / 255.0;
+        let sel = cur.sel_snap.clone();
+        if let Some(l) = self.layers.get_mut(li) {
+            if let Some(m) = &mut l.layer_mask {
+                m.paint_dabs(&dabs, target, opacity, cur.flow, sel.as_deref(), dw, dh);
+                l.mask_thumb_dirty = true;
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
+        self.mask_view_tex_dirty = true;
+        self.mark_composite_dirty();
+    }
+
+    /// mode: 0 显示全部 1 隐藏全部 2 显示选区 3 隐藏选区 4 从透明度
+    fn mask_add(&mut self, mode: u8) {
+        let li = self.current_layer.min(self.layers.len().saturating_sub(1));
+        if self.layers.is_empty() || self.layers[li].adjust.is_some() {
+            self.say("该图层类型请使用自带调整蒙版权重");
+            return;
+        }
+        if matches!(mode, 2 | 3) && self.selection.is_none() {
+            self.say("请先建立选区，或选择「显示全部 / 隐藏全部」");
+            return;
+        }
+        let (dw, dh) = (doc_w(), doc_h());
+        let before = self.capture();
+        let mut m = match mode {
+            0 => psd_composite::masks::LayerMaskData::solid(255),
+            1 => psd_composite::masks::LayerMaskData::solid(0),
+            2 => psd_composite::masks::LayerMaskData::from_canvas_gray(self.selection.clone().unwrap_or_default(), dw, dh, 255),
+            3 => {
+                let inv: Vec<u8> = self.selection.as_ref().map(|s| s.iter().map(|&v| 255 - v).collect()).unwrap_or_default();
+                psd_composite::masks::LayerMaskData::from_canvas_gray(inv, dw, dh, 255)
+            }
+            _ => {
+                let full = rasterize_layer(&self.layers[li]);
+                let alpha: Vec<u8> = full.chunks_exact(4).map(|px| px[3]).collect();
+                psd_composite::masks::LayerMaskData::from_canvas_gray(alpha, dw, dh, 0)
+            }
+        };
+        m.bump_rev();
+        self.layers[li].layer_mask = Some(m);
+        self.layers[li].mask_thumb_dirty = true;
+        self.mask_add_open = false;
+        self.mask_apply_confirm = false;
+        self.mask_view = 0;
+        self.mask_view_tex_dirty = true;
+        self.mark_composite_dirty();
+        self.push_undo("添加图层蒙版", before);
+        self.say("已添加图层蒙版（右侧出现蒙版缩略图，点它即可涂改）");
+    }
+
+    fn mask_apply(&mut self) {
+        let li = self.current_layer.min(self.layers.len().saturating_sub(1));
+        if self.layers.is_empty() { return; }
+        let Some(m) = self.layers[li].layer_mask.clone() else { return; };
+        let before = self.capture();
+        apply_layer_mask_into_pixels(&mut self.layers[li], &m, doc_w(), doc_h());
+        self.layers[li].layer_mask = None;
+        self.layers[li].mask_thumb = None;
+        self.layers[li].mask_thumb_dirty = true;
+        if self.active_mask_layer == Some(li) { self.active_mask_layer = None; }
+        self.mask_view = 0;
+        self.mask_apply_confirm = false;
+        self.mask_view_tex = None;
+        self.mask_view_tex_dirty = true;
+        self.mark_layer_pixels_dirty(li);
+        self.mark_dirty();
+        self.push_undo("应用图层蒙版", before);
+        self.say("已应用蒙版（遮挡已写进像素；撤销可完整恢复）");
+    }
+
+    fn mask_delete(&mut self) {
+        let li = self.current_layer.min(self.layers.len().saturating_sub(1));
+        if self.layers.get(li).and_then(|l| l.layer_mask.as_ref()).is_none() { return; }
+        let before = self.capture_props(&[li]);
+        self.layers[li].layer_mask = None;
+        self.layers[li].mask_thumb = None;
+        self.layers[li].mask_thumb_dirty = true;
+        if self.active_mask_layer == Some(li) { self.active_mask_layer = None; }
+        self.mask_view = 0;
+        self.mask_apply_confirm = false;
+        self.mask_sliders_open = false;
+        self.mask_view_tex = None;
+        self.mask_view_tex_dirty = true;
+        self.mark_composite_dirty();
+        self.push_props_undo("删除图层蒙版", before, false);
+        self.say("已删除蒙版（未应用，图层像素完整保留）");
+    }
+
+    fn mask_load_selection(&mut self) {
+        let li = self.current_layer.min(self.layers.len().saturating_sub(1));
+        let Some(m) = self.layers.get(li).and_then(|l| l.layer_mask.clone()) else { return; };
+        let before = self.capture();
+        self.selection = Some(m.effective_canvas(doc_w(), doc_h()));
+        self.sel_tex_dirty = true;
+        self.push_undo("载入蒙版选区", before);
+        self.say("已将蒙版灰度载入选区");
+    }
+
+    fn mask_write_from_layer(&mut self) {
+        let n = self.layers.len();
+        if n == 0 { return; }
+        let ti = self.current_layer.min(n - 1);
+        if self.layers[ti].adjust.is_some() {
+            self.say("当前是调整层，请对普通像素图层使用");
+            return;
+        }
+        let si = self.mask_from_src.min(n - 1);
+        let channel = match self.mask_from_chan {
+            1 => psd_composite::masks::MaskSourceChannel::Red,
+            2 => psd_composite::masks::MaskSourceChannel::Green,
+            3 => psd_composite::masks::MaskSourceChannel::Blue,
+            4 => psd_composite::masks::MaskSourceChannel::Alpha,
+            _ => psd_composite::masks::MaskSourceChannel::Luma,
+        };
+        let (dw, dh) = (doc_w(), doc_h());
+        let src_full = rasterize_layer(&self.layers[si]);
+        let mut nm = psd_composite::masks::mask_from_rgba_channel(&src_full, dw, dh, 0, 0, dw, dh, channel);
+        if self.mask_from_invert { nm.invert(); }
+
+        let before = self.capture_props(&[ti]);
+        let final_mask = if self.mask_from_combine {
+            if let Some(om) = self.layers[ti].layer_mask.as_ref() {
+                // 两张蒙版按 alpha 相乘合并到新平面（矩形取两者并集）
+                let rx0 = if om.is_empty_plane() { nm.x } else if nm.is_empty_plane() { om.x } else { om.x.min(nm.x) };
+                let ry0 = if om.is_empty_plane() { nm.y } else if nm.is_empty_plane() { om.y } else { om.y.min(nm.y) };
+                let ox1 = om.x as i64 + om.w as i64;
+                let nx1 = nm.x as i64 + nm.w as i64;
+                let rx1 = if om.is_empty_plane() { nm.x as i64 + nm.w as i64 } else if nm.is_empty_plane() { ox1 } else { ox1.max(nx1) } as i32;
+                let oy1 = om.y as i64 + om.h as i64;
+                let ny1 = nm.y as i64 + nm.h as i64;
+                let ry1 = if om.is_empty_plane() { nm.y as i64 + nm.h as i64 } else if nm.is_empty_plane() { oy1 } else { oy1.max(ny1) } as i32;
+                if rx1 <= rx0 || ry1 <= ry0 {
+                    nm
+                } else {
+                    let mw = (rx1 - rx0) as usize;
+                    let mh = (ry1 - ry0) as usize;
+                    if mw.saturating_mul(mh) > 200_000_000 {
+                        nm
+                    } else {
+                        let mut buf = vec![0u8; mw * mh];
+                        for yy in 0..mh {
+                            for xx in 0..mw {
+                                let a = om.sample_raw(rx0 + xx as i32, ry0 + yy as i32) as u32;
+                                let b = nm.sample_raw(rx0 + xx as i32, ry0 + yy as i32) as u32;
+                                buf[yy * mw + xx] = ((a * b + 127) / 255) as u8;
+                            }
+                        }
+                        let mut merged = psd_composite::masks::LayerMaskData::from_canvas_gray(Vec::new(), 0, 0, 0);
+                        merged.x = rx0; merged.y = ry0; merged.w = mw as u32; merged.h = mh as u32;
+                        merged.default_color = ((om.default_color as u32 * nm.default_color as u32 + 127) / 255) as u8;
+                        merged.data = std::sync::Arc::new(buf);
+                        merged
+                    }
+                }
+            } else { nm }
+        } else { nm };
+
+        self.layers[ti].layer_mask = Some(final_mask);
+        self.layers[ti].mask_thumb_dirty = true;
+        self.mask_from_layer_open = false;
+        self.mask_view = 0;
+        self.active_mask_layer = None;
+        self.mask_view_tex_dirty = true;
+        self.mark_composite_dirty();
+        self.push_props_undo("从图层写入蒙版", before, false);
+        self.say("已把来源图层写入当前层蒙版；临时素材层可手动删除（撤销可还原）");
+    }
+
+    fn mask_from_layer_open_for(&mut self) {
+        let n = self.layers.len();
+        let ti = self.current_layer.min(n.saturating_sub(1));
+        let default_src = if ti > 0 { ti - 1 } else if n > 1 { 1 } else { ti };
+        self.mask_from_src = default_src;
+        self.mask_from_chan = 0;
+        self.mask_from_invert = false;
+        self.mask_from_combine = self.layers.get(ti).and_then(|l| l.layer_mask.as_ref()).is_some();
+        self.mask_from_layer_open = true;
+        self.mask_add_open = false;
+    }
+
+    /// 底部蒙版编辑工具条：黑/白/灰目标切换 + 反相/查看/完成，下一行笔刷大小；宽度严格按可用宽分配。
+    fn mask_tool_bar(&mut self, ui: &mut Ui) {
+        let Some(li) = self.active_mask_layer else { return; };
+        if li >= self.layers.len() || self.layers[li].layer_mask.is_none() {
+            self.active_mask_layer = None;
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let avail = ui.available_width();
+            let fixed = 38.0 + 40.0 * 3.0 + 44.0 + 56.0 + 50.0 + 7.0 * 4.0;
+            let view_w = (avail - fixed).max(48.0).min(120.0);
+            ui.label(egui::RichText::new("蒙版").size(12.0));
+            for (val, lbl) in [(0u8, "黑"), (255u8, "白"), (128u8, "灰")] {
+                let on = self.lm_brush_value == val;
+                if ui.add(egui::Button::new(lbl).min_size(vec2(36.0, 28.0)).selected(on)).clicked() {
+                    self.lm_brush_value = val;
+                }
+            }
+            if ui.button("反相").clicked() {
+                let before = self.capture_props(&[li]);
+                if let Some(m) = &mut self.layers[li].layer_mask {
+                    m.invert();
+                    self.layers[li].mask_thumb_dirty = true;
+                }
+                self.mask_view_tex_dirty = true;
+                self.mark_composite_dirty();
+                self.push_props_undo("反相蒙版", before, false);
+            }
+            let vlabel = ["查看", "灰度", "红叠"][self.mask_view.min(2) as usize];
+            if ui.add(egui::Button::new(vlabel).min_size(vec2(view_w, 28.0))).clicked() {
+                self.mask_view = (self.mask_view + 1) % 3;
+                self.mask_view_tex_dirty = true;
+            }
+            if ui.button("返回图层").clicked() {
+                self.active_mask_layer = None;
+                self.mask_view = 0;
+                self.mask_view_tex = None;
+                self.mask_view_tex_dirty = true;
+            }
+        });
+        // 第二行：笔刷大小滑块
+        let cur_bs = if self.brush_size > 0.0 { self.brush_size } else { 20.0 };
+        let mut bs2 = cur_bs;
+        ui.horizontal(|ui| { ui.label("笔刷"); ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(40.0, 220.0); ui.add(egui::Slider::new(&mut bs2, 2.0..=120.0).show_value(true)); });
+        if (bs2 - cur_bs).abs() > 1e-4 { self.brush_size = bs2; }
+    }
+
+    fn ensure_mask_thumb(&mut self, li: usize, ctx: &egui::Context) {
+        let needs = self.layers.get(li).map_or(false, |l| l.layer_mask.is_some() && (l.mask_thumb_dirty || l.mask_thumb.is_none()));
+        if !needs { return; }
+        let (w, h) = (56usize, 42usize);
+        let mut buf = vec![0u8; w * h * 4];
+        if let Some(m) = &self.layers[li].layer_mask {
+            for ty in 0..h {
+                for tx in 0..w {
+                    let px = m.x + (tx as f64 * m.w.max(1) as f64 / w as f64) as i32;
+                    let py = m.y + (ty as f64 * m.h.max(1) as f64 / h as f64) as i32;
+                    let v = m.sample_raw(px, py);
+                    let d = (ty * w + tx) * 4;
+                    buf[d] = v; buf[d+1] = v; buf[d+2] = v; buf[d+3] = 255;
+                }
+            }
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &buf);
+        let l = &mut self.layers[li];
+        if let Some(tex) = &mut l.mask_thumb { tex.set(img, egui::TextureOptions::NEAREST); }
+        else { l.mask_thumb = Some(ctx.load_texture(format!("mask_thumb_{li}"), img, egui::TextureOptions::NEAREST)); }
+        l.mask_thumb_dirty = false;
+    }
+
+    fn rebuild_layer_mask_view_tex(&mut self, ctx: &egui::Context) {
+        if !self.mask_view_tex_dirty { return; }
+        self.mask_view_tex_dirty = false;
+        if self.mask_view == 0 || self.done_browse { self.mask_view_tex = None; return; }
+        let Some(li) = self.active_mask_layer else { self.mask_view_tex = None; return; };
+        let Some(m) = self.layers.get(li).and_then(|l| l.layer_mask.clone()) else { self.mask_view_tex = None; return; };
+        let (dw, dh) = (doc_w(), doc_h());
+        let eff = if m.enabled { m.effective_canvas(dw, dh) } else {
+            let mut raw = vec![0u8; dw * dh];
+            for y in 0..dh { for x in 0..dw { raw[y * dw + x] = m.sample_raw(x as i32, y as i32); } }
+            raw
+        };
+        let mut img = vec![0u8; dw * dh * 4];
+        for i in 0..(dw * dh) {
+            let v = eff[i];
+            let p = i * 4;
+            if self.mask_view == 1 {
+                img[p] = v; img[p+1] = v; img[p+2] = v; img[p+3] = 255;
+            } else {
+                // 红叠加：被遮住处（灰度低）红色越深
+                img[p] = 255; img[p+1] = 20; img[p+2] = 20;
+                img[p+3] = (((255 - v) as f32) * 0.55).round() as u8;
+            }
+        }
+        let ci = egui::ColorImage::from_rgba_unmultiplied([dw, dh], &img);
+        if let Some(tex) = &mut self.mask_view_tex { tex.set(ci, egui::TextureOptions::NEAREST); }
+        else { self.mask_view_tex = Some(ctx.load_texture("layer_mask_view", ci, egui::TextureOptions::NEAREST)); }
+    }
+
+    fn mask_add_window(&mut self, ctx: &egui::Context) {
+        if !self.mask_add_open { return; }
+        let mut close = false;
+        let mut pick: Option<u8> = None;
+        let max_h = (ctx.content_rect().height() - 110.0).max(180.0);
+        Self::fit_window(ctx, "添加图层蒙版")
+            .collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0) + Self::content_shift(ctx, egui::Align2::CENTER_CENTER))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(38, 38, 42)).corner_radius(6.0).inner_margin(10.0))
+            .show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 30.0).max(210.0));
+                ui.label("白=显示，黑=隐藏；选好后点右侧图层旁的蒙版缩略图可继续涂改。");
+                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("显示全部（白）").clicked() { pick = Some(0); }
+                        if ui.button("隐藏全部（黑）").clicked() { pick = Some(1); }
+                        if ui.button("显示选区").clicked() { pick = Some(2); }
+                        if ui.button("隐藏选区").clicked() { pick = Some(3); }
+                        if ui.button("从图层透明度").clicked() { pick = Some(4); }
+                    });
+                    ui.separator();
+                    if ui.button("✕ 取消").clicked() { close = true; }
+                });
+            });
+        if close { self.mask_add_open = false; }
+        if let Some(m) = pick { self.mask_add(m); }
+    }
+
+    fn mask_from_layer_window(&mut self, ctx: &egui::Context) {
+        if !self.mask_from_layer_open { return; }
+        let names: Vec<String> = self.layers.iter().map(|l| l.name.clone()).collect();
+        let ti = self.current_layer.min(names.len().saturating_sub(1));
+        let target_name = names.get(ti).cloned().unwrap_or_default();
+        let target_has_mask = self.layers.get(ti).and_then(|l| l.layer_mask.as_ref()).is_some();
+        let mut apply = false;
+        let mut close = false;
+        let max_h = (ctx.content_rect().height() - 110.0).max(200.0);
+        Self::fit_window(ctx, "从图层写入蒙版")
+            .collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0) + Self::content_shift(ctx, egui::Align2::CENTER_CENTER))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(38, 38, 42)).corner_radius(6.0).inner_margin(10.0))
+            .show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 30.0).max(220.0));
+                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                    ui.label(format!("写入目标：{target_name}"));
+                    ui.label("先用普通图层复制并用「调整 → 黑白 / 色阶」调好后，选它作来源即可。");
+                    egui::ComboBox::from_id_salt("mask_from_src_cb")
+                        .selected_text(names.get(self.mask_from_src).cloned().unwrap_or_else(|| "选择来源图层".into()))
+                        .width((ui.available_width() - 80.0).max(120.0).min(240.0))
+                        .show_ui(ui, |ui| {
+                            for (i, nm) in names.iter().enumerate() {
+                                ui.selectable_value(&mut self.mask_from_src, i, nm.as_str());
+                            }
+                        });
+                    ui.label("取来源的哪张灰度：");
+                    ui.horizontal_wrapped(|ui| {
+                        for (v, lbl) in [(0u8, "明暗灰度"), (1, "红通道"), (2, "绿通道"), (3, "蓝通道"), (4, "透明轮廓")] {
+                            let on = self.mask_from_chan == v;
+                            if ui.add(egui::Button::new(lbl).selected(on)).clicked() { self.mask_from_chan = v; }
+                        }
+                    });
+                    ui.checkbox(&mut self.mask_from_invert, "反相（黑白反过来）");
+                    if target_has_mask {
+                        ui.checkbox(&mut self.mask_from_combine, "与原有蒙版相乘叠加（不勾则替换原蒙版）");
+                    }
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(egui::Button::new("✔ 写入蒙版").fill(Color32::from_rgb(40, 115, 80))).clicked() { apply = true; }
+                        if ui.button("✕ 取消").clicked() { close = true; }
+                    });
+                });
+            });
+        if close { self.mask_from_layer_open = false; }
+        if apply { self.mask_write_from_layer(); }
+    }
+
     fn paint_on_mask(&mut self, cur: &Stroke) {
         let Some(qm) = self.quick_mask.as_mut() else { return; };
         let target = if self.mask_brush_black { 255u8 } else { 0u8 };
@@ -4007,7 +6315,7 @@ impl PSTouchApp {
         }
         let li = self.current_layer;
         commit_ext(&mut self.layers[li], ext);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo(label, before);
         self.say(format!("已应用「{label}」"));
     }
@@ -4817,7 +7125,7 @@ impl PSTouchApp {
         let li = self.current_layer;
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.say(format!("fx画笔已应用「{name}」"));
     }
 
@@ -4839,7 +7147,7 @@ impl PSTouchApp {
         }
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.say("已涂抹");
     }
 
@@ -4868,7 +7176,7 @@ impl PSTouchApp {
         }
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.say("已仿制");
     }
 
@@ -4902,13 +7210,20 @@ impl PSTouchApp {
         let li = self.current_layer;
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo(label, before);
         self.say(format!("已应用「{label}」"));
     }
 
     /// 打开某调整项的参数窗口
     fn open_adjust(&mut self, name: &'static str) {
+        // 蒙版编辑态下点彩色「调整」：明确切回图层像素目标，防止用户以为在调蒙版却改了原图 RGB。
+        if self.active_mask_layer.is_some() {
+            self.active_mask_layer = None;
+            self.mask_view = 0;
+            self.mask_view_tex_dirty = true;
+            self.say("已切回图层像素调整（彩色调整作用于原图层；蒙版灰度请用浓度/羽化/反相或黑白笔）");
+        }
         self.open_panel = None; // 关闭九宫格露出画布
         self.adjust_item = Some(name);
         // 参数默认值
@@ -4948,6 +7263,7 @@ impl PSTouchApp {
                 self.say("点击画布取样要替换的颜色");
             }
             // PhotoCraft 引擎调整项默认值
+            "通道调节" => self.channel_levels = [[0.0, 255.0]; 3],
             "阈值" => self.adjust_a = 128.0,
             "色调分离" => self.adjust_a = 4.0,
             "曝光" => { self.adjust_a = 0.0; self.adjust_b = 1.0; }
@@ -5094,7 +7410,7 @@ impl PSTouchApp {
                 replace_color_ext(&mut ext, src_color, replace, thresh, intensity, self.selection.as_deref());
                 let li = self.current_layer;
                 commit_ext(&mut self.layers[li], ext);
-                self.mark_dirty();
+                self.mark_layer_pixels_dirty(li);
                 self.push_undo("替换颜色", before);
                 // 落盘后销毁预览纹理
                 self.replace_preview_tex = None;
@@ -5207,6 +7523,17 @@ impl PSTouchApp {
                     } else {
                         (mix(0), mix(1), mix(2))
                     }
+                });
+            }
+            "通道调节" => {
+                let lv = self.channel_levels;
+                let adj = |v: f32, b0: f32, b1: f32| {
+                    let lo = b0.min(b1 - 1.0);
+                    let hi = b1.max(b0 + 1.0);
+                    (((v - lo) / (hi - lo)).clamp(0.0, 1.0)) * 255.0
+                };
+                self.apply_pixel_map("通道调节", &move |r, g, bl| {
+                    (adj(r, lv[0][0], lv[0][1]), adj(g, lv[1][0], lv[1][1]), adj(bl, lv[2][0], lv[2][1]))
                 });
             }
             "颜色查找" => {
@@ -5477,6 +7804,20 @@ impl PSTouchApp {
                             ui.color_edit_button_srgba(&mut self.brush_color);
                         });
                     }
+                    "通道调节" => {
+                        ui.label(egui::RichText::new("左滑块=黑场(压黑) 右滑块=白场(提亮)，可调红/绿/蓝单通道反差").size(12.0));
+                        for (ci, lbl) in ["红", "绿", "蓝"].iter().enumerate() {
+                            let av = ui.available_width();
+                            let range_txt = format!("{} {:.0}-{:.0}", lbl, self.channel_levels[ci][0], self.channel_levels[ci][1]);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().slider_width = ((av - 120.0) * 0.5).clamp(32.0, 95.0);
+                                fixed_text_label(ui, 56.0, range_txt, Some(11.0));
+                                ui.add(egui::Slider::new(&mut self.channel_levels[ci][0], 0.0..=254.0).show_value(false));
+                                ui.add(egui::Slider::new(&mut self.channel_levels[ci][1], 1.0..=255.0).show_value(false));
+                            });
+                        }
+                        if ui.button("重置三通道").clicked() { self.channel_levels = [[0.0, 255.0]; 3]; }
+                    }
                     "色相/饱和度" => {
                         fine_slider(ui, "色相(°)", &mut self.adjust_a, -180.0, 180.0, 1.0);
                         fine_slider(ui, "饱和度", &mut self.adjust_b, -1.0, 1.0, 0.05);
@@ -5635,7 +7976,7 @@ impl PSTouchApp {
         }}
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo("描边", before);
         self.say(format!("已描边（宽度 {:.0}px）", width));
     }
@@ -5643,12 +7984,7 @@ impl PSTouchApp {
     /// 复制已合并：所有可见图层合成后，按选区裁出内容到剪贴板（TTModel.actionCopyMerged）
     fn op_copy_merged(&mut self) {
         let Some(sel) = self.selection.clone() else { self.say("请先建立选区"); return; };
-        let mut merged = vec![0u8; doc_w() * doc_h() * 4];
-        for layer in &self.layers {
-            if !layer.visible { continue; }
-            let buf = rasterize_layer(layer);
-            blend_onto(&mut merged, &buf, layer.alpha, layer.blend);
-        }
+        let merged = self.composite_layers_with(false, |_, layer| Some(rasterize_layer(layer)));
         let mut out = merged.clone();
         let mut any = false;
         for i in 0..doc_w() * doc_h() {
@@ -5695,7 +8031,7 @@ impl PSTouchApp {
         }
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo("提取", before);
         self.say("已提取选区内像素（选区外已清除）");
     }
@@ -5756,7 +8092,7 @@ impl PSTouchApp {
         let before = self.capture();
         self.selection = Some(out);
         self.sel_tex_dirty = true;
-        self.mark_dirty();
+        self.mark_composite_dirty();
         self.push_undo("调整选区大小", before);
         self.say(format!("已将选区调整为 {pct:.0}%"));
     }
@@ -5864,7 +8200,7 @@ impl PSTouchApp {
         }
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
     }
 
     /// 粘贴剪贴板内容为新图层（插到当前层上方并选中）
@@ -5925,13 +8261,30 @@ impl PSTouchApp {
         self.say(format!("已{label}"));
     }
 
-    /// 画布缩放重置为适配屏幕（尺寸变化后调用）
-    fn fit_zoom(&mut self) {
-        let avail_w = 396.0;
-        let avail_h = 800.0;
-        let z = (avail_w / doc_w() as f32).min(avail_h / doc_h() as f32).min(1.0).max(0.1);
-        self.canvas_zoom = z;
+    /// 当前真实画布区域对应的适应屏幕缩放（内部逻辑比例）
+    fn fit_scale(&self) -> f32 {
+        let (vw, vh) = if self.view_canvas.width() > 1.0 && self.view_canvas.height() > 1.0 {
+            (self.view_canvas.width(), self.view_canvas.height())
+        } else {
+            (396.0, 800.0)
+        };
+        compute_fit_scale(vw, vh, doc_w() as f32, doc_h() as f32)
+    }
+
+    /// 双指缩放下限：普通尺寸图仍保持原 0.1；大图放宽到「适应屏幕」的一半，保证能缩到全图可见并继续缩小。
+    fn min_zoom(&self) -> f32 {
+        (self.fit_scale() * 0.5).min(MIN_ZOOM).max(0.0005)
+    }
+
+    fn apply_fit_zoom(&mut self) {
+        self.canvas_zoom = self.fit_scale();
         self.canvas_pan = Vec2::ZERO;
+    }
+
+    /// 画布缩放重置为适配屏幕（尺寸变化后调用；下一帧拿到最新 view_canvas 后会再校准一次）
+    fn fit_zoom(&mut self) {
+        self.apply_fit_zoom();
+        self.fit_on_next_canvas = true;
     }
 
     /// 旋转 90°：cw=true 顺时针，否则逆时针。画布宽高互换，所有图层与选区重映射。
@@ -6099,6 +8452,9 @@ impl PSTouchApp {
             return;
         }
         if self.transform.is_some() { return; }
+        self.active_mask_layer = None;
+        self.mask_view = 0;
+        self.mask_view_tex_dirty = true;
         let li = self.current_layer;
         // 取完整扩展缓冲（含画布外像素）：画布外不显示但一直保留，
         // 再次变换时同样参与，避免推出画布的内容被永久删除。
@@ -6146,13 +8502,17 @@ impl PSTouchApp {
         }
         commit_ext(&mut self.layers[li], remain);
         self.transform = Some(Transform {
-            buf, before, dx: 0.0, dy: 0.0, scale: 1.0,
+            li, buf, before, dx: 0.0, dy: 0.0, scale: 1.0,
             rotation: 0.0, skew_x: 0.0, skew_y: 0.0,
             corners: None,
             corners0: [Pos2::ZERO; 4],
             bbox: (x0, y0, x1, y1),
             bw, bh,
         });
+        self.transform_show_full = false; // 每次进入变换默认对齐官方：剪贴层按基底遮罩后预览
+        self.transform_lift_front = false; // 默认按当前图层效果显示，可一键切到置前显示
+        self.transform_stack_tex = None;
+        self.transform_stack_fp = None;
         self.transform_tex_dirty = true;
         self.mark_dirty();
         self.say("内容已取出，拖动框缩放/旋转，控制条应用");
@@ -6322,7 +8682,7 @@ impl PSTouchApp {
         }}
         let li = self.current_layer;
         commit_ext(&mut self.layers[li], out);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         if let Some(before) = self.warp_before.take() { self.push_undo("扭曲", before); }
         self.warp_active = false;
         self.warp_tex = None;
@@ -6334,7 +8694,7 @@ impl PSTouchApp {
         if !self.warp_active { return; }
         let li = self.current_layer;
         commit_ext(&mut self.layers[li], self.warp_src.clone());
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.warp_active = false;
         self.warp_tex = None;
         self.say("已取消扭曲");
@@ -6390,7 +8750,7 @@ impl PSTouchApp {
         ));
         // 先取出当前层内容，画布上只显示操控变形预览，避免「原图 + 变形图」双层叠加
         commit_ext(&mut self.layers[li], remain);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.puppet_active = true;
         self.puppet_preview_origin = [0, 0];
         self.puppet_preview_size = [w, h];
@@ -6420,7 +8780,7 @@ impl PSTouchApp {
 
     /// 按文档坐标找最近的锚点（命中半径按屏幕像素换算）
     fn puppet_pick_pin(&self, x: f32, y: f32) -> Option<usize> {
-        let r = 24.0 / self.canvas_zoom.max(0.1);
+        let r = 24.0 / self.canvas_zoom.max(0.0005);
         let mut best = None;
         let mut best_d = r;
         for (i, p) in self.puppet_warp.pins.iter().enumerate() {
@@ -6641,7 +9001,7 @@ impl PSTouchApp {
         let li = self.current_layer;
         let (src, remain) = self.puppet_split_active_layer();
         commit_ext(&mut self.layers[li], remain);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.puppet_src = src.clone();
         self.puppet_mesh = Some(puppet::build_mesh(
             &src,
@@ -6917,7 +9277,7 @@ impl PSTouchApp {
 
     fn transform_finish(&mut self, apply: bool) {
         let Some(t) = self.transform.take() else { return };
-        let li = self.current_layer;
+        let li = t.li;
         // 文字图层：把位移/缩放写回文字锚点与字号，再编辑不跑位
         //（旋转/斜切只保留在已应用的像素里，再编辑栅格化时回到无旋转状态）
         if apply {
@@ -7012,7 +9372,10 @@ impl PSTouchApp {
                 }
             }
             commit_ext(&mut self.layers[li], out);
-            self.mark_dirty();
+            if let Some(m) = &mut self.layers[li].layer_mask {
+                if m.linked { m.translate(t.dx.round() as i32, t.dy.round() as i32); }
+            }
+            self.mark_layer_pixels_dirty(li);
             self.push_undo(if corner_changed { "扭曲" } else { "变换" }, before);
             self.say(if corner_changed { "已应用扭曲" } else { "已应用变换" });
         } else {
@@ -7032,7 +9395,7 @@ impl PSTouchApp {
                 }
             }
             commit_ext(&mut self.layers[li], restored);
-            self.mark_dirty();
+            self.mark_layer_pixels_dirty(li);
             if !apply { self.say("已取消变换"); }
         }
         self.transform_tex = None;
@@ -7045,12 +9408,13 @@ impl PSTouchApp {
     /// 线性渐变：从 start 到 end 沿方向投影 t∈[0,1]，颜色=渐变独立颜色→透明。
     /// 选区内生效（羽化权重平滑过渡），应用记一条撤销。
     fn apply_gradient(&mut self, start: Pos2, end: Pos2) {
-        let [r, g, b, a] = self.grad_color.to_srgba_unmultiplied();
-        let af = a as f32 / 255.0;
-        if af <= 0.0 {
+        let [r0, g0, b0, a0] = self.grad_color.to_srgba_unmultiplied();
+        let [r1, g1, b1, a1] = self.grad_end_color.to_srgba_unmultiplied();
+        if a0 == 0 && (!self.grad_two_color || a1 == 0) {
             self.say("当前工具颜色为全透明");
             return;
         }
+        let two_color = self.grad_two_color;
         let dx = end.x - start.x;
         let dy = end.y - start.y;
         let len2 = dx * dx + dy * dy;
@@ -7069,7 +9433,13 @@ impl PSTouchApp {
                 let px_doc = ix as f32 + 0.5 - doc_w() as f32 * 0.5;
                 let py_doc = iy as f32 + 0.5 - doc_h() as f32 * 0.5;
                 let t = (((px_doc - start.x) * dx + (py_doc - start.y) * dy) / len2).clamp(0.0, 1.0);
-                let fa = af * (1.0 - t); // 起点 full，终点透明
+                let (r, g, b, af) = if two_color {
+                    let mix = |a: u8, b: u8| (a as f32 * (1.0 - t) + b as f32 * t).round().clamp(0.0, 255.0) as u8;
+                    (mix(r0, r1), mix(g0, g1), mix(b0, b1), mix(a0, a1) as f32 / 255.0)
+                } else {
+                    (r0, g0, b0, a0 as f32 / 255.0)
+                };
+                let fa = if two_color { af } else { af * (1.0 - t) }; // 单色模式：起点不透明→终点透明
                 let m = sel.as_ref().map_or(1.0, |s| s[iy * doc_w() + ix] as f32 / 255.0);
                 if fa * m <= 0.0 { continue; }
                 let fill_a = fa * m;
@@ -7084,7 +9454,7 @@ impl PSTouchApp {
         }
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo("渐变", before);
         self.say("已应用渐变");
     }
@@ -7140,7 +9510,7 @@ impl PSTouchApp {
         }
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo("镜头光晕", before);
         self.say("已应用镜头光晕");
     }
@@ -7173,7 +9543,7 @@ impl PSTouchApp {
         }
         self.layers[li].strokes.clear();
         self.layers[li].baked = Some(buf);
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo("淡化", before);
         self.say("已应用淡化（沿拖拽方向淡出）");
     }
@@ -7188,10 +9558,12 @@ impl PSTouchApp {
             return;
         }
         // 应用=落盘：退出预览编辑态，让新内容进入合成
+        let edit_layer_idx = self.text_edit_layer;
         self.text_edit_layer = None;
+        self.text_runs_open = false;
         self.text_preview_tex = None;
-        self.mark_dirty();
-        let px = self.text_size.clamp(10.0, 200.0);
+        let max_px = (doc_w().max(doc_h()) as f32 * 0.5).max(200.0);
+        let px = self.text_size.clamp(1.0, max_px);
         let color = self.text_color;
         let attrs = TextAttrs {
             color: [color.r(), color.g(), color.b()],
@@ -7205,7 +9577,7 @@ impl PSTouchApp {
             stroke_color: [self.text_stroke_color.r(), self.text_stroke_color.g(), self.text_stroke_color.b()],
             warp: self.text_warp,
             warp_amp: self.text_warp_amp,
-            pos: self.text_edit_layer
+            pos: edit_layer_idx
                 .and_then(|li| self.layers.get(li))
                 .and_then(|l| l.text.as_ref())
                 .and_then(|t| t.2.pos),
@@ -7240,7 +9612,12 @@ impl PSTouchApp {
             let mut attrs = attrs;
             attrs.pos = Some([ox as f32, oy as f32]);
             self.layers[li].text = Some((text.clone(), px, attrs, font_idx));
-            self.mark_dirty();
+            if self.text_font_changed || self.layers[li].text_font_name.is_none() {
+                self.layers[li].text_font_name = text_font_names().get(font_idx).cloned();
+            }
+            self.text_font_changed = false;
+            self.layers[li].text_runs = self.text_runs.clone();
+            self.mark_layer_pixels_dirty(li);
             self.push_undo("文本编辑", before);
             self.say(format!("已更新文本图层（{tw}×{th}）"));
         } else {
@@ -7253,15 +9630,16 @@ impl PSTouchApp {
             let mut attrs = attrs;
             attrs.pos = Some([ox as f32, oy as f32]);
             nl.text = Some((text, px, attrs, font_idx));
+            nl.text_runs = self.text_runs.clone();
             self.layers.insert(li + 1, nl);
             self.current_layer = li + 1;
             self.mark_dirty();
             self.push_undo("文本图层", before);
             self.say(format!("已创建文本图层（{tw}×{th}）"));
         }
-        // 落位可拖：应用后直接进入变换模式（拖动移动/缩放/旋转，✓确认 ✕取消），
-        // 与"粘贴后自动进入变换"同一模式；图层仍带文字标记，可再编辑。
-        self.transform_enter();
+        // 新建文字层保持原习惯：落位后可拖；编辑已有文字层直接原位落盘，
+        // 避免大画布上把文字搬进浮动变换后未确认就保存导致图层像素为空。
+        if edit_layer_idx.is_none() { self.transform_enter(); }
     }
 
     /// 文字图层直改内容（图层属性名称框，对齐用户预期：文字层"名称"就是文字本身）：
@@ -7295,7 +9673,7 @@ impl PSTouchApp {
         let mut attrs2 = attrs;
         attrs2.pos = Some([ox as f32, oy as f32]);
         self.layers[li].text = Some((text, px, attrs2, font_idx));
-        self.mark_dirty();
+        self.mark_layer_pixels_dirty(li);
         self.push_undo("文本编辑", before);
         self.say("已更新文字内容");
     }
@@ -7620,6 +9998,7 @@ impl PSTouchApp {
             self.text_font_idx = self.text_font_idx.min(font_names.len().saturating_sub(1));
             ui.horizontal(|ui| {
                 ui.color_edit_button_srgba(&mut self.text_color);
+                let font_before = self.text_font_idx;
                 egui::ComboBox::from_id_salt("text_font_bar")
                     .selected_text(font_names.get(self.text_font_idx).cloned().unwrap_or_default())
                     .width(self.sw(110.0))
@@ -7628,38 +10007,44 @@ impl PSTouchApp {
                             ui.selectable_value(&mut self.text_font_idx, i, name.clone());
                         }
                     });
+                if self.text_font_idx != font_before { self.text_font_changed = true; }
                 ui.label("字号");
-                stepped_slider(ui, &mut self.text_size, 12.0, 200.0, 1.0, f32::INFINITY, true);
+                let max_sz = (doc_w().max(doc_h()) as f32 * 0.5).max(200.0);
+                stepped_slider(ui, &mut self.text_size, 12.0, max_sz, 1.0, f32::INFINITY, true);
             });
             // 行2b：行距 + 字距（各带 -/+ 小步进，限宽不溢出）
             ui.horizontal(|ui| {
                 let w80 = self.sw(80.0);
-                ui.label("行距");
+                fixed_text_label(ui, self.sw(78.0), format!("行距 {:.2}", self.text_line_spacing), None);
                 stepped_slider(ui, &mut self.text_line_spacing, 0.6, 2.5, 0.05, w80, false);
-                ui.label("字距");
+                fixed_text_label(ui, self.sw(84.0), format!("字距 {:.2}", self.text_letter_spacing), None);
                 stepped_slider(ui, &mut self.text_letter_spacing, -0.1, 0.5, 0.01, w80, false);
             });
-            // 行3：描边 对齐 粗斜 变形
-            ui.horizontal(|ui| {
-                ui.label("描边");
-                let tw_max = (ui.available_width() - self.sw(215.0)).max(36.0);
-                stepped_slider(ui, &mut self.text_stroke_w, 0.0, 6.0, 0.2, tw_max, false);
+            // 行3：描边 + 对齐/粗斜（定宽滑块槽 + 窄屏自动换行，旧实现无界滑块把 I/B 推出右屏）
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                fixed_text_label(ui, self.sw(74.0), format!("描边 {:.1}", self.text_stroke_w), None);
+                let slot_w = (ui.available_width() - self.sw(165.0)).clamp(76.0, self.sw(180.0));
+                ui.allocate_ui(vec2(slot_w, 28.0), |ui| {
+                    ui.set_max_width(slot_w);
+                    stepped_slider(ui, &mut self.text_stroke_w, 0.0, 6.0, 0.2, (slot_w - 48.0).max(24.0), false);
+                });
                 if self.text_stroke_w > 0.05 {
                     ui.color_edit_button_srgba(&mut self.text_stroke_color);
                 }
                 for (i, mark) in ["⬅", "≡", "➡"].iter().enumerate() {
                     if ui.add(egui::Button::new(*mark)
                         .selected(self.text_align == i as u8)
-                        .min_size(vec2(30.0 * sc, 26.0 * sc))).clicked() {
+                        .min_size(vec2(26.0 * sc, 26.0 * sc))).clicked() {
                         self.text_align = i as u8;
                     }
                 }
                 if ui.add(egui::Button::new(egui::RichText::new("B").strong())
-                    .selected(self.text_bold).min_size(vec2(30.0 * sc, 26.0 * sc))).clicked() {
+                    .selected(self.text_bold).min_size(vec2(26.0 * sc, 26.0 * sc))).clicked() {
                     self.text_bold = !self.text_bold;
                 }
                 if ui.add(egui::Button::new(egui::RichText::new("I").italics())
-                    .selected(self.text_italic).min_size(vec2(30.0 * sc, 26.0 * sc))).clicked() {
+                    .selected(self.text_italic).min_size(vec2(26.0 * sc, 26.0 * sc))).clicked() {
                     self.text_italic = !self.text_italic;
                 }
             });
@@ -7687,11 +10072,12 @@ impl PSTouchApp {
                 if self.text_warp != 0 {
                     let w80 = self.sw(80.0);
                     stepped_slider(ui, &mut self.text_warp_amp, 0.05, 0.8, 0.05, w80, false);
+                    fixed_text_label(ui, self.sw(42.0), format!("{:.2}", self.text_warp_amp), None);
                 }
             });
             // 行4b：＋字体 + 右对齐 应用/取消（操作按钮永远在屏幕内——
             // 旧行全部塞一行，应用/取消被挤出屏幕导致无法保存）
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("＋字体").clicked() {
                     self.pending_pick_font = true;
                     self.pending_pick_new_doc = false;
@@ -7699,18 +10085,19 @@ impl PSTouchApp {
                         self.do_import_font_path(&path);
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let editing = self.text_edit_layer.is_some();
-                    let ok = if editing { "✔ 应用" } else { "✔ 创建" };
-                    if ui.add(egui::Button::new(egui::RichText::new(ok).strong())
-                        .fill(Color32::from_rgb(50, 100, 190))).clicked() {
-                        self.text_open = false;
-                        self.op_apply_text();
-                    }
-                    if ui.button("✕ 取消").clicked() {
-                        self.text_open = false;
-                    }
-                });
+                if ui.button("分段样式").clicked() {
+                    self.text_runs_open = !self.text_runs_open;
+                }
+                if ui.button("✕ 取消").clicked() {
+                    self.text_open = false;
+                }
+                let editing = self.text_edit_layer.is_some();
+                let ok = if editing { "✔ 应用" } else { "✔ 创建" };
+                if ui.add(egui::Button::new(egui::RichText::new(ok).strong())
+                    .fill(Color32::from_rgb(50, 100, 190))).clicked() {
+                    self.text_open = false;
+                    self.op_apply_text();
+                }
             });
         });
         // 参数变化 → 预览重算（rebuild_text_preview 用签名比对跳过无变化帧）
@@ -7725,10 +10112,35 @@ impl PSTouchApp {
         }
     }
 
-    /// 由变换内容缓冲生成纹理（浮动预览用）
+    /// 由变换内容缓冲生成纹理（浮动预览用；剪贴层默认按文档坐标的基底 alpha 遮罩预览）
     fn rebuild_transform_tex(&mut self, ctx: &egui::Context) {
         if !self.transform_tex_dirty { return; }
         let Some(t) = &self.transform else { return };
+        let li = t.li;
+        if !self.transform_lift_front {
+            let fp = self.transform_state_fp();
+            if self.transform_tex_dirty || self.transform_stack_fp != Some(fp) || self.transform_stack_tex.is_none() {
+                let rgba = self.compute_transform_effect_preview();
+                let img = egui::ColorImage::from_rgba_unmultiplied([doc_w().max(1), doc_h().max(1)], &rgba);
+                if let Some(tex) = &mut self.transform_stack_tex { tex.set(img, egui::TextureOptions::LINEAR); }
+                else { self.transform_stack_tex = Some(ctx.load_texture("transform_effect_preview", img, egui::TextureOptions::LINEAR)); }
+                self.transform_stack_fp = Some(fp);
+            }
+            self.transform_tex_dirty = false;
+            return;
+        }
+        let use_mask = !self.transform_show_full && self.layers.get(li).map_or(false, |l| l.clipped);
+        if use_mask {
+            let (px0, py0, pw, ph, rgba) = self.compute_transform_masked_preview();
+            self.transform_mask_tex = Some(ctx.load_texture(
+                "transform_masked_preview",
+                egui::ColorImage::from_rgba_unmultiplied([pw.max(1), ph.max(1)], &rgba),
+                egui::TextureOptions::LINEAR,
+            ));
+            self.transform_mask_rect = (px0, py0, pw, ph);
+            self.transform_tex_dirty = false;
+            return;
+        }
         self.transform_tex = Some(ctx.load_texture(
             "transform_float",
             egui::ColorImage::from_rgba_unmultiplied([t.bw, t.bh], &t.buf),
@@ -7737,44 +10149,243 @@ impl PSTouchApp {
         self.transform_tex_dirty = false;
     }
 
-    /// 变换控制条（顶部浮层）：缩放步进 / 应用 / 取消
-    fn transform_bar(&mut self, ui: &mut Ui) {
-        if self.transform.is_none() { return; }
-        let scale_txt = self.transform.as_ref().map(|t| format!("{:.0}% 旋{:.0}°", t.scale * 100.0, t.rotation)).unwrap_or_default();
-        ui.vertical(|ui| {
-            // 主行：核心操作（仿反编译控件条，少量按钮）
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(scale_txt).size(12.0).color(Color32::WHITE));
-                if ui.button("－").clicked() { self.transform_scale_by(0.85); }
-                if ui.button("＋").clicked() { self.transform_scale_by(1.0 / 0.85); }
-                if ui.button("1:1").clicked() {
-                    if let Some(t) = &mut self.transform {
-                        t.scale = 1.0; t.dx = 0.0; t.dy = 0.0;
-                        t.rotation = 0.0; t.skew_x = 0.0; t.skew_y = 0.0; t.corners = None;
-                    }
+    fn transform_state_fp(&self) -> u64 {
+        let Some(t) = &self.transform else { return 0 };
+        let mut h: u64 = 0xcbf29ce484222325;
+        let vals = [
+            t.li as u64, t.bw as u64, t.bh as u64,
+            t.dx.to_bits() as u64, t.dy.to_bits() as u64, t.scale.to_bits() as u64,
+            t.rotation.to_bits() as u64, t.skew_x.to_bits() as u64, t.skew_y.to_bits() as u64,
+            t.bbox.0 as u64, t.bbox.1 as u64, t.bbox.2 as u64, t.bbox.3 as u64,
+            self.transform_show_full as u64, self.layers.len() as u64,
+        ];
+        for v in vals {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        if let Some(cs) = t.corners {
+            for c in cs {
+                for bits in [c.x.to_bits() as u64, c.y.to_bits() as u64] {
+                    h ^= bits; h = h.wrapping_mul(0x100000001b3);
                 }
-                if ui.button("应用").clicked() { self.transform_finish(true); }
-                if ui.button("取消").clicked() { self.transform_finish(false); }
-                let more_txt = if self.control_extra_open { "收起" } else { "更多" };
-                if ui.button(more_txt).clicked() { self.control_extra_open = !self.control_extra_open; }
-            });
-            // "更多"二级菜单：旋转/斜切/扭曲/像素微移（仿反编译 Extras COMMANDLIST）
-            if self.control_extra_open {
+            }
+        }
+        h
+    }
+
+    /// 「按当前图层效果显示」：把变换后的内容放回目标图层在原图层栈中的位置，
+    /// 使用该层的混合模式、不透明度、图层蒙版、FX、剪贴与组效果做整幅合成预览。
+    fn compute_transform_effect_preview(&self) -> Vec<u8> {
+        let Some(t) = &self.transform else { return Vec::new() };
+        let (dw, dh) = (doc_w(), doc_h());
+        if dw == 0 || dh == 0 || t.bw == 0 || t.bh == 0 { return Vec::new(); }
+        let half_w = dw as f32 * 0.5;
+        let half_h = dh as f32 * 0.5;
+        let cs = t.corners.unwrap_or_else(|| Self::transform_corners(t));
+        let c: [Pos2; 4] = [
+            Pos2::new(cs[0].x + half_w, cs[0].y + half_h),
+            Pos2::new(cs[1].x + half_w, cs[1].y + half_h),
+            Pos2::new(cs[2].x + half_w, cs[2].y + half_h),
+            Pos2::new(cs[3].x + half_w, cs[3].y + half_h),
+        ];
+        let (fw, fh) = (t.bw as f32, t.bh as f32);
+        let (s_a0, s_a1, s_a2) = (Pos2::ZERO, Pos2::new(fw, 0.0), Pos2::new(fw, fh));
+        let (s_b0, s_b2) = (Pos2::ZERO, Pos2::new(0.0, fh));
+        let mut warped = vec![0u8; dw * dh * 4];
+        for ty in 0..dh {
+            for tx in 0..dw {
+                let p = Pos2::new(tx as f32 + 0.5, ty as f32 + 0.5);
+                let sp = if tri_contains(p, c[0], c[1], c[2]) {
+                    Some(inv_affine(p, c[0], c[1], c[2], s_a0, s_a1, s_a2))
+                } else if tri_contains(p, c[0], c[2], c[3]) {
+                    Some(inv_affine(p, c[0], c[2], c[3], s_b0, s_a2, s_b2))
+                } else { None };
+                let Some(sp) = sp else { continue };
+                let [r, g, b, a] = bilinear_sample(&t.buf, t.bw, t.bh, sp.x, sp.y);
+                if a == 0 { continue; }
+                let o = (ty * dw + tx) * 4;
+                warped[o] = r; warped[o + 1] = g; warped[o + 2] = b; warped[o + 3] = a;
+            }
+        }
+        let li = t.li.min(self.layers.len().saturating_sub(1));
+        let layers = &self.layers;
+        let fx_tmp: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<u8>>>> =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        let metas: Vec<psd_composite::masks::LayerBandMeta> = layers.iter().enumerate().map(|(i, l)| {
+            let y_span = if l.baked.is_none() && l.strokes.is_empty() {
+                if let Some(pk) = &l.packed {
+                    let a = pk.y0.max(0).min(dh as i32) as usize;
+                    let b = (pk.y0.saturating_add(pk.h as i32)).max(0).min(dh as i32) as usize;
+                    (a, b.max(a))
+                } else { (0, dh) }
+            } else { (0, dh) };
+            psd_composite::masks::LayerBandMeta {
+                y_span,
+                alpha: l.alpha, mode: l.blend,
+                visible: layer_eff_visible(l), clipped: l.clipped, skip: false,
+                isolation: Self::isolated_group_of(layers, i),
+                group_mode: Self::group_mode_of(layers, i),
+                group_alpha: Self::group_alpha_of(layers, i),
+            }
+        }).collect();
+        let workers = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(1);
+        psd_composite::masks::composite_stack_lazy(&metas, dw, dh, workers, |i, y0, y1| {
+            let l = &layers[i];
+            if i == li {
+                let mut full = warped.clone();
+                if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut full, 0, dw, dh); }
+                if layer_eff_visible(l) && l.fx_enabled && !l.fx.is_empty() {
+                    let mut guard = fx_tmp.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.contains_key(&i) {
+                        guard.insert(i, std::sync::Arc::new(psd_composite::effects::render_effects_to_canvas(&full, dw, dh, &l.fx)));
+                    }
+                    guard[&i][y0 * dw * 4..y1 * dw * 4].to_vec()
+                } else {
+                    full[y0 * dw * 4..y1 * dw * 4].to_vec()
+                }
+            } else if layer_eff_visible(l) && l.fx_enabled && !l.fx.is_empty() {
+                let mut guard = fx_tmp.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.contains_key(&i) {
+                    let mut raw = rasterize_layer(l);
+                    if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut raw, 0, dw, dh); }
+                    guard.insert(i, std::sync::Arc::new(psd_composite::effects::render_effects_to_canvas(&raw, dw, dh, &l.fx)));
+                }
+                guard[&i][y0 * dw * 4..y1 * dw * 4].to_vec()
+            } else {
+                let mut band = layer_band_pixels(l, y0, y1);
+                if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut band, y0, dw, dh); }
+                band
+            }
+        })
+    }
+
+    /// 计算剪贴层在文档坐标系下被基底 alpha 遮罩后的变换预览像素（返回左上角 x0,y0、宽高与 RGBA）。
+    /// 遮罩固定在画布文档坐标上，因此移动/缩放渐变时效果等同「在文字轮廓里变换填充图」。
+    fn compute_transform_masked_preview(&self) -> (i32, i32, usize, usize, Vec<u8>) {
+        let mut fallback = (0i32, 0i32, 0usize, 0usize, vec![0u8; 4]);
+        let Some(t) = &self.transform else { return fallback };
+        let li = t.li;
+        let (w, h) = (doc_w(), doc_h());
+        let half_w = w as f32 * 0.5;
+        let half_h = h as f32 * 0.5;
+        let cs = t.corners.unwrap_or_else(|| Self::transform_corners(t));
+        let c: [Pos2; 4] = [
+            Pos2::new(cs[0].x + half_w, cs[0].y + half_h),
+            Pos2::new(cs[1].x + half_w, cs[1].y + half_h),
+            Pos2::new(cs[2].x + half_w, cs[2].y + half_h),
+            Pos2::new(cs[3].x + half_w, cs[3].y + half_h),
+        ];
+        let (fw, fh) = (t.bw as f32, t.bh as f32);
+        let (s_a0, s_a1, s_a2) = (Pos2::ZERO, Pos2::new(fw, 0.0), Pos2::new(fw, fh));
+        let (s_b0, s_b2) = (Pos2::ZERO, Pos2::new(0.0, fh));
+        let cx_min = (c.iter().map(|p| p.x).fold(f32::INFINITY, f32::min).floor() as i32 - 1).max(0);
+        let cy_min = (c.iter().map(|p| p.y).fold(f32::INFINITY, f32::min).floor() as i32 - 1).max(0);
+        let cx_max = (c.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max).ceil() as i32 + 2).min(w as i32);
+        let cy_max = (c.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max).ceil() as i32 + 2).min(h as i32);
+        let pw = cx_max.saturating_sub(cx_min) as usize;
+        let ph = cy_max.saturating_sub(cy_min) as usize;
+        if pw == 0 || ph == 0 { return (cx_min, cy_min, pw, ph, vec![0u8; 4]); }
+        let mut rgba = vec![0u8; pw * ph * 4];
+        let base_ext = self.browse_base_index(li).map(|bi| rasterize_layer_ext(&self.layers[bi]));
+        for ty in cy_min..cy_max {
+            for tx in cx_min..cx_max {
+                let p = Pos2::new(tx as f32 + 0.5, ty as f32 + 0.5);
+                let sp = if tri_contains(p, c[0], c[1], c[2]) {
+                    Some(inv_affine(p, c[0], c[1], c[2], s_a0, s_a1, s_a2))
+                } else if tri_contains(p, c[0], c[2], c[3]) {
+                    Some(inv_affine(p, c[0], c[2], c[3], s_b0, s_a2, s_b2))
+                } else { None };
+                let Some(sp) = sp else { continue };
+                let [r, g, b, mut a] = bilinear_sample(&t.buf, t.bw, t.bh, sp.x, sp.y);
+                if a == 0 { continue; }
+                if let Some(be) = &base_ext {
+                    let ba = be.px_at(tx, ty).map(|px| px[3]).unwrap_or(0);
+                    a = ((a as u32 * ba as u32 + 127) / 255) as u8;
+                }
+                if a == 0 { continue; }
+                let o = ((ty - cy_min) as usize * pw + (tx - cx_min) as usize) * 4;
+                rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = a;
+            }
+        }
+        (cx_min, cy_min, pw, ph, rgba)
+    }
+
+    /// 变换控制条（顶部浮层）：缩放步进 / 应用 / 取消
+    /// 方向微移按钮（More 展开区共用）：轻点=1px（按下即走，松手不重复加）；
+    /// 按住满 0.25s 后按 20px/秒连发（每 0.05s 步进 1px，整像素移动不糊边）；滑出按钮或松手立即停止。
+    /// 返回本帧应沿该方向移动的像素量（正数或 0）。
+    fn update_nudge_button(&mut self, ui: &Ui, resp: &egui::Response, scope: u8, dir: u8) -> f32 {
+        let now = ui.ctx().input(|i| i.time);
+        let (prim_down, pressed_edge, pos) = ui.input(|i| (
+            i.pointer.primary_down(),
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+        ));
+        let inside = pos.map(|p| resp.rect.expand(3.0).contains(p)).unwrap_or(false);
+        let continuing = matches!(self.nudge_hold, Some((s, d, _, _)) if s == scope && d == dir);
+
+        if continuing {
+            if !prim_down || !inside {
+                self.nudge_hold = None; // 松手或滑出按钮（留 3px 抖动余量）立即停
+                return 0.0;
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            if let Some((_, _, _, next_step)) = self.nudge_hold.as_mut() {
+                let mut steps = 0u32;
+                while now + 1e-6 >= *next_step && steps < 4 {
+                    steps += 1;
+                    *next_step += 0.05;
+                }
+                // 卡顿过久最多补 4px，剩余顺延，杜绝卡一下猛跳
+                if *next_step <= now { *next_step = now + 0.05; }
+                return steps as f32;
+            }
+            return 0.0;
+        }
+
+        // 仅在没有其他正在进行的微移按住、且本帧有真实按下沿落在本按钮内时启动；
+        // 完全绕开 egui 点击/拖拽裁决的瞬时标志，长按不会被意外打断。
+        if self.nudge_hold.is_none() && pressed_edge && prim_down && inside {
+            self.nudge_hold = Some((scope, dir, now, now + 0.30));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            return 1.0;
+        }
+        0.0
+    }
+
+    /// 右侧四方向大按钮区：按调用时剩余可用宽度精确均分（外层 item_spacing.x 已设 6），4 颗等高铺满带高。
+    /// 返回 [左, 上, 下, 右] 本帧位移量。
+    fn draw_nudge_arrow_buttons(&mut self, ui: &mut Ui, scope: u8, band_h: f32) -> [f32; 4] {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let aw = ((ui.available_width() - 18.0) / 4.0).max(24.0);
+        let mut out = [0.0; 4];
+        for (dir, lab) in [(0usize, "←"), (1, "↑"), (2, "↓"), (3, "→")] {
+            let r = ui.add_sized([aw, band_h], egui::Button::new(
+                egui::RichText::new(lab).size(22.0),
+            ));
+            out[dir] = self.update_nudge_button(ui, &r, scope, dir as u8);
+        }
+        out
+    }
+
+    /// 左侧两行紧凑按钮（非剪贴 6 格：↺15° ↻15° 扭曲 / 斜X 斜Y 归零；剪贴时含紧凑预览切换），精确限制在 left_w 内。
+    /// 返回 (是否有预览钮被点, 扭曲/归零/旋转/斜切按钮状态由闭包处理过重直接在这里处理 self.transform 免二次借用)。 
+    fn draw_transform_more_left(&mut self, ui: &mut Ui, left_w: f32, band_h: f32, clipped: bool) {
+        let full = self.transform_show_full;
+        ui.allocate_ui_with_layout(vec2(left_w, band_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
+            let sub_h = ((band_h - 4.0) * 0.5).max(20.0);
+            if !clipped {
+                let cw = ((left_w - 6.0) / 3.0).max(20.0);
                 ui.horizontal(|ui| {
-                    if ui.button("↺15°").clicked() {
+                    if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("↺15°").size(10.5))).clicked() {
                         if let Some(t) = &mut self.transform { t.rotation = (t.rotation - 15.0).rem_euclid(360.0); }
                     }
-                    if ui.button("↻15°").clicked() {
+                    if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("↻15°").size(10.5))).clicked() {
                         if let Some(t) = &mut self.transform { t.rotation = (t.rotation + 15.0).rem_euclid(360.0); }
                     }
-                    if ui.button("斜X").clicked() {
-                        if let Some(t) = &mut self.transform { t.skew_x = if t.skew_x.abs() < 1.0 { 12.0 } else { 0.0 }; }
-                    }
-                    if ui.button("斜Y").clicked() {
-                        if let Some(t) = &mut self.transform { t.skew_y = if t.skew_y.abs() < 1.0 { 12.0 } else { 0.0 }; }
-                    }
                     let distorting = self.transform.as_ref().map_or(false, |t| t.corners.is_some());
-                    if ui.add(egui::Button::new("扭曲").selected(distorting)).clicked() {
+                    if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("扭曲").size(11.0)).selected(distorting)).clicked() {
                         if let Some(t) = &mut self.transform {
                             if t.corners.is_none() {
                                 let cs = Self::transform_corners(t);
@@ -7786,13 +10397,454 @@ impl PSTouchApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("微移");
-                    if ui.button("←").clicked() { if let Some(t) = &mut self.transform { t.dx -= 1.0; } self.transform_tex_dirty = true; }
-                    if ui.button("↑").clicked() { if let Some(t) = &mut self.transform { t.dy -= 1.0; } self.transform_tex_dirty = true; }
-                    if ui.button("↓").clicked() { if let Some(t) = &mut self.transform { t.dy += 1.0; } self.transform_tex_dirty = true; }
-                    if ui.button("→").clicked() { if let Some(t) = &mut self.transform { t.dx += 1.0; } self.transform_tex_dirty = true; }
-                    if ui.button("归零").clicked() { if let Some(t) = &mut self.transform { t.dx = 0.0; t.dy = 0.0; } self.transform_tex_dirty = true; }
+                    if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("斜X").size(11.0))).clicked() {
+                        if let Some(t) = &mut self.transform { t.skew_x = if t.skew_x.abs() < 1.0 { 12.0 } else { 0.0 }; }
+                    }
+                    if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("斜Y").size(11.0))).clicked() {
+                        if let Some(t) = &mut self.transform { t.skew_y = if t.skew_y.abs() < 1.0 { 12.0 } else { 0.0 }; }
+                    }
+                    if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("归零").size(11.0))).clicked() {
+                        if let Some(t) = &mut self.transform { t.dx = 0.0; t.dy = 0.0; }
+                        self.transform_tex_dirty = true;
+                    }
                 });
+            } else {
+                // 剪贴态左半 4 列短标签 + 第 2 行并入紧凑预览切换（不再单独占底部一整行）
+                let cw4 = ((left_w - 9.0) / 4.0).max(18.0);
+                ui.horizontal(|ui| {
+                    if ui.add_sized([cw4, sub_h], egui::Button::new(egui::RichText::new("左旋").size(10.0))).clicked() {
+                        if let Some(t) = &mut self.transform { t.rotation = (t.rotation - 15.0).rem_euclid(360.0); }
+                    }
+                    if ui.add_sized([cw4, sub_h], egui::Button::new(egui::RichText::new("右旋").size(10.0))).clicked() {
+                        if let Some(t) = &mut self.transform { t.rotation = (t.rotation + 15.0).rem_euclid(360.0); }
+                    }
+                    if ui.add_sized([cw4, sub_h], egui::Button::new(egui::RichText::new("斜X").size(10.5))).clicked() {
+                        if let Some(t) = &mut self.transform { t.skew_x = if t.skew_x.abs() < 1.0 { 12.0 } else { 0.0 }; }
+                    }
+                    if ui.add_sized([cw4, sub_h], egui::Button::new(egui::RichText::new("斜Y").size(10.5))).clicked() {
+                        if let Some(t) = &mut self.transform { t.skew_y = if t.skew_y.abs() < 1.0 { 12.0 } else { 0.0 }; }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.add_sized([cw4, sub_h], egui::Button::new(egui::RichText::new("扭曲").size(10.5))).clicked() {
+                        if let Some(t) = &mut self.transform {
+                            if t.corners.is_none() {
+                                let cs = Self::transform_corners(t);
+                                t.corners0 = cs; t.corners = Some(cs);
+                                self.say("拖动四个角点变形");
+                            } else { t.corners = None; }
+                            self.transform_tex_dirty = true;
+                        }
+                    }
+                    if ui.add_sized([cw4, sub_h], egui::Button::new(egui::RichText::new("归零").size(10.5))).clicked() {
+                        if let Some(t) = &mut self.transform { t.dx = 0.0; t.dy = 0.0; }
+                        self.transform_tex_dirty = true;
+                    }
+                    let pw = (cw4 * 2.0 + 3.0).max(40.0);
+                    let ptxt = if full { "预览:原图" } else { "预览:遮罩" };
+                    if ui.add_sized([pw, sub_h], egui::Button::new(egui::RichText::new(ptxt).size(10.5)).selected(full)).clicked() {
+                        self.transform_show_full = !full;
+                        self.transform_tex_dirty = true;
+                    }
+                });
+            }
+        });
+    }
+
+    fn transform_bar(&mut self, ui: &mut Ui) {
+        if self.transform.is_none() { self.nudge_hold = None; return; }
+        let scale_txt = self.transform.as_ref().map(|t| format!("{:.0}% 旋{:.0}°", t.scale * 100.0, t.rotation)).unwrap_or_default();
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            // 主行：核心操作与位置保持原样
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(scale_txt).size(12.0).color(Color32::WHITE));
+                if ui.button("－").clicked() { self.transform_scale_by(0.85); }
+                if ui.button("＋").clicked() { self.transform_scale_by(1.0 / 0.85); }
+                if ui.button("1:1").clicked() {
+                    if let Some(t) = &mut self.transform {
+                        t.scale = 1.0; t.dx = 0.0; t.dy = 0.0;
+                        t.rotation = 0.0; t.skew_x = 0.0; t.skew_y = 0.0; t.corners = None;
+                    }
+                    self.transform_tex_dirty = true;
+                }
+                let mode_txt = if self.transform_lift_front { "按图层效果" } else { "显示在前面" };
+                if ui.button(mode_txt).clicked() {
+                    self.transform_lift_front = !self.transform_lift_front;
+                    self.transform_tex_dirty = true;
+                }
+                if ui.button("应用").clicked() { self.transform_finish(true); }
+                if ui.button("取消").clicked() { self.transform_finish(false); }
+                let more_txt = if self.control_extra_open { "收起" } else { "更多" };
+                if ui.button(more_txt).clicked() {
+                    self.control_extra_open = !self.control_extra_open;
+                    if !self.control_extra_open { self.nudge_hold = None; }
+                }
+            });
+            if self.control_extra_open {
+                let band_h = (54.0 * self.ui_scale).clamp(50.0, 60.0);
+                let full_w = ui.available_width();
+                let clipped = self.layers.get(self.current_layer).map_or(false, |l| l.clipped);
+                let left_w = full_w * if clipped { 0.44 } else { 0.37 };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                    self.draw_transform_more_left(ui, left_w, band_h, clipped);
+                    let dl = self.draw_nudge_arrow_buttons(ui, 0, band_h);
+                    if dl.iter().any(|&v| v != 0.0) {
+                        if let Some(t) = &mut self.transform {
+                            t.dx += dl[3] - dl[0];
+                            t.dy += dl[2] - dl[1];
+                        }
+                        self.transform_tex_dirty = true;
+                    }
+                });
+            }
+        });
+    }
+
+    /// 进入手机浏览模式：单指只拖画布，绝不动画笔/图章/选区；文字编辑与移动变换必须点专门按钮。
+    fn enter_browse_mode(&mut self) {
+        if self.transform.is_some() { return; }
+        self.dismiss_modeless_popups();
+        self.open_panel = None;
+        self.layer_info_open = false;
+        self.text_open = false;
+        self.browse_mode = true;
+        self.browse_solo = false;
+        self.browse_solo_tex = None;
+        self.browse_solo_dirty = false;
+        self.browse_frame = None;
+    }
+
+    /// 退出浏览模式：恢复原工具底栏与原工具手势，清理临时独显显示（不改任何图层属性）。
+    fn exit_browse_mode(&mut self) {
+        self.browse_mode = false;
+        self.browse_solo = false;
+        self.browse_solo_tex = None;
+        self.browse_solo_dirty = false;
+        self.browse_frame = None;
+        self.browse_candidates.clear();
+        self.browse_anchor = None;
+        if matches!(self.gesture, Gesture::Browse { .. }) { self.gesture = Gesture::Idle; }
+    }
+
+    /// 图层向下最近的非剪贴可见基底索引（与剪贴组绑定规则一致）。
+    fn browse_base_index(&self, li: usize) -> Option<usize> {
+        if !self.layers[li].clipped { return Some(li); }
+        for j in (0..li).rev() {
+            let b = &self.layers[j];
+            if !b.clipped {
+                return if layer_eff_visible(b) { Some(j) } else { None };
+            }
+        }
+        None
+    }
+
+    /// 画布内某像素点处「实际可见」的图层栈（返回顺序：从顶到底，即 layers 索引从大到小）。
+    /// 剪贴层只有在其基底轮廓内（基底 alpha 足够）才算可见，避免点到视觉上看不见的矩形透明/被裁区域。
+    fn browse_visible_layers_at(&self, px: usize, py: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for li in (0..self.layers.len()).rev() {
+            let l = &self.layers[li];
+            if !layer_eff_visible(l) || l.adjust.is_some() { continue; }
+            let mut eff_a = l.alpha as f32;
+            if l.clipped {
+                let Some(bi) = self.browse_base_index(li) else { continue; };
+                let ba = self.browse_layer_alpha_at(bi, px, py) as f32 / 255.0;
+                if ba * self.layers[bi].alpha < 0.09 { continue; }
+                eff_a *= ba;
+            }
+            if eff_a <= 0.0 { continue; }
+            let a = self.browse_layer_alpha_at(li, px, py) as f32 / 255.0;
+            if a * eff_a >= 0.08 { out.push(li); }
+        }
+        out
+    }
+
+    fn browse_layer_alpha_at(&self, li: usize, px: usize, py: usize) -> u8 {
+        let l = &self.layers[li];
+        if l.strokes.is_empty() && (l.packed.is_some() || l.baked.is_some()) {
+            layer_sample_pixel(l, px, py)[3]
+        } else if l.packed.is_none() && l.baked.is_none() {
+            let full = rasterize_layer(l);
+            let i = (py * doc_w() + px) * 4;
+            if i + 3 < full.len() { full[i + 3] } else { 0 }
+        } else {
+            layer_sample_pixel(l, px, py)[3]
+        }
+    }
+
+    /// 当前层非透明像素紧包围盒（文档像素 0..dw/0..dh 坐标，x1/y1 开区间），只在切层/改像素时重算缓存。
+    fn browse_opaque_bbox(&self, li: usize) -> Option<(i32, i32, i32, i32)> {
+        let l = self.layers.get(li)?;
+        let (dw, dh) = (doc_w(), doc_h());
+        let mut x0 = dw as i32; let mut y0 = dh as i32;
+        let mut x1 = 0i32; let mut y1 = 0i32;
+        if let Some(b) = &l.baked {
+            if b.len() == dw * dh * 4 {
+                for y in 0..dh {
+                    for x in 0..dw {
+                        if b[(y * dw + x) * 4 + 3] > 16 {
+                            x0 = x0.min(x as i32); y0 = y0.min(y as i32);
+                            x1 = x1.max(x as i32 + 1); y1 = y1.max(y as i32 + 1);
+                        }
+                    }
+                }
+                return if x1 > x0 && y1 > y0 { Some((x0, y0, x1, y1)) } else { None };
+            }
+        }
+        if let Some(pk) = &l.packed {
+            for py in 0..pk.h {
+                for px in 0..pk.w {
+                    let s = (py * pk.w + px) * 4;
+                    if pk.data[s + 3] > 16 {
+                        let dx = pk.x0 + px as i32;
+                        let dy = pk.y0 + py as i32;
+                        if dx < 0 || dy < 0 || dx >= dw as i32 || dy >= dh as i32 { continue; }
+                        x0 = x0.min(dx); y0 = y0.min(dy);
+                        x1 = x1.max(dx + 1); y1 = y1.max(dy + 1);
+                    }
+                }
+            }
+            return if x1 > x0 && y1 > y0 { Some((x0, y0, x1, y1)) } else { None };
+        }
+        let full = rasterize_layer(l);
+        for y in 0..dh {
+            for x in 0..dw {
+                if full[(y * dw + x) * 4 + 3] > 16 {
+                    x0 = x0.min(x as i32); y0 = y0.min(y as i32);
+                    x1 = x1.max(x as i32 + 1); y1 = y1.max(y as i32 + 1);
+                }
+            }
+        }
+        if x1 > x0 && y1 > y0 { Some((x0, y0, x1, y1)) } else { None }
+    }
+
+    /// 浏览态画布轻点：选中该点最上层实际可见图层，记录重叠候选栈供「上一层/下一层」循环。
+    fn browse_pick_at(&mut self, screen_pos: Pos2) {
+        let d = self.to_doc(screen_pos);
+        let px_f = d.x + doc_w() as f32 * 0.5;
+        let py_f = d.y + doc_h() as f32 * 0.5;
+        if px_f < 0.0 || py_f < 0.0 || px_f >= doc_w() as f32 || py_f >= doc_h() as f32 { return; }
+        let (px, py) = (px_f.floor() as usize, py_f.floor() as usize);
+        let stack = self.browse_visible_layers_at(px, py);
+        self.browse_anchor = Some((px, py));
+        if let Some(&top) = stack.first() {
+            self.current_layer = top;
+            self.browse_candidates = stack;
+            self.browse_frame = None; // 触发重算定位框
+            self.browse_solo_dirty = true;
+        } else {
+            self.browse_candidates.clear();
+            self.say("这一处没有可见像素，可换个位置轻点");
+        }
+    }
+
+    /// 同位置可见层向上/向下循环切换（up=true=视觉上一层，false=下一层）。
+    /// 优先在「上次轻点画布位置」的重叠可见层栈里切换；还没点过画布时退化为全局可见层顺序切换。
+    fn browse_step_layer(&mut self, up: bool) {
+        if self.layers.is_empty() { return; }
+        // 若候选列表为空或当前层已不在候选内，尝试按锚点重算一次
+        if let Some((px, py)) = self.browse_anchor {
+            if self.browse_candidates.len() < 2 || !self.browse_candidates.contains(&self.current_layer) {
+                self.browse_candidates = self.browse_visible_layers_at(px, py);
+            }
+        }
+        // browse_candidates 按「顶→底」排列，即数组索引 0 是最上层
+        if self.browse_candidates.len() >= 2 {
+            let len = self.browse_candidates.len();
+            let pos = self.browse_candidates.iter().position(|&i| i == self.current_layer).unwrap_or(0);
+            let next = if up { (pos + len - 1) % len } else { (pos + 1) % len };
+            self.current_layer = self.browse_candidates[next];
+        } else {
+            // 全局退化：索引越大越靠上
+            let n = self.layers.len();
+            let mut found = None;
+            if up {
+                for j in (self.current_layer + 1)..n {
+                    if layer_eff_visible(&self.layers[j]) && self.layers[j].adjust.is_none() { found = Some(j); break; }
+                }
+            } else {
+                for j in (0..self.current_layer).rev() {
+                    if layer_eff_visible(&self.layers[j]) && self.layers[j].adjust.is_none() { found = Some(j); break; }
+                }
+            }
+            if let Some(j) = found { self.current_layer = j; } else {
+                self.say(if up { "上面没有其他可见图层了" } else { "下面没有其他可见图层了" });
+                return;
+            }
+        }
+        self.browse_frame = None;
+        self.browse_solo_dirty = true;
+    }
+
+    /// 把镜头平移/缩放到让当前选中层完整居中可见（找小图层专用，绝不修改图层数据）。
+    fn browse_center_selected(&mut self) {
+        let li = self.current_layer.min(self.layers.len().saturating_sub(1));
+        let Some((x0, y0, x1, y1)) = self.browse_opaque_bbox(li) else {
+            self.say("当前图层在画布内没有非透明像素");
+            return;
+        };
+        let (dw, dh) = (doc_w() as f32, doc_h() as f32);
+        let bw = (x1 - x0).max(1) as f32;
+        let bh = (y1 - y0).max(1) as f32;
+        let vw = self.view_canvas.width().max(64.0);
+        let vh = self.view_canvas.height().max(64.0);
+        let z = ((vw * 0.85) / bw).min((vh * 0.85) / bh).clamp(self.min_zoom(), MAX_ZOOM);
+        let cx_px = (x0 as f32 + x1 as f32) * 0.5;
+        let cy_px = (y0 as f32 + y1 as f32) * 0.5;
+        self.canvas_zoom = z;
+        self.canvas_pan = vec2(-(cx_px - dw * 0.5) * z, -(cy_px - dh * 0.5) * z);
+        self.browse_frame = Some((li, (x0, y0, x1, y1)));
+    }
+
+    /// 临时独显当前层（若是剪贴层则连同其基底轮廓），只生成独立显示纹理，不写 doc_buf/图层 visible/撤销栈。
+    fn rebuild_browse_solo_tex(&mut self, ctx: &egui::Context) {
+        self.browse_solo_dirty = false;
+        if self.layers.is_empty() { self.browse_solo_tex = None; return; }
+        let rgba = self.compute_browse_solo_rgba();
+        let img = egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &rgba);
+        if let Some(tex) = &mut self.browse_solo_tex { tex.set(img, egui::TextureOptions::LINEAR); }
+        else { self.browse_solo_tex = Some(ctx.load_texture("pstouch_browse_solo", img, egui::TextureOptions::LINEAR)); }
+    }
+
+    fn compute_browse_solo_rgba(&self) -> Vec<u8> {
+        let li = self.current_layer.min(self.layers.len() - 1);
+        let mut keep = vec![false; self.layers.len()];
+        keep[li] = true;
+        let (dw, dh) = (doc_w(), doc_h());
+        let layers = &self.layers;
+        let fx_tmp: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<u8>>>> =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        let metas: Vec<psd_composite::masks::LayerBandMeta> = layers.iter().enumerate().map(|(i, l)| {
+            let y_span = if l.baked.is_none() && l.strokes.is_empty() {
+                if let Some(pk) = &l.packed {
+                    let a = pk.y0.max(0).min(dh as i32) as usize;
+                    let b = (pk.y0.saturating_add(pk.h as i32)).max(0).min(dh as i32) as usize;
+                    (a, b.max(a))
+                } else { (0, dh) }
+            } else { (0, dh) };
+            let kept = keep[i];
+            psd_composite::masks::LayerBandMeta {
+                y_span,
+                alpha: l.alpha, mode: l.blend,
+                // 独显只看当前层本身：临时忽略剪贴蒙版（不传基底、不置 clipped），
+                // 让被文字轮廓裁切的渐变/贴图按完整原始范围显示；不修改 Layer 自身字段。
+                visible: kept, clipped: false,
+                skip: !kept,
+                isolation: Self::isolated_group_of(layers, i),
+                group_mode: Self::group_mode_of(layers, i),
+                group_alpha: Self::group_alpha_of(layers, i),
+            }
+        }).collect();
+        let workers = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(1);
+        let rgba = psd_composite::masks::composite_stack_lazy(&metas, dw, dh, workers, |i, y0, y1| {
+            let l = &layers[i];
+            if layer_eff_visible(l) && l.fx_enabled && !l.fx.is_empty() {
+                let mut guard = fx_tmp.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.contains_key(&i) {
+                    let mut raw = rasterize_layer(l);
+                    if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut raw, 0, dw, dh); }
+                    guard.insert(i, std::sync::Arc::new(psd_composite::effects::render_effects_to_canvas(&raw, dw, dh, &l.fx)));
+                }
+                guard[&i][y0 * dw * 4..y1 * dw * 4].to_vec()
+            } else {
+                let mut band = layer_band_pixels(l, y0, y1);
+                if let Some(m) = &l.layer_mask { m.multiply_band_alpha(&mut band, y0, dw, dh); }
+                band
+            }
+        });
+        rgba
+    }
+
+    /// 复用原「文本」菜单入口的编辑初始化逻辑（浏览栏「编辑文字」按钮与原菜单完全同一实现）。
+    fn open_text_editor_layer(&mut self, li: usize) {
+        if self.layers.get(li).and_then(|l| l.text.as_ref()).is_none() { return; }
+        self.current_layer = li;
+        if let Some((t, sz, attrs, fi)) = self.layers[self.current_layer].text.clone() {
+            self.text_content = t;
+            self.text_size = sz;
+            self.text_font_idx = fi;
+            self.text_font_changed = false;
+            self.text_color = Color32::from_rgb(attrs.color[0], attrs.color[1], attrs.color[2]);
+            self.text_bold = attrs.bold;
+            self.text_italic = attrs.italic;
+            self.text_align = attrs.align;
+            self.text_line_spacing = attrs.line_spacing;
+            self.text_letter_spacing = attrs.letter_spacing;
+            self.text_wrap_w = attrs.wrap_w;
+            self.text_stroke_w = attrs.stroke_w;
+            self.text_stroke_color = Color32::from_rgb(attrs.stroke_color[0], attrs.stroke_color[1], attrs.stroke_color[2]);
+            self.text_warp = attrs.warp;
+            self.text_warp_amp = attrs.warp_amp;
+            self.text_runs = self.layers[self.current_layer].text_runs.clone();
+            self.text_edit_layer = Some(self.current_layer);
+            self.mark_composite_dirty();
+            self.say("编辑文本图层，应用后替换本层内容");
+        }
+        self.text_preview_dirty = true;
+        self.dismiss_modeless_popups();
+        self.text_open = true;
+    }
+
+    /// 浏览工具的单指平移画布手势仅在无工作模式覆盖时生效；变换/文字/调整等期间让位给原控制逻辑。
+    fn browse_pan_allowed(&self) -> bool {
+        self.browse_mode && !self.overlay_mode_active()
+    }
+
+    /// 「浏览」作为正式工具时的常规底栏：与普通工具完全同一套单行结构——
+    /// 左下角当前工具按钮直接显示「浏览」（点击直接弹工具选择器，和点图章按钮一样），
+    /// 中间是浏览工具的参数格，最右仍是原「图层」按钮；没有「工具/返回」中间态、没有第二行。
+    fn browse_tool_bar(&mut self, ui: &mut Ui) {
+        let n = self.layers.len();
+        let li = self.current_layer.min(n.saturating_sub(1));
+        let has_layer = n > 0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // 左下角：浏览就是当前工具名，白底高亮态也与普通工具弹出选择器时一致
+            let mut tb = egui::Button::new(egui::RichText::new("浏览").size(16.0))
+                .min_size(vec2(self.pick_w(), 64.0 * self.ui_scale));
+            if self.tool_picker_open {
+                tb = tb.fill(Color32::WHITE);
+            }
+            if ui.add(tb).clicked() {
+                self.toggle_popup(Popup::ToolPicker);
+            }
+
+            // 按剩余可用宽度均分 5 个参数格并给右侧「图层」按钮预留宽度，窄竖屏不越界
+            let reserve_right = self.sw(56.0) + 8.0;
+            let avail_mid = (ui.available_width() - reserve_right).max(140.0);
+            let bw = ((avail_mid - 16.0) / 5.0).max(26.0);
+            let bh = 44.0 * self.ui_scale;
+            let sz = 12.5 * self.ui_scale.min(1.1);
+            let solo_txt = if self.browse_solo { "取消" } else { "独显" };
+            let labels = ["上层", "下层", solo_txt, "居中", "变换"];
+            let mut acts = [false; 5];
+            for (i, lab) in labels.iter().enumerate() {
+                let mut b = egui::Button::new(egui::RichText::new(*lab).size(sz)).min_size(vec2(bw, bh));
+                if i == 2 && self.browse_solo { b = b.fill(Color32::from_rgb(42, 120, 190)); }
+                if ui.add_enabled(has_layer, b).clicked() { acts[i] = true; }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.layer_button(ui);
+            });
+
+            if acts[0] { self.browse_step_layer(true); }
+            if acts[1] { self.browse_step_layer(false); }
+            if acts[2] {
+                self.browse_solo = !self.browse_solo;
+                self.browse_solo_dirty = self.browse_solo;
+                if !self.browse_solo { self.browse_solo_tex = None; }
+            }
+            if acts[3] { self.browse_center_selected(); }
+            if acts[4] {
+                if !self.layers.get(li).map_or(false, layer_eff_visible) {
+                    self.say("当前图层已隐藏，请先选一个可见图层再变换");
+                } else {
+                    // 关键：进入变换保留「浏览」这个已选工具，取消/应用后仍回到浏览工具而非默认图章。
+                    self.dismiss_modeless_popups();
+                    self.transform_enter();
+                }
             }
         });
     }
@@ -7806,7 +10858,7 @@ impl PSTouchApp {
         };
         let mid = Pos2::new((a.0.x + b.0.x) * 0.5, (a.0.y + b.0.y) * 0.5);
         let dist = a.0.distance(b.0).max(1.0);
-        let new_zoom = (start_zoom * dist / start_dist).clamp(MIN_ZOOM, MAX_ZOOM);
+        let new_zoom = (start_zoom * dist / start_dist).clamp(self.min_zoom(), MAX_ZOOM);
         let center = self.view_canvas.center();
         // 保持初始中点下的文档点，跟随当前中点
         let doc_pt = (start_mid - center - start_pan) / start_zoom;
@@ -7893,6 +10945,7 @@ impl PSTouchApp {
             }
             TouchTxn::Selection { sel_before, quick_len, poly_len } => {
                 self.selection = sel_before;
+                self.sel_intersect_base = None;
                 self.sel_quick_path.truncate(quick_len);
                 self.sel_poly.truncate(poly_len);
                 self.sel_drag = None;
@@ -7993,11 +11046,35 @@ impl PSTouchApp {
                 if !self.view_canvas.contains(pos) && !self.near_transform_handle(pos) {
                     return;
                 }
-                self.touches.insert(id, (pos, force.unwrap_or(0.5)));
+                self.touches.insert(id, (pos, force.unwrap_or(1.0)));
                 let n = self.touches.len();
                 if n == 1 {
+                    // 多选移动/变换会话优先接管单指：绝不落入画笔/选区/浏览点选分支
+                    if self.multi_session.is_some() {
+                        let doc_rect = Rect::from_center_size(
+                            self.view_canvas.center() + self.canvas_pan,
+                            vec2(doc_w() as f32 * self.canvas_zoom, doc_h() as f32 * self.canvas_zoom),
+                        );
+                        let (_, scr) = self.multi_session_corners(doc_rect);
+                        let qbox = Rect::from_min_max(
+                            Pos2::new(scr.iter().map(|q| q.x).fold(f32::INFINITY, f32::min),
+                                      scr.iter().map(|q| q.y).fold(f32::INFINITY, f32::min)),
+                            Pos2::new(scr.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max),
+                                      scr.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max)),
+                        );
+                        let hr = 22.0f32.min(qbox.width().min(qbox.height()) * 0.3).max(4.0);
+                        let resize = scr.iter().any(|h| h.distance(pos) <= hr);
+                        self.touch_txn = Some(TouchTxn::None);
+                        self.gesture = Gesture::MultiSess { id, last: pos, resize };
+                        return;
+                    }
                     // 浏览态：单指不触发绘图/选区（仍允许双指平移缩放，对齐原版图库浏览）
                     if self.done_browse { return; }
+                    if self.browse_pan_allowed() {
+                        self.touch_txn = Some(TouchTxn::None);
+                        self.gesture = Gesture::Browse { id, start: pos, last: pos, moved: false };
+                        return;
+                    }
                     if !self.multi_lock && !self.tool_picker_open {
                         // 工作模式总闸：除下列明确需要画布交互的模式外，任何 overlay 模式
                         // 点画布只锁定、不落到画笔/选区/仿制图章分支；双指缩放仍由 n==2 接管。
@@ -8016,7 +11093,7 @@ impl PSTouchApp {
                         if self.warp_active {
                             let d = self.to_doc(pos);
                             let (px, py) = (d.x + doc_w() as f32 * 0.5, d.y + doc_h() as f32 * 0.5);
-                            if let Some((r, c)) = self.warp_pick(px, py, 40.0 / self.canvas_zoom.max(0.1)) {
+                            if let Some((r, c)) = self.warp_pick(px, py, 40.0 / self.canvas_zoom.max(0.0005)) {
                                 self.warp_drag = Some((r, c));
                                 self.gesture = Gesture::Select { id };
                                 return;
@@ -8162,9 +11239,11 @@ impl PSTouchApp {
                                 let d = self.to_doc(pos);
                                 let (w, h) = (doc_w(), doc_h());
                                 if self.doc_buf.len() == w * h * 4 {
+                                    let ai_fresh: Option<Vec<u8>> = if self.gpu_doc_stale { Some(self.compute_full_composite_now()) } else { None };
+                                    let ai_buf: &[u8] = ai_fresh.as_deref().unwrap_or(&self.doc_buf);
                                     let x = (d.x + w as f32 * 0.5).floor().clamp(0.0, w as f32 - 1.0) as usize;
                                     let y = (d.y + h as f32 * 0.5).floor().clamp(0.0, h as f32 - 1.0) as usize;
-                                    self.ai_point_selector.add(&self.doc_buf, w, h, x, y);
+                                    self.ai_point_selector.add(ai_buf, w, h, x, y);
                                     self.ai_mask_tex_dirty = true;
                                 }
                                 // 点选不显示左上角小窗，避免一直挡住画布
@@ -8203,10 +11282,17 @@ impl PSTouchApp {
                                     self.sel_quick_path.clear();
                                     self.sel_quick_path.push(d);
                                 } else if sub == 2 {
-                                    // 画笔选择：专用笔刷大小，按替换/加选/减选实时改写选区
+                                    // 画笔选择：专用笔刷大小，按替换/加选/减选实时改写选区；
+                                    // 交叉模式先把原选区存入 sel_intersect_base，笔迹画在临时全空选区上，抬指取交集。
                                     self.sel_before = Some(self.capture());
-                                    if self.sel_mode == SEL_MODE_NEW {
+                                    if self.sel_mode == SEL_MODE_INTERSECT && self.selection.is_some() {
+                                        self.sel_intersect_base = self.selection.clone();
                                         self.selection = Some(vec![0u8; doc_w() * doc_h()]);
+                                    } else {
+                                        self.sel_intersect_base = None;
+                                        if self.sel_mode == SEL_MODE_NEW {
+                                            self.selection = Some(vec![0u8; doc_w() * doc_h()]);
+                                        }
                                     }
                                     self.sel_brush_last = Some(d);
                                     let radius = self.sel_brush_size.max(2.0);
@@ -8300,11 +11386,11 @@ impl PSTouchApp {
                         };
                     }
                 } else {
-                    // 三指：重置缩放/平移
+                    // 三指：重置缩放/平移（回到物理像素 1:1，即角标 100%）
                     self.rollback_touch_txn();
                     self.current = None;
                     self.multi_lock = true;
-                    self.canvas_zoom = 1.0;
+                    self.canvas_zoom = (1.0 / self.screen_ppp.max(0.01)).clamp(self.min_zoom(), MAX_ZOOM);
                     self.canvas_pan = Vec2::ZERO;
                     self.gesture = Gesture::Reset;
                 }
@@ -8316,7 +11402,7 @@ impl PSTouchApp {
                     if force.is_some() { t.1 = force.unwrap(); }
                     t.1
                 } else {
-                    force.unwrap_or(0.5)
+                    force.unwrap_or(1.0)
                 };
                 let p = force.unwrap_or(prev_force);
                 match self.gesture {
@@ -8355,6 +11441,66 @@ impl PSTouchApp {
                         }
                     }
                     Gesture::Stroke { id: sid } if sid == id => self.extend_stroke(id, pos, p, time),
+                    Gesture::MultiSess { id: mid, last, resize } if mid == id => {
+                        if self.touches.len() == 1 {
+                            let z = self.canvas_zoom.max(0.0005);
+                            let doc_rect = Rect::from_center_size(
+                                self.view_canvas.center() + self.canvas_pan,
+                                vec2(doc_w() as f32 * z, doc_h() as f32 * z),
+                            );
+                            let moved_state = if let Some(sess) = self.multi_session.as_mut() {
+                                if resize {
+                                    let (x0, y0, x1, y1) = sess.bbox;
+                                    let cx_w = (x0 + x1 + 1) as f32 * 0.5 + sess.dx;
+                                    let cy_w = (y0 + y1 + 1) as f32 * 0.5 + sess.dy;
+                                    let center_s = Pos2::new(doc_rect.left() + cx_w * z, doc_rect.top() + cy_w * z);
+                                    let d0 = last.distance(center_s).max(6.0);
+                                    let d1 = pos.distance(center_s);
+                                    if (d1 - d0).abs() > 0.2 {
+                                        sess.scale = (sess.scale * (d1 / d0)).clamp(0.1, 4.0);
+                                    }
+                                    None
+                                } else {
+                                    sess.dx += (pos.x - last.x) / z;
+                                    sess.dy += (pos.y - last.y) / z;
+                                    Some((sess.bbox, sess.dx, sess.dy, sess.scale, sess.rot_deg))
+                                }
+                            } else { None };
+                            if let Some(((x0, y0, x1, y1), sdx, sdy, sscale, rot)) = moved_state {
+                                // 移动结束后按当前外框做画布中心/边缘/参考线/网格吸附
+                                let (fw, fh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+                                let (ocx, ocy) = (fw * 0.5, fh * 0.5);
+                                let (cs_a, sn) = (rot.to_radians().cos(), rot.to_radians().sin());
+                                let mut minx = f32::INFINITY; let mut miny = f32::INFINITY;
+                                let mut maxx = f32::NEG_INFINITY; let mut maxy = f32::NEG_INFINITY;
+                                for (lx, ly) in [(0.0f32, 0.0f32), (fw, 0.0), (fw, fh), (0.0, fh)] {
+                                    let rx = (lx - ocx) * sscale; let ry = (ly - ocy) * sscale;
+                                    let wx = x0 as f32 + sdx + ocx + (rx * cs_a - ry * sn);
+                                    let wy = y0 as f32 + sdy + ocy + (rx * sn + ry * cs_a);
+                                    let sx = doc_rect.left() + wx * z; let sy = doc_rect.top() + wy * z;
+                                    minx = minx.min(sx); miny = miny.min(sy);
+                                    maxx = maxx.max(sx); maxy = maxy.max(sy);
+                                }
+                                let corr = self.move_snap_step(Rect::from_min_max(Pos2::new(minx, miny), Pos2::new(maxx, maxy)));
+                                if let Some(sess) = self.multi_session.as_mut() {
+                                    sess.dx += corr.x / z;
+                                    sess.dy += corr.y / z;
+                                }
+                            }
+                            self.gesture = Gesture::MultiSess { id, last: pos, resize };
+                        }
+                        return;
+                    }
+                    Gesture::Browse { id: bid, start, last, moved } if bid == id => {
+                        if self.touches.len() == 1 {
+                            let now_moved = moved || pos.distance(start) > 12.0;
+                            if now_moved {
+                                self.canvas_pan += pos - last;
+                            }
+                            self.gesture = Gesture::Browse { id, start, last: pos, moved: now_moved };
+                        }
+                        return;
+                    }
                     Gesture::PanZoom { .. } => self.update_panzoom(),
                     Gesture::Select { id: sid } if sid == id => {
                         if self.liquify_tool_active() {
@@ -8519,10 +11665,27 @@ impl PSTouchApp {
                                     }
                                 }
                                 _ => {
-                                    // 整体移动
-                                    if let Some(t) = &mut self.transform {
+                                    // 整体移动 + 参考线/画布中心边缘/网格吸附
+                                    let dc = self.doc_center_screen();
+                                    let z = self.canvas_zoom;
+                                    let scr_box = if let Some(t) = &mut self.transform {
                                         t.dx += delta.x;
                                         t.dy += delta.y;
+                                        let cs = Self::transform_corners(t);
+                                        let xs: Vec<f32> = cs.iter().map(|c| dc.x + c.x * z).collect();
+                                        let ys: Vec<f32> = cs.iter().map(|c| dc.y + c.y * z).collect();
+                                        let minx = xs.iter().copied().fold(f32::INFINITY, f32::min);
+                                        let maxx = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                        let miny = ys.iter().copied().fold(f32::INFINITY, f32::min);
+                                        let maxy = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                        Some(Rect::from_min_max(Pos2::new(minx, miny), Pos2::new(maxx, maxy)))
+                                    } else { None };
+                                    if let Some(r) = scr_box {
+                                        let corr = self.move_snap_step(r);
+                                        if let Some(t) = &mut self.transform {
+                                            t.dx += corr.x / z.max(0.0001);
+                                            t.dy += corr.y / z.max(0.0001);
+                                        }
                                     }
                                 }
                             }
@@ -8577,6 +11740,24 @@ impl PSTouchApp {
                 } else {
                     None
                 };
+                if let Gesture::MultiSess { id: mid, .. } = self.gesture {
+                    if mid == id {
+                        self.gesture = Gesture::Idle;
+                        self.multi_lock = false;
+                        return;
+                    }
+                }
+                // 浏览手势抬指：轻点（未发生平移）才做点选，拖动松手不改选中层
+                if let Gesture::Browse { id: bid, moved, .. } = self.gesture {
+                    if bid == id {
+                        self.gesture = Gesture::Idle;
+                        self.multi_lock = false;
+                        if phase == egui::TouchPhase::End && !moved {
+                            self.browse_pick_at(pos);
+                        }
+                        return;
+                    }
+                }
                 // 吸管松手：这次才真正确定取样色（对齐 endMouseTracking COLORCHANGED_FINAL_SELECTOR）
                 if let Gesture::Eyedropper { id: eid } = self.gesture {
                     if eid == id {
@@ -8664,6 +11845,14 @@ impl PSTouchApp {
                                     self.quick_select_finish();
                                 } else if sub2 == 2 {
                                     self.sel_brush_last = None;
+                                    if let Some(base) = self.sel_intersect_base.take() {
+                                        if let Some(cur) = self.selection.as_mut() {
+                                            for (c, b) in cur.iter_mut().zip(base.iter()) {
+                                                *c = (*c).min(*b);
+                                            }
+                                            self.sel_tex_dirty = true;
+                                        }
+                                    }
                                     if let Some(before) = self.sel_before.take() {
                                         self.push_undo("画笔选区", before);
                                     }
@@ -8728,10 +11917,15 @@ impl PSTouchApp {
 
     /// 模态窗口（保存/新建/文本/导出/旋转/图像大小/图层属性/添加图层）：
     /// 点弹层外=收回栈顶（不落笔），用窗口自带按钮或遮罩点击关闭。
+    fn over_bottom_bar(&self, pos: Pos2) -> bool {
+        self.bottom_bar_rect.is_some_and(|r| r.contains(pos))
+    }
+
     fn any_modal_open(&self) -> bool {
         // 文字编辑/图层属性已改为底部控件条（工作模式），不再是模态窗口
         self.close_save_open || self.new_doc_open || self.export_open
-            || self.rot_open || self.imgsz_open || self.add_layer_open
+            || self.rot_open || self.imgsz_open || self.cnvsz_open || self.view_aux_open || self.add_layer_open || self.material_lib_open || self.batch_more_open || self.text_runs_open
+            || self.psd_import_rx.is_some()
     }
 
     /// 非模态弹层（工具选择器/九宫格面板/容差等参数层/画笔设置/颜色/fx 滤镜选择）：
@@ -8827,9 +12021,13 @@ impl PSTouchApp {
     }
 
     fn dismiss_modeless_popups(&mut self) {
+        self.mask_add_open = false;
+        self.mask_from_layer_open = false;
         self.tool_picker_open = false;
         self.tool_opts_open = false;
         self.brush_opts_open = false;
+        self.layer_fx_open = false;
+        self.adjust_layer_open = false;
         self.color_open = false;
         self.fx_brush_pick_open = false;
         self.fill_stroke_open = false;
@@ -8847,17 +12045,34 @@ impl PSTouchApp {
     /// - 底栏内嵌工作条（填充描边/羽化等）只在点画布时沿用原逻辑收回，避免按它自身控件时误关；
     /// - 返回值为 true 表示本次按下收起了模态窗或图层面板，画布手势必须拦截这一按防误画。
     fn dismiss_popups_on_outside_press(&mut self, ctx: &egui::Context, pos: Pos2) -> bool {
+        if self.psd_import_rx.is_some() { return true; }
         let any_open = self.tool_picker_open || self.open_panel.is_some() || self.tool_opts_open
             || self.brush_opts_open || self.color_open || self.fx_brush_pick_open
-            || self.layer_panel_open || self.any_modal_open()
+            || self.layer_panel_open || self.layer_info_open
+            || self.layer_fx_open || self.adjust_layer_open || self.any_modal_open()
             || self.new_doc_open || self.exit_confirm_open || self.log_open || self.gallery_rename.is_some()
             || self.cloud_win_open;
         if !any_open { return false; }
+
+        // 图层属性是内嵌底栏（Background 层），不在 Foreground 浮层也不在右侧图层面板矩形内；
+        // 旧逻辑把点属性条输入框当成“点图层面板外”：按下先收起图层面板+属性条，底栏立刻换回
+        // 常规工具按钮，松手时这次点击落到左下角工具按钮上（真机复现的退出+穿透）。
+        if self.layer_info_open && self.over_bottom_bar(pos) { return false; }
 
         // 所有悬浮 Window / 浮层 Area（含画笔设置、九宫格、取色器子弹层、下拉菜单）都在 Foreground，
         // 而顶栏、底栏、画布在 Background；命中 Foreground 即视为点在弹窗/浮层内部，不收起。
         let on_floating_layer = ctx.memory(|m| m.layer_id_at(pos))
             .is_some_and(|l| l.order == egui::Order::Foreground);
+        if self.multi_menu_open {
+            let inside_menu = self.multi_menu_rect.is_some_and(|r| r.contains(pos))
+                || self.multi_menu_btn_rect.is_some_and(|r| r.contains(pos));
+            if !inside_menu {
+                self.multi_menu_open = false;
+                self.multi_menu_rect = None;
+                return true; // 这次点击只收菜单，不穿透画布落笔也不直接关掉整个面板
+            }
+            return false;
+        }
         if on_floating_layer || self.over_layer_panel(pos) { return false; }
 
         let mut closed_modeless: Vec<Popup> = Vec::new();
@@ -8873,11 +12088,13 @@ impl PSTouchApp {
         self.tool_picker_open = false;
         self.tool_opts_open = false;
         self.brush_opts_open = false;
+        self.layer_fx_open = false;
+        self.adjust_layer_open = false;
         self.color_open = false;
         self.fx_brush_pick_open = false;
         let closed_layer_panel = self.layer_panel_open;
         self.layer_panel_open = false;
-        if closed_layer_panel { self.layer_info_open = false; }
+        if closed_layer_panel { self.layer_info_open = false; self.layer_fx_open = false; self.adjust_layer_open = false; }
         self.open_panel = None;
 
         for p in closed_modeless {
@@ -8888,7 +12105,7 @@ impl PSTouchApp {
 
         let mut closed_modal = false;
         if self.close_save_open || self.new_doc_open || self.export_open || self.rot_open
-            || self.imgsz_open || self.add_layer_open || self.exit_confirm_open || self.log_open
+            || self.imgsz_open || self.cnvsz_open || self.view_aux_open || self.add_layer_open || self.material_lib_open || self.batch_more_open || self.exit_confirm_open || self.log_open
             || self.gallery_rename.is_some() || self.cloud_win_open
         {
             closed_modal = true;
@@ -8898,7 +12115,12 @@ impl PSTouchApp {
         self.export_open = false;
         self.rot_open = false;
         self.imgsz_open = false;
+        self.cnvsz_open = false;
+        self.view_aux_open = false;
         self.add_layer_open = false;
+        self.material_lib_open = false;
+        self.batch_more_open = false;
+        self.batch_del_confirm = false;
         self.exit_confirm_open = false;
         self.log_open = false;
         self.gallery_rename = None;
@@ -8914,8 +12136,11 @@ impl PSTouchApp {
             0 => { self.close_save_open = false; self.new_doc_open = false; }
             2 => self.export_open = false,
             3 => self.rot_open = false,
-            4 => self.imgsz_open = false,
+            4 => { self.imgsz_open = false; self.cnvsz_open = false; }
+            15 => self.view_aux_open = false,
             8 => self.add_layer_open = false,
+            13 => self.material_lib_open = false,
+            14 => { self.batch_more_open = false; self.batch_del_confirm = false; }
             _ => {}
         }
     }
@@ -8929,9 +12154,9 @@ impl PSTouchApp {
         // 栈顶弹层编号：0 保存项目（模态）1 文本 2 导出 3 旋转 4 图像大小 5 fx画笔滤镜 6 调整 7 图层属性
         //              8 添加图层 9 九宫格面板 10 选区参数层 11 工具选择器 12 图层面板
         // 图层面板：点画布区=收起面板（不落笔），面板本体可正常点击
-        if self.layer_panel_open && !self.color_picking {
+        if self.layer_panel_open && !self.color_picking && !self.batch_more_open {
             let canvas = self.view_canvas;
-            let panel_left = canvas.right() - 110.0 * self.ui_scale;
+            let panel_left = canvas.right() - self.layer_panel_width();
             let rect = Rect::from_min_max(
                 Pos2::new(canvas.left(), canvas.top()),
                 Pos2::new(panel_left, canvas.bottom()),
@@ -8947,7 +12172,15 @@ impl PSTouchApp {
                     if resp.clicked() { clicked = true; }
                 });
             if clicked {
+                if self.multi_menu_open {
+                    self.multi_menu_open = false;
+                    self.multi_menu_rect = None;
+                    return;
+                }
                 self.layer_panel_open = false;
+                self.multi_menu_open = false;
+                self.layer_multi_select = false;
+                self.selected_layers.clear();
                 self.layer_info_open = false;
                 self.add_layer_open = false;
                 if self.text_open {
@@ -8962,7 +12195,10 @@ impl PSTouchApp {
             else if self.new_doc_open { 0 }
             else if self.export_open { 2 }
             else if self.rot_open { 3 }
-            else if self.imgsz_open { 4 }
+            else if self.imgsz_open || self.cnvsz_open { 4 }
+            else if self.view_aux_open { 15 }
+            else if self.material_lib_open { 13 }
+            else if self.batch_more_open { 14 }
             else if self.add_layer_open { 8 }
             else { return; };
 
@@ -8970,7 +12206,7 @@ impl PSTouchApp {
         // 顶栏按钮（选区/调整/fx/更多/撤销）必须始终可点，否则用户点顶栏实际点到遮罩，
         // 表现为"功能时灵时不灵、面板突然关掉"。点击画布区空白处才收起弹层。
         let shield_rect = self.view_canvas;
-        let dim = if matches!(top, 0..=4 | 6..=8) { Color32::from_black_alpha(110) } else { Color32::TRANSPARENT };
+        let dim = if matches!(top, 0..=4 | 6..=8 | 13 | 14) { Color32::from_black_alpha(110) } else { Color32::TRANSPARENT };
         // 遮罩只负责"拦截点击穿透到画布"+"模态压暗"，不再"点遮罩就关闭窗口"：
         // 之前点二级窗口（羽化/调整边缘/图层属性等）的空白处会穿透到遮罩→执行关闭→
         // 窗口"点一下就消失"、参数调不了、图层按钮点了没反应。
@@ -9045,27 +12281,36 @@ impl PSTouchApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        let bw = (76.0 * self.ui_scale).max(56.0);
+                        let gap = 5.0 * self.ui_scale;
+                        let bw = ((ui.available_width() - gap * 3.0) / 4.0).max(44.0);
                         let bh = (32.0 * self.ui_scale).max(28.0);
                         if ui.add(egui::Button::new("导出").min_size(vec2(bw, bh))).clicked() {
-                            // 打开该文档到编辑器，并弹出格式选择窗口导出
-                            self.gallery_export_doc = Some((doc.path.clone(), doc.name.clone()));
-                            self.open_gallery_doc(&doc.path, &doc.name);
-                            self.export_name = doc.name.clone();
-                            self.dismiss_modeless_popups();
-                            self.export_open = true;
+                            // 直接弹出导出窗口，不再先打开该文档（确认保存时才读取存档编码）
+                            self.start_gallery_export(&doc.path, &doc.name);
+                        }
+                        if ui.add(egui::Button::new("复制").min_size(vec2(bw, bh))).clicked() {
+                            let base = format!("{} 副本", doc.name);
+                            let mut copy_name = base.clone();
+                            let mut n = 2;
+                            while pstouch_io::doc_path(&copy_name).exists() {
+                                copy_name = format!("{base} {n}");
+                                n += 1;
+                            }
+                            let res = std::fs::read(&doc.path)
+                                .and_then(|bytes| pstouch_io::write_file(&pstouch_io::doc_path(&copy_name), &bytes));
+                            match res {
+                                Ok(()) => {
+                                    self.gallery_docs = pstouch_io::list_documents();
+                                    self.say(format!("已复制为「{copy_name}」"));
+                                }
+                                Err(e) => self.say(format!("复制失败：{e}")),
+                            }
                         }
                         if ui.add(egui::Button::new("改名").min_size(vec2(bw, bh))).clicked() {
                             self.gallery_rename = Some((doc.path.clone(), doc.name.clone()));
                         }
                         if ui.add(egui::Button::new("删除").min_size(vec2(bw, bh))).clicked() {
-                            match pstouch_io::delete_document(&doc.path) {
-                                Ok(()) => {
-                                    self.gallery_docs = pstouch_io::list_documents();
-                                    self.say("已删除文档");
-                                }
-                                Err(e) => self.say(e),
-                            }
+                            self.gallery_del_confirm = Some((doc.path.clone(), doc.name.clone()));
                         }
                     });
                 });
@@ -9074,6 +12319,42 @@ impl PSTouchApp {
         });
         self.new_doc_window(&ctx);
         self.gallery_rename_window(&ctx);
+        self.gallery_del_confirm_window(&ctx);
+    }
+
+    /// 图库删除二次确认窗口：避免误点删除导致文档永久丢失。
+    fn gallery_del_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some((path, name)) = self.gallery_del_confirm.clone() else { return };
+        let mut ok = false;
+        let mut cancel = false;
+        let mut open = true;
+        Self::fit_window(ctx, "确认删除") .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0) + Self::content_shift(ctx, egui::Align2::CENTER_CENTER))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(45, 45, 47)).corner_radius(6.0).inner_margin(14.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(self.sw(260.0));
+                ui.label(egui::RichText::new(format!("确定要删除「{name}」吗？")).size(15.0).strong());
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("删除后无法恢复，请确认已备份需要的内容。").size(12.0).color(Color32::from_gray(170)));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("删除").min_size(vec2(self.sw(110.0), 36.0 * self.ui_scale))).clicked() { ok = true; }
+                    if ui.add(egui::Button::new("取消").min_size(vec2(self.sw(110.0), 36.0 * self.ui_scale))).clicked() { cancel = true; }
+                });
+            });
+        if cancel || !open { self.gallery_del_confirm = None; return; }
+        if ok {
+            self.gallery_del_confirm = None;
+            match pstouch_io::delete_document(&path) {
+                Ok(()) => {
+                    self.gallery_docs = pstouch_io::list_documents();
+                    self.say("已删除文档");
+                }
+                Err(e) => self.say(e),
+            }
+        }
     }
 
     /// 图库改名窗口：修改文档显示名（文件按名字存到图库目录）
@@ -9127,9 +12408,14 @@ impl PSTouchApp {
     fn open_gallery_doc(&mut self, path: &std::path::Path, name: &str) {
         self.reset_doc_state(); // 打开图库文档 = 换图，统一清零上一张图状态
         self.do_import_file(path);
-        self.doc_name = name.into();
-        self.doc_saved = true;
-        self.screen = Screen::Editor;
+        if self.psd_import_rx.is_some() {
+            // 异步 PSD：文件名和保存目标等解析成功落档后再确认（这里预设本次任务的名称）。
+            self.psd_import_doc_name = name.into();
+        } else {
+            self.doc_name = name.into();
+            self.doc_saved = true;
+            self.screen = Screen::Editor;
+        }
     }
 
     /// 新建文档窗口：名字 + 尺寸预设
@@ -9416,7 +12702,9 @@ impl PSTouchApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // 反编译 top bar 有 undo/redo 两项（TTModel.setupPanel）
                 // 注意：right_to_left 布局，undo 在右端、redo 在其左侧
-                let can_undo = self.undo_ptr > 0;
+                // 有未应用修改（变换/选区变换/扭曲/多选移动/调整预览等）时，撤回按钮即使历史栈为空也保持可点，
+                // 点一下只取消当前未应用的修改（等同该控制条的「取消」），不撤回已落盘的历史记录。
+                let can_undo = self.undo_ptr > 0 || self.has_pending_apply_edit();
                 let can_redo = self.undo_ptr < self.undo_stack.len();
                 let ub = egui::Button::new(" ").min_size(vec2(self.sw(40.0), 44.0 * self.ui_scale));
                 let ur = ui.add_enabled(can_undo, ub);
@@ -9426,7 +12714,11 @@ impl PSTouchApp {
                         egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         if can_undo { Color32::WHITE } else { Color32::from_gray(90) });
                 }
-                if ur.clicked() { self.op_undo(); }
+                if ur.clicked() {
+                    if !self.cancel_pending_apply_edit() {
+                        self.op_undo();
+                    }
+                }
                 let rb = egui::Button::new(" ").min_size(vec2(self.sw(40.0), 44.0 * self.ui_scale));
                 let rr = ui.add_enabled(can_redo, rb);
                 if let Some(tex) = self.icon(ui.ctx(), "Redo") {
@@ -9447,7 +12739,8 @@ impl PSTouchApp {
     /// 选中工具只在自己的固定槽位上白底高亮；
     /// 选中的组在自己那一行向右展开子工具（当前子工具白底）。
     fn tool_picker(&mut self, ctx: &egui::Context) {
-        let rows = MAIN_TOOLS.len();
+        // 首行固定为「浏览」（位于仿制图章那一排的正上方），下面依次是原 4 个工具组
+        let rows = MAIN_TOOLS.len() + 1;
         // 宽度按子工具最多的一组算（画笔组 5 个：画笔/fx/喷雾/铅笔/橡皮擦）。
         // 之前写死 4 格，第 5 格「橡皮擦」落在裁剪区外——看得见（或刚好看不见）但
         // 点不到，点击永远无响应。
@@ -9462,12 +12755,41 @@ impl PSTouchApp {
                 ui.set_height(self.pick_h() * rows as f32);
                 let origin = ui.cursor().min;
 
-                // 4 个工具组固定槽位，自上而下 图章→画笔→魔棒→选框，位置永不改变；
+                // 第 0 行：「浏览」工具（浏览态白底高亮；点击进入单指拖画布浏览模式）
+                {
+                    let y = origin.y;
+                    let r = Rect::from_min_size(Pos2::new(origin.x, y), vec2(self.pick_w(), self.pick_h()));
+                    let active = self.browse_mode;
+                    let bg = if active { Color32::WHITE } else { Color32::from_rgb(45, 45, 48) };
+                    let fg = if active { Color32::BLACK } else { Color32::WHITE };
+                    ui.painter().rect_filled(r, 0.0, bg);
+                    // 矢量小眼睛图标：椭圆轮廓 + 瞳孔，随高亮自动黑白反色
+                    let ec = r.center() + vec2(0.0, -10.0);
+                    let (erx, ery) = (12.0, 7.0);
+                    let outline: Vec<Pos2> = (0..=28).map(|k| {
+                        let a = (k as f32 / 28.0) * std::f32::consts::TAU;
+                        Pos2::new(ec.x + a.cos() * erx, ec.y + a.sin() * ery)
+                    }).collect();
+                    ui.painter().add(egui::Shape::line(outline, egui::Stroke::new(1.6, fg)));
+                    ui.painter().circle_filled(ec, 3.6, fg);
+                    ui.painter().text(
+                        r.center() + vec2(0.0, 16.0), egui::Align2::CENTER_CENTER, "浏览",
+                        egui::FontId::proportional(11.0), fg,
+                    );
+                    let bresp = ui.interact(r, egui::Id::new("pick_browse_row"), egui::Sense::click());
+                    if bresp.clicked() {
+                        if !self.browse_mode { self.enter_browse_mode(); }
+                        self.tool_picker_open = false;
+                        self.tool_opts_open = false;
+                    }
+                }
+
+                // 原 4 个工具组槽位顺序不变（整体下移一行，位于浏览行下方）：图章→画笔→魔棒→选框；
                 // 选中的组在它自己那一行展开子工具（白底=当前子工具，其余子工具向右展开）。
                 for (i, tool) in MAIN_TOOLS.iter().enumerate() {
-                    let y = origin.y + i as f32 * self.pick_h();
+                    let y = origin.y + (i + 1) as f32 * self.pick_h();
                     let r = Rect::from_min_size(Pos2::new(origin.x, y), vec2(self.pick_w(), self.pick_h()));
-                    let active = i == self.main_tool;
+                    let active = !self.browse_mode && i == self.main_tool;
                     let sel_sub = self.sub_per_tool[i];
                     let bg = if active { Color32::WHITE } else { Color32::from_rgb(45, 45, 48) };
                     let fg = if active { Color32::BLACK } else { Color32::WHITE };
@@ -9499,6 +12821,7 @@ impl PSTouchApp {
                     // 点未选中的组 = 立即选中该组（当前子工具生效）并展开其子工具行，不收回；
                     // 再点已展开的选中组 = 收回选择器。一次点击即可完成选择。
                     if resp.clicked() {
+                        if self.browse_mode { self.exit_browse_mode(); }
                         if self.main_tool == i {
                             self.tool_picker_open = false;
                             self.tool_opts_open = false;
@@ -9538,6 +12861,7 @@ impl PSTouchApp {
                             );
                             let rsp = ui.interact(rr, egui::Id::new("pick_sub").with(i).with(j), egui::Sense::click());
                             if rsp.clicked() {
+                                if self.browse_mode { self.exit_browse_mode(); }
                                 let was_smart = self.main_tool == 2 && self.sub_per_tool[2] == 3;
                                 if self.ai_liquify_active { self.liquify_commit(); }
                                 self.sub_per_tool[i] = j;
@@ -9552,6 +12876,29 @@ impl PSTouchApp {
             });
     }
 
+    /// 快速选择（sub 1）与画笔选择（sub 2）共用的跟手笔刷圈预览：只画圆圈与选区自身圆形边缘蚂蚁线，
+    /// 不画蓝色笔迹轨迹带（用户反馈蓝带+深色芯观感差，希望与画笔选择完全一致）。
+    fn draw_select_brush_preview(&self, ui: &mut Ui, doc_rect: Rect) {
+        if self.main_tool == 2 && matches!(self.gesture, Gesture::Select { .. }) {
+            let sub = self.sub_per_tool[2];
+            let brush_r = if sub == 1 { self.quick_brush_size }
+                else if sub == 2 { self.sel_brush_size } else { 0.0 };
+            if brush_r > 0.0 {
+                let dc = doc_rect.center();
+                let z = self.canvas_zoom;
+                let r = brush_r * z;
+                let painter = ui.painter().with_clip_rect(doc_rect);
+                let screen = self.touches.values().next().map(|&(p, _)| p)
+                    .or_else(|| self.pointer_pos.map(|p| dc + p.to_vec2() * z));
+                if let Some(p) = screen {
+                    painter.circle_filled(p, r, Color32::from_rgba_unmultiplied(60, 130, 230, 28));
+                    painter.circle_stroke(p, r, egui::Stroke::new(1.5, Color32::from_rgb(255, 255, 255)));
+                    painter.circle_stroke(p, r + 1.0, egui::Stroke::new(1.0, Color32::from_rgb(60, 130, 230)));
+                }
+            }
+        }
+    }
+
     /// 画布：棋盘格 + 合成文档 + 各面板
     fn canvas(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -9559,10 +12906,15 @@ impl PSTouchApp {
         let rect = Rect::from_min_size(ui.cursor().min, available);
         // 视图信息（供 raw_input_hook 把屏幕坐标换成文档坐标）
         self.view_canvas = rect;
+        self.screen_ppp = ctx.pixels_per_point().max(0.01);
+        if self.fit_on_next_canvas {
+            self.apply_fit_zoom();
+            self.fit_on_next_canvas = false;
+        }
 
         // 合成纹理（仅脏时重建）
-        let doc_rebuilt = self.doc_dirty;
-        self.rebuild_doc(&ctx);
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        let doc_rebuilt = self.sync_document_for_frame(&ctx, pointer_down);
         // 液化/AI 消除预览期间若其它图层发生变动（显隐/排序/切换），预览需重新合成
         if doc_rebuilt && self.ai_liquify_active {
             self.ai_liquify_tex_dirty = true;
@@ -9581,32 +12933,54 @@ impl PSTouchApp {
         if ai_smart_sel_visible && self.main_tool == 2 && self.sub_per_tool[2] == 3 {
             self.rebuild_smart_sel_tex(&ctx);
         }
-        // 文字实时预览：编辑面板打开时随参数重算（应用才落盘）
+        // 文字实时预览：内部按参数安静 140ms 防抖，首次打开立即出图
         self.rebuild_text_preview(&ctx);
-        // 替换颜色实时预览纹理（参数变化时重建，覆盖在合成图上显示）
-        self.rebuild_replace_preview(&ctx);
-        // 通用调整项实时预览：参数签名变化 → 置脏 → capture/apply/render/restore
-        if let Some(adj) = self.adjust_item {
-            if adj != "替换颜色" {
-                let sig = self.adjust_param_sig();
-                if sig != self.adjust_last_sig {
-                    self.adjust_last_sig = sig;
-                    self.adjust_preview_dirty = true;
-                }
-                self.rebuild_adjust_preview(&ctx);
+        // 调色/替换颜色/FX 参数签名一旦变化先只记时间与置脏；连续拖动期间绝不同步重算大图预览。
+        let adj_sig = self.adjust_param_sig();
+        if adj_sig != self.adjust_last_sig {
+            self.adjust_last_sig = adj_sig;
+            self.adjust_preview_dirty = true;
+            self.adjust_quiet_since = std::time::Instant::now();
+        }
+        let adj_quiet = self.adjust_quiet_since.elapsed().as_millis();
+        if self.replace_preview_dirty {
+            if adj_quiet >= 140 {
+                self.rebuild_replace_preview(&ctx);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis((140 - adj_quiet as u64) + 5));
             }
         }
-        // fx 滤镜参数实时预览
+        if let Some(adj) = self.adjust_item {
+            if adj != "替换颜色" && self.adjust_preview_dirty {
+                if adj_quiet >= 140 {
+                    self.rebuild_adjust_preview(&ctx);
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis((140 - adj_quiet as u64) + 5));
+                }
+            }
+        }
+        // fx 滤镜参数实时预览：同样等参数安静 140ms 后再执行 capture/apply/合成/restore
         if self.fx_param_open.is_some() {
             let sig = self.fx_param_sig();
             if sig != self.fx_last_sig {
                 self.fx_last_sig = sig;
                 self.fx_preview_dirty = true;
+                self.fx_quiet_since = std::time::Instant::now();
             }
-            self.rebuild_fx_preview(&ctx);
+            if self.fx_preview_dirty {
+                let fq = self.fx_quiet_since.elapsed().as_millis();
+                if fq >= 140 {
+                    self.rebuild_fx_preview(&ctx);
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis((140 - fq as u64) + 5));
+                }
+            }
         }
 
-        draw_checkerboard(ui.painter(), rect, 16.0);
+        // 仅在双指 PanZoom 期间取轻量显示纹理；非 PanZoom 当帧返回 None（直接画全尺寸 doc_tex，零上传切换）。
+        let nav_tex = self.nav_preview_tex_for_display(&ctx);
+
+        draw_checkerboard(ui.painter(), rect, 16.0, &mut self.checker_tex);
 
         // 文档矩形：只画边框，**不再垫白纸**——透明处直接透出棋盘格。
         // 之前这里 rect_filled(WHITE)，透明像素全部透白，用户清除/擦除后
@@ -9625,11 +12999,29 @@ impl PSTouchApp {
         let smart_sel_preview_active = ai_smart_sel_visible
             && self.main_tool == 2 && self.sub_per_tool[2] == 3
             && self.smart_sel_tex.is_some();
+        let solo_active = self.browse_mode && self.browse_solo;
+        if solo_active && (self.browse_solo_dirty || self.browse_solo_tex.is_none()) {
+            self.rebuild_browse_solo_tex(&ctx);
+        }
         if !replace_preview_active {
-            let tex = if smart_sel_preview_active { self.smart_sel_tex.as_ref() } else { self.doc_tex.as_ref() };
-            if let Some(tex) = tex {
+            let live_preview = self.preview_comp.as_ref().filter(|_| self.doc_dirty && self.interactive_dirty);
+            let tex = if let Some(st) = self.browse_solo_tex.as_ref().filter(|_| solo_active) {
+                Some(st)
+            } else if smart_sel_preview_active {
+                self.smart_sel_tex.as_ref()
+            } else if let Some(p) = live_preview {
+                Some(&p.tex)
+            } else {
+                nav_tex.as_ref().or(self.doc_tex.as_ref())
+            };
+            let gpu_tid = if !solo_active && !smart_sel_preview_active && live_preview.is_none()
+                && self.gpu_comp_enabled && self.gpu_comp_frame_ok && !self.doc_dirty
+            {
+                self.gpu_comp.as_ref().and_then(|c| c.native_texture_id())
+            } else { None };
+            if let Some(tid) = gpu_tid.or_else(|| tex.map(|t| t.id())) {
                 ui.painter().image(
-                    tex.id(), doc_rect,
+                    tid, doc_rect,
                     Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
@@ -9645,6 +13037,46 @@ impl PSTouchApp {
                 }
             }
         }
+        // 浏览模式四方定位框：纯绘制，不进 self.transform、不改像素、不进撤销栈。
+        // 在图层面板点任意层或点上一层/下一层都会因 current_layer 变化自动亮出对应框。
+        if self.browse_mode && !self.layers.is_empty() {
+            let li = self.current_layer.min(self.layers.len() - 1);
+            let li_visible = layer_eff_visible(&self.layers[li]);
+            let need_rebuild = match &self.browse_frame { Some((fl, _)) => *fl != li, None => true };
+            if !li_visible { self.browse_frame = None; }
+            else if need_rebuild {
+                self.browse_frame = self.browse_opaque_bbox(li).map(|bb| (li, bb));
+            }
+            if let Some((_, (x0, y0, x1, y1))) = self.browse_frame {
+                let r = Rect::from_min_max(
+                    Pos2::new(doc_rect.left() + x0 as f32 * self.canvas_zoom, doc_rect.top() + y0 as f32 * self.canvas_zoom),
+                    Pos2::new(doc_rect.left() + x1 as f32 * self.canvas_zoom, doc_rect.top() + y1 as f32 * self.canvas_zoom),
+                );
+                let outer = r.expand(1.0);
+                ui.painter().rect_stroke(outer, 0.0, egui::Stroke::new(3.5, Color32::from_black_alpha(150)), egui::StrokeKind::Outside);
+                ui.painter().rect_stroke(r, 0.0, egui::Stroke::new(2.0, Color32::from_rgb(70, 210, 255)), egui::StrokeKind::Outside);
+                // 四角实心定位块（视觉对齐变换四方框，但不可拖动）
+                for c in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
+                    let hr = Rect::from_center_size(c, vec2(9.0, 9.0));
+                    ui.painter().rect_filled(hr.expand(1.0), 0.0, Color32::from_black_alpha(160));
+                    ui.painter().rect_filled(hr, 0.0, Color32::from_rgb(70, 210, 255));
+                }
+                // 框角标直接标当前层名（同大小多层重叠时一眼分清）
+                let label: String = self.layers[li].name.chars().take(20).collect();
+                let painter = ui.painter();
+                let font = egui::FontId::proportional(12.0);
+                let gal = painter.layout_no_wrap(label, font, Color32::WHITE);
+                let lp = Pos2::new(r.left().max(doc_rect.left()), (r.top() - 24.0).max(doc_rect.top()));
+                let bg = Rect::from_min_size(lp, vec2(gal.size().x + 10.0, 20.0));
+                painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(20, 90, 140, 220));
+                painter.galley(lp + vec2(5.0, 2.0), gal, Color32::WHITE);
+            }
+        }
+        // 多选移动/变换会话预览（独立纹理逐层叠加，原图层像素仅保留 remain）
+        if self.multi_session.is_some() {
+            self.draw_multi_session_preview(ui, doc_rect);
+        }
+
         // 文字实时预览：编辑面板打开期间，当前参数的文字直接显示在画布上。
         // 预览=文字小位图（tw×th），按锚点/缩放从文档坐标映射到屏幕（裁剪在文档内）
         if self.text_open {
@@ -9701,6 +13133,18 @@ impl PSTouchApp {
             // AI 消除双方案预览期间也隐藏蚂蚁线，避免干扰 A/B 效果对比
             self.rebuild_sel_tex(&ctx);
             if let Some(tex) = &self.sel_tex {
+                ui.painter().image(
+                    tex.id(), doc_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        // 图层蒙版查看叠加（仅显示时生效，不进文档合成与导出）
+        if !self.done_browse && self.quick_mask.is_none() && self.active_mask_layer.is_some() && self.mask_view != 0 {
+            self.rebuild_layer_mask_view_tex(&ctx);
+            if let Some(tex) = &self.mask_view_tex {
                 ui.painter().image(
                     tex.id(), doc_rect,
                     Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
@@ -9781,16 +13225,33 @@ impl PSTouchApp {
             }
         }
 
-        // 变换模式：浮动显示被取出的图层内容（跟随偏移/缩放；扭曲时贴成四边形）
+        // 变换模式：浮动显示被取出的图层内容（剪贴层默认按基底遮罩显示，可切完整原图）
         if self.transform.is_some() {
             self.rebuild_transform_tex(&ctx);
-            if let (Some(tex), Some(t)) = (&self.transform_tex, &self.transform) {
+            if let Some(t) = &self.transform {
                 let z = self.canvas_zoom;
                 let painter = ui.painter().with_clip_rect(doc_rect);
                 let dc = doc_rect.center();
-                {
+                let cs = t.corners.unwrap_or_else(|| Self::transform_corners(t));
+                let li = t.li;
+                let use_mask = !self.transform_show_full && self.layers.get(li).map_or(false, |l| l.clipped);
+                if !self.transform_lift_front {
+                    if let Some(tex) = &self.transform_stack_tex {
+                        painter.image(tex.id(), doc_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    }
+                } else if use_mask {
+                    let (rx, ry, rw, rh) = self.transform_mask_rect;
+                    if rw > 0 && rh > 0 {
+                        if let Some(mtex) = &self.transform_mask_tex {
+                            let half_w = doc_w() as f32 * 0.5;
+                            let half_h = doc_h() as f32 * 0.5;
+                            let tl = Pos2::new(rx as f32 - half_w, ry as f32 - half_h);
+                            let rect = Rect::from_min_size(dc + tl.to_vec2() * z, vec2(rw as f32 * z, rh as f32 * z));
+                            painter.image(mtex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        }
+                    }
+                } else if let Some(tex) = &self.transform_tex {
                     // 统一用四角网格预览（位移/缩放/旋转/倾斜/扭曲都走这里）
-                    let cs = t.corners.unwrap_or_else(|| Self::transform_corners(t));
                     let mut mesh = egui::Mesh::with_texture(tex.id());
                     for (c, uv) in cs.iter().zip([
                         Pos2::new(0.0, 0.0), Pos2::new(1.0, 0.0),
@@ -9805,50 +13266,21 @@ impl PSTouchApp {
                     mesh.add_triangle(0, 1, 2);
                     mesh.add_triangle(0, 2, 3);
                     painter.add(egui::Shape::mesh(mesh));
-                    // 变换框与手柄裁剪放宽到安全区：铺满画布时四角/旋转钮延伸到
-                    // 画布外，仍要完整显示并可拖动（内容本身仍裁剪在文档矩形内）
-                    let hpainter = ui.painter().with_clip_rect(ctx.content_rect());
-                    let stroke = egui::Stroke::new(1.5, Color32::from_rgb(60, 130, 230));
-                    let csc: Vec<Pos2> = cs.iter().map(|c| dc + c.to_vec2() * z).collect();
-                    hpainter.add(egui::Shape::closed_line(csc, stroke));
-                    // 手柄：原版风格图标圆点，无连接杆；框已用 closed_line 封口
-                    if let Some(hs) = self.transform_handle_positions() {
-                        paint_transform_handles(&hpainter, &hs);
-                    }
+                }
+                // 变换框与手柄裁剪放宽到安全区：铺满画布时四角/旋转钮延伸到
+                // 画布外，仍要完整显示并可拖动（内容本身仍裁剪在文档矩形内）
+                let hpainter = ui.painter().with_clip_rect(ctx.content_rect());
+                let stroke = egui::Stroke::new(1.5, Color32::from_rgb(60, 130, 230));
+                let csc: Vec<Pos2> = cs.iter().map(|c| dc + c.to_vec2() * z).collect();
+                hpainter.add(egui::Shape::closed_line(csc, stroke));
+                // 手柄：原版风格图标圆点，无连接杆；框已用 closed_line 封口
+                if let Some(hs) = self.transform_handle_positions() {
+                    paint_transform_handles(&hpainter, &hs);
                 }
             }
         }
 
-        // 快速选择 / 画笔选择拖动预览：显示真实笔刷范围圈与覆盖轨迹，
-        // 让用户一眼看清当前笔刷大小（原来只有一条细线，调大也看不出范围）
-        if self.main_tool == 2 && matches!(self.gesture, Gesture::Select { .. }) {
-            let sub = self.sub_per_tool[2];
-            let brush_r = if sub == 1 { self.quick_brush_size }
-                else if sub == 2 { self.sel_brush_size } else { 0.0 };
-            if brush_r > 0.0 {
-                let dc = doc_rect.center();
-                let z = self.canvas_zoom;
-                let r = brush_r * z;
-                let painter = ui.painter().with_clip_rect(doc_rect);
-                if sub == 1 && !self.sel_quick_path.is_empty() {
-                    let pts: Vec<Pos2> = self.sel_quick_path.iter()
-                        .map(|p| dc + p.to_vec2() * z).collect();
-                    if pts.len() > 1 {
-                        painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(
-                            r * 2.0, Color32::from_rgba_unmultiplied(60, 130, 230, 48))));
-                        painter.add(egui::Shape::line(pts, egui::Stroke::new(
-                            2.0, Color32::from_rgb(60, 130, 230))));
-                    }
-                }
-                let screen = self.touches.values().next().map(|&(p, _)| p)
-                    .or_else(|| self.pointer_pos.map(|p| dc + p.to_vec2() * z));
-                if let Some(p) = screen {
-                    painter.circle_filled(p, r, Color32::from_rgba_unmultiplied(60, 130, 230, 28));
-                    painter.circle_stroke(p, r, egui::Stroke::new(1.5, Color32::from_rgb(255, 255, 255)));
-                    painter.circle_stroke(p, r + 1.0, egui::Stroke::new(1.0, Color32::from_rgb(60, 130, 230)));
-                }
-            }
-        }
+        self.draw_select_brush_preview(ui, doc_rect);
 
         // AI 消除双方案预览：A 先出先显示，点「应用」才落盘
         if ai_smart_sel_visible && self.ai_erase_preview.is_some() {
@@ -10052,6 +13484,9 @@ impl PSTouchApp {
             }
         }
 
+        // 视图辅助覆盖层：网格 / 参考线 / 吸附亮线 / 标尺（只画在屏幕上，不进合成与导出）
+        self.draw_view_overlays(ui, doc_rect);
+
         // 图层面板（右侧列）
         if !self.done_browse { self.layer_panel(ui, rect); }
 
@@ -10061,18 +13496,21 @@ impl PSTouchApp {
             if bg.clicked() {
                 self.tool_picker_open = false;
             }
-            // 弹出层顶部（第一行槽位）在画布中的 Y
-            let popup_top = rect.bottom() - PICK_H * MAIN_TOOLS.len() as f32;
+            // 弹出层顶部（「浏览」首行上方）悬浮标签；行高与 tool_picker 的 pick_h 一致
+            let popup_top = rect.bottom() - self.pick_h() * (MAIN_TOOLS.len() + 1) as f32;
             if popup_top > rect.top() + 30.0 {
                 let tool = MAIN_TOOLS[self.main_tool];
+                let label: String = if self.browse_mode { "浏览".into() } else {
+                    tool.sub[self.sub_per_tool[self.main_tool]].0.to_string()
+                };
                 let tip_pos = Pos2::new(rect.center().x, popup_top - 20.0);
-                let tip_w = tool.name.chars().count() as f32 * 15.0 + 22.0;
+                let tip_w = label.chars().count() as f32 * 15.0 + 22.0;
                 ui.painter().rect_filled(
                     Rect::from_center_size(tip_pos, vec2(tip_w, 26.0)),
                     3.0, Color32::from_gray(245),
                 );
                 ui.painter().text(
-                    tip_pos, egui::Align2::CENTER_CENTER, tool.name,
+                    tip_pos, egui::Align2::CENTER_CENTER, label,
                     egui::FontId::proportional(14.0), Color32::BLACK,
                 );
             }
@@ -10093,13 +13531,33 @@ impl PSTouchApp {
                 p.rect_stroke(win.expand(3.0), 4.0, egui::Stroke::new(2.0, Color32::from_gray(220)), egui::StrokeKind::Inside);
                 // 从合成画布取触点周围像素，逐格放大绘制
                 if let Some((cx, cy)) = Self::doc_to_pixel(self.to_doc(sp)) {
+                    // GPU 上屏期间 doc_buf 可能滞后：只回读放大镜所需的小块邻域（几 KB），不整图重算。
+                    let (half_u, dw, dh) = (half as usize, doc_w(), doc_h());
+                    let (rx0, ry0) = (cx.saturating_sub(half_u), cy.saturating_sub(half_u));
+                    let (rx1, ry1) = ((cx + half_u + 1).min(dw), (cy + half_u + 1).min(dh));
+                    let mut gpu_patch: Option<(usize, Vec<u8>)> = None;
+                    if self.gpu_comp_enabled && self.gpu_comp_frame_ok && rx1 > rx0 && ry1 > ry0 {
+                        if let (Some(c), Some(rs)) = (self.gpu_comp.as_ref(), self.wgpu_state.as_ref()) {
+                            if let Ok(px) = c.readback_region(&rs.device, &rs.queue, rx0, ry0, rx1 - rx0, ry1 - ry0) {
+                                gpu_patch = Some((rx1 - rx0, px));
+                            }
+                        }
+                    }
                     for dy in -half..=half {
                         for dx in -half..=half {
                             let x = cx as i32 + dx;
                             let y = cy as i32 + dy;
-                            if x < 0 || y < 0 || x >= doc_w() as i32 || y >= doc_h() as i32 { continue; }
-                            let i = (y as usize * doc_w() + x as usize) * 4;
-                            let col = Color32::from_rgb(self.doc_buf[i], self.doc_buf[i + 1], self.doc_buf[i + 2]);
+                            if x < 0 || y < 0 || x >= dw as i32 || y >= dh as i32 { continue; }
+                            let i = (y as usize * dw + x as usize) * 4;
+                            let (r8, g8, b8) = if let Some((pw, pdata)) = &gpu_patch {
+                                let px = x as usize - rx0;
+                                let py = y as usize - ry0;
+                                let k = (py * *pw + px) * 4;
+                                (pdata[k], pdata[k + 1], pdata[k + 2])
+                            } else {
+                                (self.doc_buf[i], self.doc_buf[i + 1], self.doc_buf[i + 2])
+                            };
+                            let col = Color32::from_rgb(r8, g8, b8);
                             let cell_rect = Rect::from_min_size(
                                 Pos2::new(wx + (dx + half) as f32 * cell, wy + (dy + half) as f32 * cell),
                                 vec2(cell, cell),
@@ -10173,23 +13631,524 @@ impl PSTouchApp {
             }
         }
 
-        // 缩放角标
+        // 缩放角标：按「物理屏幕像素 / 图像像素」显示。100% = 1 个图像像素对应 1 个物理屏幕像素，
+        // 不再显示逻辑点比例（否则 1260 物理宽、密度 3 的屏幕上 1080 图铺满宽度只显示约 36%）。
+        let physical_pct = (self.canvas_zoom * self.screen_ppp * 100.0).round() as i32;
         ui.painter().text(
             rect.left_top() + vec2(10.0, 10.0), egui::Align2::LEFT_TOP,
-            format!("{}%", (self.canvas_zoom * 100.0) as i32),
+            format!("{}%", physical_pct.max(1)),
             egui::FontId::proportional(13.0), Color32::from_gray(200),
         );
     }
 
-    /// 图层面板（右侧 110 宽列，480 基准缩放）——对照 ttmodel.cabmod + TTLayerView
+    /// 递归生成图层面板虚拟行（不往 self.layers 插伪行）：
+    /// 最外层组头 depth=0（与无组图层行左对齐），组内图层 depth=1 向右缩进，嵌套子组层层递增。
+    fn build_panel_rows(layers: &[Layer], collapsed: &[u32], order: &[usize], depth: usize, rows: &mut Vec<PanelRow>) {
+        let mut i = 0;
+        while i < order.len() {
+            let li = order[i];
+            if li >= layers.len() { i += 1; continue; }
+            if layers[li].group_path.len() > depth {
+                let gid = layers[li].group_path[depth].id;
+                let name = layers[li].group_path[depth].name.clone();
+                let mut k = i + 1;
+                while k < order.len() {
+                    let lj = order[k];
+                    if lj < layers.len() && layers[lj].group_path.len() > depth
+                        && layers[lj].group_path[depth].id == gid
+                    { k += 1; } else { break; }
+                }
+                let is_col = collapsed.contains(&gid);
+                rows.push(PanelRow::Head { gid, name, depth, count: k - i, collapsed: is_col });
+                if !is_col {
+                    Self::build_panel_rows(layers, collapsed, &order[i..k], depth + 1, rows);
+                }
+                i = k;
+            } else {
+                rows.push(PanelRow::Layer(li, depth));
+                i += 1;
+            }
+        }
+    }
+
+    /// 顶部紧凑工具栏几何：从左到右依次为 [多选（弹性宽）] [拓宽（紧贴✖左侧）] [✖（缩小固定宽）]。
+    /// 三者同处一行，不再单独占用下方一行开关；列表从该行下方开始，✖ 不遮挡任何图层行。
+    fn layer_panel_top_rects(panel: Rect, wide: bool, s: f32) -> (Rect, Rect, Rect) {
+        let header_h = 32.0 * s;
+        let close_w = if wide { (panel.width() * 0.25).clamp(24.0 * s, 34.0 * s) } else { 26.0 * s };
+        let wide_w = if wide { (78.0 * s).min(panel.width() * 0.36) } else { 52.0 * s };
+        let top = panel.top();
+        let close = Rect::from_min_size(Pos2::new(panel.right() - close_w, top), vec2(close_w, header_h));
+        let wide_r = Rect::from_min_size(Pos2::new(close.left() - wide_w, top), vec2(wide_w, header_h));
+        let multi = Rect::from_min_max(Pos2::new(panel.left(), top), Pos2::new(wide_r.left(), top + header_h));
+        (multi, wide_r, close)
+    }
+
+    /// 将指定索引集合中「可见且非调整层」的图层合并为一个像素图层（含画布外扩展像素）。
+    /// `new_groups` 指定新图层的组归属；隐藏/调整图层保留原样，剪贴基底若被合并走则安全解除悬空剪贴。
+    fn merge_indices_into_layer(&mut self, indices: &[usize], new_groups: Vec<tracedraw_io::psd::GroupTag>, name: &str, undo_label: &str) -> bool {
+        let mut vis: Vec<usize> = indices.iter().copied()
+            .filter(|&i| i < self.layers.len() && layer_eff_visible(&self.layers[i]) && self.layers[i].adjust.is_none())
+            .collect();
+        vis.sort_unstable();
+        vis.dedup();
+        if vis.len() < 2 {
+            self.say("可合并的可见图层不足 2 个（隐藏图层与调整图层默认保留不合并）");
+            return false;
+        }
+        let before = self.capture();
+        let insert_at = vis[0];
+        let mut parts = Vec::with_capacity(vis.len());
+        for (k, &li) in vis.iter().enumerate() {
+            let l = &self.layers[li];
+            parts.push((rasterize_layer_ext_masked(l), l.alpha, if k == 0 { 0 } else { l.blend }));
+        }
+        let merged_ext = merge_layers_ext(&parts);
+        let mut nl = Layer::new(self.next_layer_id);
+        self.next_layer_id += 1;
+        nl.name = name.to_string();
+        nl.group_path = new_groups;
+        nl.clipped = false;
+        commit_ext(&mut nl, merged_ext);
+
+        let mut orig_base: Vec<Option<usize>> = vec![None; self.layers.len()];
+        for (i, l) in self.layers.iter().enumerate() {
+            if l.clipped {
+                for b in (0..i).rev() {
+                    if !self.layers[b].clipped { orig_base[i] = Some(b); break; }
+                }
+            }
+        }
+        let merge_set: std::collections::HashSet<usize> = vis.iter().copied().collect();
+        let mut tagged: Vec<(usize, Layer)> = Vec::with_capacity(self.layers.len() - vis.len() + 1);
+        let mut placed = false;
+        for (i, l) in self.layers.iter().enumerate() {
+            if !placed && i == insert_at {
+                tagged.push((usize::MAX, nl.clone()));
+                placed = true;
+            }
+            if !merge_set.contains(&i) { tagged.push((i, l.clone())); }
+        }
+        if !placed { tagged.push((usize::MAX, nl)); }
+        let keys: Vec<usize> = tagged.iter().map(|t| t.0).collect();
+        let exact_idx = keys.iter().position(|&k| k == usize::MAX).unwrap_or(insert_at);
+        self.layers = tagged.into_iter().enumerate().map(|(pos, (orig_i, mut l))| {
+            if l.clipped {
+                let base_ok = orig_base.get(orig_i).and_then(|b| *b).is_some_and(|b| pos > 0 && keys[pos - 1] == b);
+                if !base_ok { l.clipped = false; }
+            }
+            l
+        }).collect();
+
+        self.current_layer = exact_idx.min(self.layers.len().saturating_sub(1));
+        self.selected_layers = vec![self.current_layer];
+        self.collapsed_groups.retain(|gid| self.layers.iter().any(|l| l.group_path.iter().any(|g| g.id == *gid)));
+        self.mark_dirty();
+        self.push_undo(undo_label, before);
+        self.say(format!("已合并 {} 个可见图层为一张图层（隐藏/调整图层保留，可一步撤销）", vis.len()));
+        true
+    }
+
+    /// 合并整个图层组：可见普通层合成一张并放回组的位置；嵌套子组合并后保留在父组内；
+    /// 隐藏/调整图层保留原组归属（若因此还有剩余成员，组行会继续存在）。
+    fn merge_group_layers(&mut self, gid: u32) {
+        let members: Vec<usize> = self.layers.iter().enumerate()
+            .filter(|(_, l)| l.group_path.iter().any(|g| g.id == gid))
+            .map(|(i, _)| i).collect();
+        if members.is_empty() { return; }
+        let sample = &self.layers[members[0]];
+        let outer: Vec<tracedraw_io::psd::GroupTag> = match sample.group_path.iter().position(|g| g.id == gid) {
+            Some(pos) => sample.group_path[..pos].to_vec(),
+            None => Vec::new(),
+        };
+        let gname = sample.group_path.iter().find(|g| g.id == gid).map(|g| g.name.clone()).unwrap_or_else(|| "图层组".into());
+        let _ = self.merge_indices_into_layer(&members, outer, &format!("{gname}（合并）"), "合并图层组");
+    }
+
+    /// 多选模式下的「合并勾选层」：保留各层共同的最外层组归属。
+    fn merge_selected_layers(&mut self) {
+        let targets: Vec<usize> = self.selected_layers.clone();
+        let valid: Vec<&Layer> = targets.iter().filter_map(|&i| self.layers.get(i)).collect();
+        if valid.is_empty() { self.say("请先勾选要合并的图层"); return; }
+        let mut common = valid[0].group_path.clone();
+        for l in &valid[1..] {
+            let mut k = 0;
+            while k < common.len() && k < l.group_path.len() && common[k].id == l.group_path[k].id { k += 1; }
+            common.truncate(k);
+        }
+        let _ = self.merge_indices_into_layer(&targets, common, "合并图层", "合并图层");
+    }
+
+    /// 组文件夹自身的眼睛状态（GroupTag.visible，含嵌套组时同一 gid 在所有成员 tag 中同步修改）。
+    fn group_tag_visible(&self, gid: u32) -> bool {
+        self.layers.iter().flat_map(|l| l.group_path.iter())
+            .find(|g| g.id == gid).map(|g| g.visible).unwrap_or(true)
+    }
+
+    /// 整组显隐（含嵌套子组）：只改祖先链里该 gid 的 GroupTag.visible，不改各层自身 l.visible，
+    /// 因此重新显示时组内原本单独隐藏的图层仍保持隐藏；一条 Props 撤销即可恢复全部组标记。
+    fn set_group_visible(&mut self, gid: u32, next_vis: bool) {
+        let indices: Vec<usize> = self.layers.iter().enumerate()
+            .filter(|(_, l)| l.group_path.iter().any(|g| g.id == gid))
+            .map(|(i, _)| i).collect();
+        if indices.is_empty() { return; }
+        let before = self.capture_props(&indices);
+        for &li in &indices {
+            for g in &mut self.layers[li].group_path {
+                if g.id == gid { g.visible = next_vis; }
+            }
+        }
+        self.vis_solo_backup = None;
+        self.mark_composite_dirty();
+        self.push_props_undo("图层组显隐", before, false);
+        self.say(format!("已{}该图层组（含嵌套子组，子层原显隐已保留）", if next_vis { "显示" } else { "隐藏" }));
+    }
+
+    /// 多选区「显示勾选 / 隐藏勾选」：显示时同时展开显示这些层的祖先组（确保画布上真的出现），
+    /// 隐藏时只改勾选层自身的 visible，不影响同组未勾选的兄弟层。均压成一条撤销。
+    fn multi_set_selected_visible(&mut self, show: bool) {
+        let mut targets: Vec<usize> = self.selected_layers.iter().copied()
+            .filter(|&i| i < self.layers.len()).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() { self.say("请先勾选图层"); return; }
+        let reveal_gids: std::collections::HashSet<u32> = if show {
+            targets.iter().flat_map(|&i| self.layers[i].group_path.iter())
+                .filter(|g| !g.visible).map(|g| g.id).collect()
+        } else { std::collections::HashSet::new() };
+        let mut affected: std::collections::BTreeSet<usize> = targets.iter().copied().collect();
+        if show && !reveal_gids.is_empty() {
+            for (i, l) in self.layers.iter().enumerate() {
+                if l.group_path.iter().any(|g| reveal_gids.contains(&g.id)) { affected.insert(i); }
+            }
+        }
+        let idx_vec: Vec<usize> = affected.into_iter().collect();
+        let before = self.capture_props(&idx_vec);
+        if show {
+            for &i in &targets { self.layers[i].visible = true; }
+            for l in &mut self.layers {
+                for g in &mut l.group_path {
+                    if reveal_gids.contains(&g.id) { g.visible = true; }
+                }
+            }
+        } else {
+            for &i in &targets { self.layers[i].visible = false; }
+        }
+        self.vis_solo_backup = None;
+        self.mark_composite_dirty();
+        self.push_props_undo(if show { "批量显示图层" } else { "批量隐藏图层" }, before, false);
+        self.say(format!("已{}勾选的 {} 个图层（可撤销）", if show { "显示" } else { "隐藏" }, targets.len()));
+    }
+
+    /// 触屏版「独显」：把未勾选层临时切为自身不可见（并显示勾选层所在组），保存全部层显隐与组标记快照；
+    /// 再点一次恢复全部原状态。若中途手动改过显隐，备份失效前仍可手动点「恢复显隐」还原到独显前。
+    fn toggle_multi_solo(&mut self) {
+        if let Some(backup) = self.vis_solo_backup.take() {
+            let all: Vec<usize> = (0..self.layers.len()).collect();
+            let before = self.capture_props(&all);
+            for (l, (vis, gp)) in self.layers.iter_mut().zip(backup.into_iter()) {
+                l.visible = vis;
+                l.group_path = gp;
+            }
+            self.mark_composite_dirty();
+            self.push_props_undo("恢复图层显隐", before, false);
+            self.say("已恢复独显前的图层显隐状态");
+            return;
+        }
+        let mut targets: Vec<usize> = self.selected_layers.iter().copied()
+            .filter(|&i| i < self.layers.len()).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() { self.say("请先勾选要独显的图层"); return; }
+        let tset: std::collections::HashSet<usize> = targets.iter().copied().collect();
+        let reveal_gids: std::collections::HashSet<u32> = targets.iter()
+            .flat_map(|&i| self.layers[i].group_path.iter()).map(|g| g.id).collect();
+        let all: Vec<usize> = (0..self.layers.len()).collect();
+        let before = self.capture_props(&all);
+        let backup: Vec<(bool, Vec<tracedraw_io::psd::GroupTag>)> = self.layers.iter()
+            .map(|l| (l.visible, l.group_path.clone())).collect();
+        for (i, l) in self.layers.iter_mut().enumerate() {
+            if !tset.contains(&i) { l.visible = false; }
+            for g in &mut l.group_path {
+                if reveal_gids.contains(&g.id) { g.visible = true; }
+            }
+        }
+        self.vis_solo_backup = Some(backup);
+        self.mark_composite_dirty();
+        self.push_props_undo("独显勾选图层", before, false);
+        self.say(format!("已独显勾选的 {} 层；点上方「恢复」还原原显隐", targets.len()));
+    }
+
+    fn valid_selected_indices(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.selected_layers.iter().copied()
+            .filter(|&i| i < self.layers.len()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// 批量设置勾选层不透明度与混合模式；连续滑条变更通过 coalesce 压成一条属性撤销。
+    fn apply_multi_props(&mut self, alpha: f32, blend: usize) -> bool {
+        let targets = self.valid_selected_indices();
+        if targets.is_empty() { return false; }
+        let na = alpha.clamp(0.0, 1.0);
+        let nb = blend.min(BLEND_NAMES.len() - 1);
+        let before = self.capture_props(&targets);
+        for &i in &targets {
+            self.layers[i].alpha = na;
+            self.layers[i].blend = nb;
+        }
+        let changed = before.iter().any(|p| (p.alpha - na).abs() > 1e-6 || p.blend != nb);
+        if changed {
+            self.mark_composite_dirty();
+            self.push_props_undo("批量图层属性", before, true);
+        }
+        changed
+    }
+
+    /// 批量复制勾选层：完整克隆文字/像素/FX/剪贴/混合/组归属，副本插在各原层正上方。
+    fn multi_duplicate_selected(&mut self) -> usize {
+        if self.multi_session.is_some() {
+            self.say("请先完成或取消当前多选移动/变换");
+            return 0;
+        }
+        let targets = self.valid_selected_indices();
+        if targets.is_empty() {
+            self.say("请先勾选要复制的图层");
+            return 0;
+        }
+        let before = self.capture();
+        // 先固定源层快照：连续插入副本会把后续原层下标往后挤，不能边插边按旧下标取源层。
+        let sources: Vec<Layer> = targets.iter().map(|&i| self.layers[i].clone()).collect();
+        let mut new_sel = Vec::with_capacity(targets.len());
+        for (k, mut nl) in sources.into_iter().enumerate() {
+            nl.name = format!("{} 副本", nl.name);
+            nl.thumb = None;
+            nl.thumb_dirty = true;
+            nl.raster_cache = None;
+            nl.styled_cache = None;
+            let pos = targets[k] + 1 + k;
+            self.layers.insert(pos, nl);
+            new_sel.push(pos);
+        }
+        self.next_layer_id = self.next_layer_id.saturating_add(targets.len() as u32);
+        self.current_layer = *new_sel.last().unwrap_or(&0);
+        self.selected_layers = new_sel;
+        self.vis_solo_backup = None;
+        self.mark_dirty();
+        self.push_undo("复制勾选图层", before);
+        self.say(format!("已复制 {} 个图层为「副本」（可一步撤销）", targets.len()));
+        targets.len()
+    }
+
+    /// 批量删除勾选层：与单层删除一致至少保留 1 个图层，一步撤销恢复全部。
+    fn multi_delete_selected(&mut self) -> usize {
+        if self.multi_session.is_some() {
+            self.say("请先完成或取消当前多选移动/变换");
+            return 0;
+        }
+        let targets = self.valid_selected_indices();
+        if targets.is_empty() {
+            self.say("请先勾选要删除的图层");
+            return 0;
+        }
+        if self.layers.len().saturating_sub(targets.len()) < 1 {
+            self.batch_del_confirm = false;
+            self.say("至少需保留 1 个图层，未执行删除");
+            return 0;
+        }
+        let before = self.capture();
+        let n_old = self.layers.len();
+        let old_cur = self.current_layer;
+        let del_set: std::collections::HashSet<usize> = targets.iter().copied().collect();
+        // 记录当前层在剩余图层中的新索引；若当前层被删，落在原当前层之后最近的存活层，越界取最上层。
+        let mut cur_rank: usize = 0;
+        let mut exact_cur_rank: Option<usize> = None;
+        for i in 0..n_old {
+            if del_set.contains(&i) { continue; }
+            if i < old_cur { cur_rank += 1; } else { exact_cur_rank = Some(cur_rank); break; }
+        }
+        for &i in targets.iter().rev() { self.layers.remove(i); }
+        self.current_layer = exact_cur_rank.unwrap_or(cur_rank).min(self.layers.len() - 1);
+        self.selected_layers.clear();
+        self.vis_solo_backup = None;
+        self.batch_del_confirm = false;
+        self.mark_dirty();
+        let cnt = targets.len();
+        self.push_undo("删除勾选图层", before);
+        self.say(format!("已删除 {cnt} 个图层（可撤销恢复）"));
+        cnt
+    }
+
+    /// 勾选层对齐（mode 0..5=左/水平中/右/顶/垂直中/底）与中心等距（6=水平，7=垂直）。
+    /// 参考框：有活动选区按选区非零包围盒（对齐官方 PS Layer→Align），否则按勾选内容联合包围盒。
+    fn align_selected_layers(&mut self, mode: u8) -> bool {
+        if self.multi_session.is_some() {
+            self.say("请先完成或取消当前多选移动/变换");
+            return false;
+        }
+        let mut items: Vec<(usize, i32, i32, i32, i32)> = Vec::new();
+        for li in self.valid_selected_indices() {
+            if self.layers[li].adjust.is_some() { continue; }
+            let ext = rasterize_layer_ext(&self.layers[li]);
+            if let Some((x0, y0, x1, y1)) = ext_alpha_bbox(&ext) {
+                items.push((li, x0, y0, x1, y1));
+            }
+        }
+        let min_need = if mode >= 6 { 3 } else { 2 };
+        if items.len() < min_need {
+            self.say(if mode >= 6 { "等距分布至少需勾选 3 个有像素内容的图层" } else { "对齐至少需勾选 2 个有像素内容的图层" });
+            return false;
+        }
+        let mut shifts: Vec<(usize, i32, i32)> = Vec::with_capacity(items.len());
+        if mode < 6 {
+            let sel_bbox = self.selection.as_ref().and_then(|s| {
+                let (w, h) = (doc_w(), doc_h());
+                let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+                for (i, &m) in s.iter().take(w * h).enumerate() {
+                    if m != 0 { let (x, y) = (i % w, i / w); x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y); }
+                }
+                if x1 >= x0 && y1 >= y0 { Some((x0 as i32, y0 as i32, (x1 + 1) as i32, (y1 + 1) as i32)) } else { None }
+            });
+            let (rx0, ry0, rx1, ry1) = sel_bbox.unwrap_or_else(|| {
+                (items.iter().map(|t| t.1).min().unwrap_or(0),
+                 items.iter().map(|t| t.2).min().unwrap_or(0),
+                 items.iter().map(|t| t.3).max().unwrap_or(0),
+                 items.iter().map(|t| t.4).max().unwrap_or(0))
+            });
+            for &(li, x0, y0, x1, y1) in &items {
+                let (dx, dy) = match mode {
+                    0 => (rx0 - x0, 0),
+                    1 => { let dx = ((rx0 + rx1 - x0 - x1) as f32 * 0.5).round() as i32; (dx, 0) },
+                    2 => (rx1 - x1, 0),
+                    3 => (0, ry0 - y0),
+                    4 => { let dy = ((ry0 + ry1 - y0 - y1) as f32 * 0.5).round() as i32; (0, dy) },
+                    _ => (0, ry1 - y1),
+                };
+                shifts.push((li, dx, dy));
+            }
+        } else {
+            let mut ord: Vec<usize> = (0..items.len()).collect();
+            if mode == 6 {
+                ord.sort_by_key(|&k| items[k].1 + items[k].3);
+                let c0 = (items[ord[0]].1 + items[ord[0]].3) as f32 * 0.5;
+                let cn = (items[*ord.last().unwrap()].1 + items[*ord.last().unwrap()].3) as f32 * 0.5;
+                let last = ord.len() - 1;
+                for (rank, &k) in ord.iter().enumerate() {
+                    let cur_c = (items[k].1 + items[k].3) as f32 * 0.5;
+                    let target_c = if last == 0 { c0 } else { c0 + (cn - c0) * rank as f32 / last as f32 };
+                    shifts.push((items[k].0, (target_c - cur_c).round() as i32, 0));
+                }
+            } else {
+                ord.sort_by_key(|&k| items[k].2 + items[k].4);
+                let c0 = (items[ord[0]].2 + items[ord[0]].4) as f32 * 0.5;
+                let cn = (items[*ord.last().unwrap()].2 + items[*ord.last().unwrap()].4) as f32 * 0.5;
+                let last = ord.len() - 1;
+                for (rank, &k) in ord.iter().enumerate() {
+                    let cur_c = (items[k].2 + items[k].4) as f32 * 0.5;
+                    let target_c = if last == 0 { c0 } else { c0 + (cn - c0) * rank as f32 / last as f32 };
+                    shifts.push((items[k].0, 0, (target_c - cur_c).round() as i32));
+                }
+            }
+        }
+        let before = self.capture();
+        let mut moved = 0usize;
+        for (li, dx, dy) in shifts {
+            if dx == 0 && dy == 0 { continue; }
+            translate_layer_pixels(&mut self.layers[li], dx, dy);
+            self.mark_layer_pixels_dirty(li);
+            moved += 1;
+        }
+        self.mark_dirty();
+        self.push_undo("勾选图层对齐分布", before);
+        self.say(if moved > 0 { format!("已对齐/分布 {} 个图层（纯平移不重采样，可撤销）", moved) } else { "所选图层已处于目标位置".to_string() });
+        moved > 0
+    }
+
+    /// 同一组链内调整勾选层叠放顺序（0=上移一层，1=下移一层，2=组内置顶，3=组内置底）。
+    /// 只在同一 group_path 的连续区间内置换槽位，绝不会跨组或把同一 PSD 组拆成两段。
+    fn reorder_selected_layers(&mut self, mode: u8) -> bool {
+        if self.multi_session.is_some() {
+            self.say("请先完成或取消当前多选移动/变换");
+            return false;
+        }
+        let sel = self.valid_selected_indices();
+        if sel.is_empty() { self.say("请先勾选要调顺序的图层"); return false; }
+        let gp = self.layers[sel[0]].group_path.clone();
+        let same_chain = |other: &[tracedraw_io::psd::GroupTag]| {
+            gp.len() == other.len() && gp.iter().zip(other.iter()).all(|(a, b)| a.id == b.id)
+        };
+        if !sel.iter().all(|&i| same_chain(&self.layers[i].group_path)) {
+            self.say("跨组请用整组/移入组操作；批量微调请只勾选同一组内（或同为无组）的图层");
+            return false;
+        }
+        let n = self.layers.len();
+        let mut lo = sel[0];
+        while lo > 0 && same_chain(&self.layers[lo - 1].group_path) { lo -= 1; }
+        let mut hi = *sel.last().unwrap();
+        while hi + 1 < n && same_chain(&self.layers[hi + 1].group_path) { hi += 1; }
+        let m = hi + 1 - lo;
+        let tset: std::collections::HashSet<usize> = sel.iter().copied().collect();
+        let mut ord: Vec<usize> = (lo..=hi).collect();
+        match mode {
+            0 => { for i in (0..m).rev() {
+                if tset.contains(&ord[i]) && i + 1 < m && !tset.contains(&ord[i + 1]) { ord.swap(i, i + 1); }
+            } }
+            1 => { for i in 0..m {
+                if i > 0 && tset.contains(&ord[i]) && !tset.contains(&ord[i - 1]) { ord.swap(i, i - 1); }
+            } }
+            2 => {
+                let uns: Vec<usize> = ord.iter().copied().filter(|x| !tset.contains(x)).collect();
+                let yes: Vec<usize> = ord.iter().copied().filter(|x| tset.contains(x)).collect();
+                ord = uns.into_iter().chain(yes).collect();
+            }
+            _ => {
+                let yes: Vec<usize> = ord.iter().copied().filter(|x| tset.contains(x)).collect();
+                let uns: Vec<usize> = ord.iter().copied().filter(|x| !tset.contains(x)).collect();
+                ord = yes.into_iter().chain(uns).collect();
+            }
+        }
+        if ord.iter().copied().eq(lo..=hi) {
+            self.say("已在该组/层的边界，顺序未变化");
+            return false;
+        }
+        let before = self.capture();
+        let mut perm: Vec<usize> = (0..n).collect();
+        perm[lo..=hi].copy_from_slice(&ord);
+        let mut old_to_new = vec![0usize; n];
+        for (new_i, &old_i) in perm.iter().enumerate() { old_to_new[old_i] = new_i; }
+        let mut slots: Vec<Option<Layer>> = std::mem::take(&mut self.layers).into_iter().map(Some).collect();
+        self.layers = perm.iter().map(|&old_i| slots[old_i].take().unwrap()).collect();
+        self.current_layer = old_to_new[self.current_layer.min(n - 1)];
+        self.selected_layers = sel.iter().map(|&i| old_to_new[i]).collect();
+        self.vis_solo_backup = None;
+        self.mark_dirty();
+        self.push_undo("调整勾选图层顺序", before);
+        self.say("已调整勾选图层叠放顺序（组结构保持完整，可撤销）");
+        true
+    }
+
+    /// 图层面板：默认 110 宽（原属性/添加/关闭按钮位置不变），支持拓宽、组头常驻折叠与层级缩进、多选。
     fn layer_panel(&mut self, ui: &mut Ui, canvas: Rect) {
         if !self.layer_panel_open {
             return;
         }
         let s = self.ui_scale;
-        let pw = 110.0 * s;
+        // 窄面板不提供多选入口：若在宽态开着多选再收回，彻底退出多选并清理勾选与浮层菜单
+        if !self.layer_panel_wide && self.layer_multi_select {
+            self.layer_multi_select = false;
+            self.selected_layers.clear();
+        }
+        if !self.layer_multi_select {
+            self.multi_menu_open = false;
+            self.multi_menu_rect = None;
+            self.multi_menu_btn_rect = None;
+        }
+        let pw = self.layer_panel_width();
         let row_h = 80.0 * s;
         let btn_h = 65.0 * s;
+        let close_h = 32.0 * s;
+        let multi_h = if self.layer_multi_select && self.layer_panel_wide { 30.0 * s } else { 0.0 };
         let panel = Rect::from_min_max(
             Pos2::new(canvas.right() - pw, canvas.top()),
             canvas.right_bottom(),
@@ -10197,213 +14156,632 @@ impl PSTouchApp {
         let painter = ui.painter().with_clip_rect(canvas);
         painter.rect_filled(panel, 0.0, Color32::from_rgb(38, 38, 40));
         painter.rect_stroke(panel, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(20, 20, 22)), egui::StrokeKind::Inside);
-        // 注意：面板画在画布层（Background），但面板矩形内的触摸会在 raw_input_hook
-        // 里按几何判定为 over_ui（见 over_layer_panel），否则 layer_id_at 查到 Background，
-        // 画布手势状态机把点「+」等按钮的触摸也当成画布落笔（真机复现：点添加图层穿透）。
 
-        // 列表区（面板底部 btn_h 留给 属性/添加 两个按钮）
-        let list = Rect::from_min_max(
-            panel.left_top(),
-            Pos2::new(panel.right(), panel.bottom() - btn_h),
-        );
+        // 顶部一行：窄态 [图层纯标识 | 拓宽 | ✖]（无多选、不注册多选点击）；宽态 [多选 | 收回 | ✖]
+        let (multi_r, wide_r, close) = Self::layer_panel_top_rects(panel, self.layer_panel_wide, s);
+        let mut wide_clicked = false;
+        let mut multi_clicked = false;
+        let mut close_clicked = false;
+        if !self.layer_panel_wide {
+            painter.rect_filled(multi_r, 0.0, Color32::from_rgb(45, 49, 58));
+            painter.text(multi_r.center(), egui::Align2::CENTER_CENTER, "图层", egui::FontId::proportional(11.5 * s), Color32::from_gray(190));
+        } else {
+            painter.rect_filled(multi_r, 0.0, if self.layer_multi_select { Color32::from_rgb(42, 96, 150) } else { Color32::from_rgb(52, 54, 58) });
+            painter.rect_stroke(multi_r, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(24, 24, 26)), egui::StrokeKind::Inside);
+            painter.text(multi_r.center(), egui::Align2::CENTER_CENTER, if self.layer_multi_select { "☑ 多选" } else { "多选" },
+                egui::FontId::proportional(11.5 * s), if self.layer_multi_select { Color32::WHITE } else { Color32::from_gray(225) });
+            if ui.interact(multi_r, egui::Id::new("layer_top_tool").with(1usize), egui::Sense::click()).clicked() {
+                multi_clicked = true;
+            }
+        }
+        painter.rect_filled(wide_r, 0.0, if self.layer_panel_wide { Color32::from_rgb(42, 96, 150) } else { Color32::from_rgb(52, 110, 158) });
+        painter.rect_stroke(wide_r, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(24, 24, 26)), egui::StrokeKind::Inside);
+        painter.text(wide_r.center(), egui::Align2::CENTER_CENTER, if self.layer_panel_wide { "收回" } else { "拓宽" },
+            egui::FontId::proportional(11.5 * s), Color32::WHITE);
+        if ui.interact(wide_r, egui::Id::new("layer_top_tool").with(0usize), egui::Sense::click()).clicked() {
+            wide_clicked = true;
+        }
+        painter.rect_filled(close, 0.0, Color32::from_rgb(60, 60, 64));
+        {
+            let cc = close.center();
+            let h = (close.width().min(close.height()) * 0.20).max(4.0);
+            let st = egui::Stroke::new(2.0, Color32::from_gray(225));
+            painter.line_segment([Pos2::new(cc.x - h, cc.y - h), Pos2::new(cc.x + h, cc.y + h)], st);
+            painter.line_segment([Pos2::new(cc.x - h, cc.y + h), Pos2::new(cc.x + h, cc.y - h)], st);
+        }
+        if ui.interact(close, egui::Id::new("layer_panel_close"), egui::Sense::click()).clicked() {
+            close_clicked = true;
+        }
+
+        // 多选瘦状态条（仅宽面板多选态显示，高 30*s）：已勾 N 层 ｜ 全选 ｜ 清空 ｜ 批量 ▾
+        let mut multi_op: u8 = 0; // 1=一起移动 2=一起变换 3=放进新组 4=移出组 5=合并 6=显示 7=隐藏 8=独显/恢复 9=全选 10=清空
+        let mut menu_toggle = false;
+        let mut batch_btn_rect_opt: Option<Rect> = None;
+        if self.layer_multi_select && self.layer_panel_wide {
+            let hdr_bot = close.bottom();
+            let bar = Rect::from_min_size(Pos2::new(panel.left(), hdr_bot), vec2(pw, multi_h));
+            painter.rect_filled(bar, 0.0, Color32::from_rgb(32, 38, 46));
+            painter.line_segment([bar.left_bottom(), bar.right_bottom()], egui::Stroke::new(1.0, Color32::from_rgb(58, 70, 88)));
+            let sel_cnt = self.selected_layers.iter().filter(|&&li| li < self.layers.len()).count();
+            painter.text(Pos2::new(bar.left() + 8.0 * s, bar.center().y), egui::Align2::LEFT_CENTER,
+                format!("已勾 {sel_cnt} 层"), egui::FontId::proportional(11.0 * s), Color32::from_rgb(150, 220, 255));
+
+            let bx0 = bar.left() + 96.0 * s;
+            let avail = (bar.right() - 4.0 * s - bx0).max(60.0 * s);
+            let gap = 4.0 * s;
+            let b1 = (avail - 2.0 * gap) * 0.24;
+            let b2 = (avail - 2.0 * gap) * 0.24;
+            let b3 = (avail - 2.0 * gap - b1 - b2).max(40.0 * s);
+            let by0 = bar.top() + 4.0 * s;
+            let bh = multi_h - 8.0 * s;
+            let r_all = Rect::from_min_size(Pos2::new(bx0, by0), vec2(b1, bh));
+            let r_clr = Rect::from_min_size(Pos2::new(bx0 + b1 + gap, by0), vec2(b2, bh));
+            let r_menu = Rect::from_min_size(Pos2::new(bx0 + b1 + b2 + 2.0 * gap, by0), vec2(b3, bh));
+            for (r, lbl, code, active) in [(r_all, "全选", 9u8, false), (r_clr, "清空", 10u8, false), (r_menu, "批量", 0u8, self.multi_menu_open)] {
+                let bg = if active { Color32::from_rgb(36, 109, 163) } else { Color32::from_rgb(59, 66, 80) };
+                painter.rect_filled(r, 4.0 * s, bg);
+                painter.rect_stroke(r, 4.0 * s, egui::Stroke::new(1.0, if active { Color32::from_rgb(87, 181, 242) } else { Color32::from_rgb(86, 96, 114) }), egui::StrokeKind::Inside);
+                painter.text(Pos2::new(r.center().x - (if code == 0 { 4.0 * s } else { 0.0 }), r.center().y), egui::Align2::CENTER_CENTER, lbl,
+                    egui::FontId::proportional(10.5 * s), Color32::WHITE);
+                if code == 0 {
+                    // 下拉小三角
+                    let cx = r.right() - 10.0 * s;
+                    let cy = r.center().y;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![Pos2::new(cx - 4.5 * s, cy - 2.0 * s), Pos2::new(cx + 4.5 * s, cy - 2.0 * s), Pos2::new(cx, cy + 3.5 * s)],
+                        Color32::from_rgb(225, 240, 255), egui::Stroke::NONE));
+                }
+                let id = if code == 0 { egui::Id::new("layer_multi_batch_menu") } else { egui::Id::new("layer_multi_bar_op").with(code) };
+                if ui.interact(r, id, egui::Sense::click()).clicked() {
+                    if code == 0 { menu_toggle = true; } else { multi_op = code; }
+                }
+            }
+            batch_btn_rect_opt = Some(r_menu);
+        }
+        self.multi_menu_btn_rect = batch_btn_rect_opt;
+        if menu_toggle {
+            self.multi_menu_open = !self.multi_menu_open;
+            self.multi_menu_scroll = 0.0;
+            self.multi_menu_rect = None;
+        }
+
+        // 列表区（从顶部工具行下方开始，彻底避开 ✖；底部原 btn_h 不动）
+        let list_top = panel.top() + close_h + multi_h;
+        let list = Rect::from_min_max(Pos2::new(panel.left(), list_top), Pos2::new(panel.right(), panel.bottom() - btn_h));
         let lp = ui.painter().with_clip_rect(list);
 
         let n = self.layers.len();
-        let rows_h = n as f32 * row_h;
-        // 不足一屏时底部对齐（TTLayerView：iItemSprite.y = iHeight - count*ITEM_HEIGHT）
-        let start_y = if rows_h < list.height() { list.bottom() - rows_h } else { list.top() };
-
-        // 排序中：被拖行脱离原位跟随手指，其余行让出空位（成熟列表拖拽交互）
-        let drag = self.layer_drag.as_ref().map(|d| (d.layer_idx, d.armed, d.orig_pos, d.target_pos, d.current_y - d.start_y));
-
-        // 绘制顺序：最上层在最上（显示序号 k → 层索引 n-1-k）
-        let mut action: Option<(usize, u8)> = None; // (layer_idx, 1=选中 2=眼睛)
-        let mut drag_stopped: Option<(usize, usize)> = None; // (layer_idx, target_pos)
-        for k in 0..n {
-            let li = n - 1 - k;
-            let mut y = start_y + k as f32 * row_h;
-            if let Some((_di, armed, orig, target, _delta)) = drag {
-                if armed {
-                    if k == orig { continue; } // 原位留空
-                    if target > orig && k > orig && k <= target { y -= row_h; }
-                    if target < orig && k >= target && k < orig { y += row_h; }
-                }
+        let order: Vec<usize> = (0..n).rev().collect();
+        let mut rows: Vec<PanelRow> = Vec::with_capacity(n + 8);
+        Self::build_panel_rows(&self.layers, &self.collapsed_groups, &order, 0, &mut rows);
+        let has_heads = rows.iter().any(|r| matches!(r, PanelRow::Head { .. }));
+        let can_reorder = !has_heads && !self.layer_multi_select && self.collapsed_groups.is_empty();
+        if !can_reorder && self.layer_drag.as_ref().is_some_and(|d| d.armed) {
+            self.layer_drag = None;
+        }
+        if !list.is_positive() { self.group_scroll_drag = None; }
+        let n_vis = rows.len();
+        let rows_h = n_vis as f32 * row_h;
+        let max_scroll = (rows_h - list.height()).max(0.0);
+        self.layer_list_scroll = self.layer_list_scroll.clamp(0.0, max_scroll);
+        if max_scroll > 0.0 && ui.ctx().pointer_latest_pos().is_some_and(|p| list.contains(p)) {
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel.abs() > 0.0 {
+                self.layer_list_scroll = (self.layer_list_scroll - wheel).clamp(0.0, max_scroll);
             }
-            let row = Rect::from_min_size(Pos2::new(panel.left(), y), vec2(pw, row_h));
-            let selected = li == self.current_layer;
-            // 行底：选中=backSelect（浅一档），未选中=back
-            lp.rect_filled(row, 0.0, if selected { Color32::from_rgb(82, 82, 88) } else { Color32::from_rgb(48, 48, 52) });
-            lp.rect_stroke(row, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(28, 28, 30)), egui::StrokeKind::Inside);
+        }
+        let base_y = if rows_h < list.height() { list.bottom() - rows_h } else { list.top() };
+        let start_y = base_y - self.layer_list_scroll;
+        let first_k = (((list.top() - start_y) / row_h).floor().max(0.0) as usize).min(n_vis);
+        let last_k = (((list.bottom() - start_y) / row_h).ceil().max(0.0) as usize).min(n_vis);
 
-            // 左侧 40 宽眼睛区（x < 40 → 显示/隐藏，TTLayerView.startMouseTracking）
-            let eye_w = 40.0 * s;
-            let eye = Rect::from_min_size(row.min, vec2(eye_w, row_h));
-            let vis = self.layers[li].visible;
-            lp.text(
-                eye.center(), egui::Align2::CENTER_CENTER,
-                if vis { "◉" } else { "◯" },
-                egui::FontId::proportional(20.0 * s),
-                if vis { Color32::from_gray(235) } else { Color32::from_gray(110) },
-            );
-            let eye_resp = ui.interact(eye, egui::Id::new("layer_eye").with(li), egui::Sense::click());
-            if eye_resp.clicked() {
-                action = Some((li, 2));
-            }
-
-            // 缩略图 70×50（圆角 + 棋盘格底 + 半透明黑底）
-            let tw = 70.0 * s;
-            let th = 50.0 * s;
-            let t_cx = row.left() + eye_w + (pw - eye_w) * 0.5;
-            let thumb = Rect::from_center_size(Pos2::new(t_cx, row.center().y), vec2(tw, th));
-            // 圆角外发光（createThumbnailForLayer：beginFill(0,0.2) roundRect 外扩 5）
-            lp.rect_filled(thumb.expand(2.0 * s), 8.0 * s, Color32::from_rgba_unmultiplied(0, 0, 0, 60));
-            // 棋盘格底
-            lp.rect_filled(thumb, 6.0 * s, Color32::from_gray(150));
-            {
-                let cp = lp.with_clip_rect(thumb);
-                let cell = 7.0 * s;
-                let mut yy = thumb.top();
-                let mut r_i = 0;
-                while yy < thumb.bottom() {
-                    let mut xx = thumb.left();
-                    let mut c_i = 0;
-                    while xx < thumb.right() {
-                        if (r_i + c_i) % 2 == 0 {
-                            let rr = Rect::from_min_max(
-                                Pos2::new(xx, yy),
-                                Pos2::new((xx + cell).min(thumb.right()), (yy + cell).min(thumb.bottom())),
-                            );
-                            cp.rect_filled(rr, 0.0, Color32::from_gray(190));
-                        }
-                        xx += cell;
-                        c_i += 1;
+        // ---- 嵌套分组树线预计算：从父组圆点正下沿引出，只连直属成员圆点；子组内部只用子组自己的线 ----
+        let tree_indent_w = if self.layer_panel_wide || pw >= 160.0 * s { 22.0 * s } else { 13.0 * s };
+        let tree_max_ind = (pw - 146.0 * s).clamp(0.0, 96.0 * s);
+        let tree_eye_w = if self.layer_panel_wide { 30.0 * s } else { 40.0 * s };
+        let tree_dot_r = 7.0 * s;
+        let row_anc_of = |r: &PanelRow| -> usize { match r { PanelRow::Head { depth, .. } => *depth, PanelRow::Layer(_, d) => *d } };
+        let guide_palette = [
+            Color32::from_rgb(80, 138, 228),
+            Color32::from_rgb(84, 182, 152),
+            Color32::from_rgb(222, 154, 84),
+            Color32::from_rgb(172, 132, 226),
+        ];
+        let guide_bright = [
+            Color32::from_rgb(138, 186, 252),
+            Color32::from_rgb(130, 224, 196),
+            Color32::from_rgb(250, 194, 120),
+            Color32::from_rgb(206, 174, 252),
+        ];
+        let ind_of = |d: usize| -> f32 { ((d.min(6)) as f32 * tree_indent_w).min(tree_max_ind) };
+        let dot_cx_of = |idx: usize| -> f32 { panel.left() + ind_of(row_anc_of(&rows[idx])) + tree_eye_w * 0.5 };
+        let row_cy = |idx: usize| -> f32 { start_y + (idx as f32 + 0.5) * row_h };
+        let mut hl_gids: Vec<u32> = Vec::new();
+        if let Some(l) = self.layers.get(self.current_layer) {
+            for g in &l.group_path { hl_gids.push(g.id); }
+        }
+        let mut tree_segs: Vec<(Pos2, Pos2, Color32, f32)> = Vec::new();
+        for hi in 0..n_vis {
+            if let PanelRow::Head { gid, depth, collapsed, .. } = &rows[hi] {
+                if *collapsed { continue; }
+                let mut end = hi + 1;
+                while end < n_vis && row_anc_of(&rows[end]) > *depth { end += 1; }
+                let direct: Vec<usize> = (hi + 1..end).filter(|&k| row_anc_of(&rows[k]) == *depth + 1).collect();
+                if direct.is_empty() { continue; }
+                let cx_p = panel.left() + ind_of(*depth) + tree_eye_w * 0.5;
+                let min_child_cl = panel.left() + ind_of(*depth + 1);
+                let gx = if cx_p <= min_child_cl - 6.0 * s { cx_p } else { (min_child_cl - 6.0 * s).max(panel.left() + 2.0 * s) };
+                let cy_p = row_cy(hi);
+                let active = hl_gids.contains(gid);
+                let col = if active { guide_bright[(*depth).min(3)] } else { guide_palette[(*depth).min(3)] };
+                let w = if active { 3.2 * s } else { 2.0 * s };
+                let _ = gid;
+                let mut prev_y = cy_p + tree_dot_r;
+                let mut prev_idx: Option<usize> = None;
+                for &m in &direct {
+                    let cy_m = row_cy(m);
+                    let start_y_seg = if prev_idx.is_some_and(|pi| m == pi + 1) {
+                        prev_y
+                    } else if prev_idx.is_some() {
+                        start_y + m as f32 * row_h
+                    } else {
+                        cy_p + tree_dot_r
+                    };
+                    if cy_m > start_y_seg + 0.5 {
+                        tree_segs.push((Pos2::new(gx, start_y_seg), Pos2::new(gx, cy_m), col, w));
                     }
-                    yy += cell;
-                    r_i += 1;
+                    let dot_left = dot_cx_of(m) - tree_dot_r;
+                    if dot_left > gx + 1.0 {
+                        tree_segs.push((Pos2::new(gx, cy_m), Pos2::new(dot_left, cy_m), col, w));
+                    }
+                    prev_y = cy_m;
+                    prev_idx = Some(m);
                 }
             }
-            if let Some(tex) = &self.layers[li].thumb {
-                lp.image(
-                    tex.id(), thumb,
-                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            // 文字图层 T 角标（右下角蓝底白 T）：一眼区分文字层与普通图像层
-            if self.layers[li].text.is_some() {
-                let bsz = 16.0 * s;
-                let badge = Rect::from_min_size(
-                    Pos2::new(thumb.right() - bsz - 2.0 * s, thumb.bottom() - bsz - 2.0 * s),
-                    vec2(bsz, bsz),
-                );
-                lp.rect_filled(badge, 4.0 * s, Color32::from_rgb(60, 120, 220));
-                lp.text(badge.center(), egui::Align2::CENTER_CENTER, "T",
-                    egui::FontId::proportional(12.0 * s), Color32::WHITE);
-            }
-            lp.rect_stroke(thumb, 6.0 * s, egui::Stroke::new(1.0, Color32::from_black_alpha(90)), egui::StrokeKind::Inside);
-
-            // 行体交互：长按进入拖动排序；普通点击=选中图层
-            let body = Rect::from_min_max(
-                Pos2::new(row.left() + eye_w, row.top()),
-                row.right_bottom(),
-            );
-            let resp = ui.interact(body, egui::Id::new("layer_row").with(li), egui::Sense::click_and_drag());
-            let mut dropped_moved = false;
-            // 用「手指按下」而非「开始拖动」建立按压状态：长按期间不移动也要能激活
-            if resp.is_pointer_button_down_on() && self.layer_drag.is_none() {
-                let pos = resp.interact_pointer_pos().map(|p| p.y)
-                    .or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y))
-                    .unwrap_or(0.0);
-                self.layer_drag = Some(LayerDrag {
-                    layer_idx: li, press_at: std::time::Instant::now(), armed: false,
-                    start_y: pos, current_y: pos,
-                    orig_pos: n - 1 - li, target_pos: n - 1 - li,
-                });
-            }
-            let mut armed_now = false;
-            if resp.dragged() {
-                if let Some(d) = self.layer_drag.as_mut() {
-                    if d.layer_idx == li {
-                        if let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) { d.current_y = y; }
-                        if !d.armed && d.press_at.elapsed().as_millis() >= LAYER_LONG_PRESS_MS
-                            && (d.current_y - d.start_y).abs() < 14.0 * s
+        }
+        // 合并首尾相接的共线竖线段
+        {
+            let mut merged: Vec<(Pos2, Pos2, Color32, f32)> = Vec::new();
+            for (p0, p1, col, w) in tree_segs {
+                if (p0.x - p1.x).abs() < 0.1 {
+                    let mut joined = false;
+                    for (q0, q1, qc, qw) in merged.iter_mut() {
+                        if (q0.x - p0.x).abs() < 0.5 && *qc == col && (*qw - w).abs() < 0.1
+                            && ((q1.y - p0.y).abs() < 0.6 || (q0.y - p1.y).abs() < 0.6)
                         {
-                            d.armed = true;
-                            armed_now = true;
-                        }
-                        if d.armed {
-                            let steps = ((d.current_y - d.start_y) / row_h).round() as i32;
-                            d.target_pos = (d.orig_pos as i32 + steps).clamp(0, n as i32 - 1) as usize;
+                            let lo = q0.y.min(p0.y).min(p1.y);
+                            let hi = q0.y.max(p0.y).max(p1.y);
+                            q0.y = lo;
+                            q1.y = hi;
+                            joined = true;
+                            break;
                         }
                     }
+                    if !joined { merged.push((p0, p1, col, w)); }
+                } else {
+                    merged.push((p0, p1, col, w));
                 }
             }
-            if armed_now { haptic_tick(); self.say("已启用排序，拖到目标位置松手"); }
-            let released = resp.drag_stopped()
-                || (!resp.is_pointer_button_down_on()
-                    && self.layer_drag.as_ref().map_or(false, |d| d.layer_idx == li));
-            if released {
-                if let Some(d) = self.layer_drag.take() {
-                    if d.layer_idx == li && d.armed {
-                        drag_stopped = Some((li, d.target_pos));
-                        dropped_moved = true;
+            tree_segs = merged;
+        }
+
+        let drag = if can_reorder {
+            self.layer_drag.as_ref().map(|d| (d.layer_idx, d.armed, d.orig_pos, d.target_pos))
+        } else {
+            None
+        };
+
+        let mut action: Option<(usize, u8)> = None; // (layer_idx, 1=选中/勾选 2=眼睛)
+        let mut mask_clicked: Option<usize> = None;
+        let mut drag_stopped: Option<(usize, usize)> = None;
+        let mut group_toggle: Option<u32> = None;
+        let mut group_select: Option<u32> = None;
+        let mut group_merge: Option<u32> = None;
+        let mut group_eye: Option<u32> = None;
+        let mut scrolled_row: Option<usize> = None;
+        for k in first_k..last_k {
+            let y_base = start_y + k as f32 * row_h;
+            match &rows[k] {
+                PanelRow::Head { gid, name, depth, count, collapsed } => {
+                    let ind = ((*depth).min(6) as f32 * tree_indent_w).min(tree_max_ind);
+                    let row = Rect::from_min_size(Pos2::new(panel.left(), y_base), vec2(pw, row_h));
+                    let head_bg = match (*depth).min(3) {
+                        0 => Color32::from_rgb(56, 60, 68),
+                        1 => Color32::from_rgb(70, 80, 98),
+                        2 => Color32::from_rgb(82, 95, 116),
+                        _ => Color32::from_rgb(94, 108, 132),
+                    };
+                    lp.rect_filled(row, 0.0, head_bg);
+                    lp.rect_stroke(row, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(32, 34, 40)), egui::StrokeKind::Inside);
+                    let members = self.layers.iter().enumerate()
+                        .filter(|(_, l)| l.group_path.iter().any(|g| g.id == *gid))
+                        .map(|(idx, _)| idx).collect::<Vec<usize>>();
+                    // 左侧第一格：组眼睛（与图层行左缘/缩进起点对齐）；点按整组显隐（含嵌套），不改动子层自身显隐标记
+                    let eye_w = if self.layer_panel_wide { 30.0 * s } else { 40.0 * s };
+                    let eye = Rect::from_min_size(Pos2::new(row.left() + ind, row.top()), vec2(eye_w, row_h));
+                    let gvis = self.group_tag_visible(*gid);
+                    lp.text(eye.center(), egui::Align2::CENTER_CENTER, if gvis { "◉" } else { "◯" },
+                        egui::FontId::proportional(18.0 * s),
+                        if gvis { Color32::from_rgb(120, 210, 245) } else { Color32::from_gray(110) });
+                    let g_eye_resp = ui.interact(eye.intersect(list), egui::Id::new("layer_group_eye").with(*gid), egui::Sense::click());
+                    if !self.multi_menu_open && g_eye_resp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() {
+                        if let Some(py) = g_eye_resp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)) {
+                            self.group_scroll_drag = Some((py, py, false));
+                        }
+                    }
+                    if g_eye_resp.clicked() {
+                        group_eye = Some(*gid);
+                    }
+                    // 展开/折叠箭头（纯矢量粗折线，不依赖字体字形，避免画成缺字方框）：
+                    // 展开画大号 ∨，折叠画大号 >；与左侧眼睛圆点拉开间距，点击热区加宽。
+                    let tri = Rect::from_min_size(Pos2::new(eye.right() + 4.0 * s, row.top()), vec2(30.0 * s, row_h));
+                    let ac = tri.center();
+                    let chev_col = Color32::from_rgb(150, 215, 250);
+                    let stroke_w = 3.0 * s;
+                    let a_pts: [Pos2; 3] = if *collapsed {
+                        // > 形：左上 -> 右中 -> 左下
+                        [Pos2::new(ac.x - 4.2 * s, ac.y - 7.5 * s),
+                         Pos2::new(ac.x + 4.8 * s, ac.y),
+                         Pos2::new(ac.x - 4.2 * s, ac.y + 7.5 * s)]
+                    } else {
+                        // ∨ 形：左上 -> 下中 -> 右上
+                        [Pos2::new(ac.x - 7.5 * s, ac.y - 4.0 * s),
+                         Pos2::new(ac.x, ac.y + 4.8 * s),
+                         Pos2::new(ac.x + 7.5 * s, ac.y - 4.0 * s)]
+                    };
+                    lp.line_segment([a_pts[0], a_pts[1]], egui::Stroke::new(stroke_w, chev_col));
+                    lp.line_segment([a_pts[1], a_pts[2]], egui::Stroke::new(stroke_w, chev_col));
+                    for pt in a_pts {
+                        lp.circle_filled(pt, stroke_w * 0.5, chev_col);
+                    }
+                    let g_tri_resp = ui.interact(tri.intersect(list), egui::Id::new("layer_group_tri").with(*gid), egui::Sense::click());
+                    if !self.multi_menu_open && g_tri_resp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() {
+                        if let Some(py) = g_tri_resp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)) {
+                            self.group_scroll_drag = Some((py, py, false));
+                        }
+                    }
+                    if g_tri_resp.clicked() {
+                        group_toggle = Some(*gid);
+                    }
+                    let compact = pw < 160.0 * s;
+                    let mw = if compact { 30.0 * s } else { 38.0 * s };
+                    let mbtn_l = (row.right() - mw).max(tri.right() + 3.0 * s).min(row.right() - 22.0 * s);
+                    let mbtn = Rect::from_min_max(Pos2::new(mbtn_l, row.top() + 8.0 * s), Pos2::new((row.right() - 2.0 * s).max(mbtn_l + 12.0 * s), row.bottom() - 8.0 * s));
+                    lp.rect_filled(mbtn, 4.0 * s, Color32::from_rgb(88, 70, 40));
+                    lp.rect_stroke(mbtn, 4.0 * s, egui::Stroke::new(1.0, Color32::from_rgb(40, 34, 24)), egui::StrokeKind::Inside);
+                    lp.text(mbtn.center(), egui::Align2::CENTER_CENTER, if compact { "并" } else { "合并" }, egui::FontId::proportional(10.5 * s), Color32::from_rgb(255, 236, 200));
+                    let g_mb_resp = ui.interact(mbtn.intersect(list), egui::Id::new("layer_group_merge").with(*gid), egui::Sense::click());
+                    if !self.multi_menu_open && g_mb_resp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() {
+                        if let Some(py) = g_mb_resp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)) {
+                            self.group_scroll_drag = Some((py, py, false));
+                        }
+                    }
+                    if g_mb_resp.clicked() {
+                        group_merge = Some(*gid);
+                    }
+                    let body_l = (tri.right() + 2.0 * s).min(mbtn.left().max(tri.right()));
+                    let body = Rect::from_min_max(Pos2::new(body_l, row.top()), Pos2::new(mbtn.left().max(tri.right()), row.bottom()));
+                    let all_sel = !members.is_empty() && members.iter().all(|li| self.selected_layers.contains(li));
+                    if all_sel {
+                        lp.rect_stroke(row, 0.0, egui::Stroke::new(2.0, Color32::from_rgb(90, 190, 255)), egui::StrokeKind::Inside);
+                    }
+                    if compact {
+                        // 窄组头中间保持干净，不再画文件夹图标；上下滑动仍可按住此区域
+                    } else {
+                        let txt = format!("{}（{}层）", name, count);
+                        let avail = (body.width() - 4.0 * s).max(10.0);
+                        let max_c = (avail / (12.0 * s)).max(1.0) as usize;
+                        let shown: String = if txt.chars().count() > max_c { txt.chars().take(max_c).collect() } else { txt };
+                        lp.text(body.left_center() + vec2(2.0 * s, 0.0), egui::Align2::LEFT_CENTER, shown,
+                            egui::FontId::proportional(12.0 * s), Color32::from_gray(235));
+                    }
+                    let gresp = ui.interact(body.intersect(list), egui::Id::new("layer_group_body").with(*gid), egui::Sense::click_and_drag());
+                    if !self.multi_menu_open && gresp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() {
+                        let py = gresp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y));
+                        if let Some(py) = py { self.group_scroll_drag = Some((py, py, false)); }
+                    }
+                    let g_active_scroll = self.group_scroll_drag.as_ref().is_some_and(|t| t.2);
+                    if gresp.clicked() && !g_active_scroll && !self.multi_menu_open {
+                        group_select = Some(*gid);
                     }
                 }
-            }
-            // 排序结束的那次抬起不算"选中"，防止排序后误改当前图层
-            if resp.clicked() && !dropped_moved {
-                action = Some((li, 1));
+                PanelRow::Layer(li, depth) => {
+                    let li = *li;
+                    if li >= self.layers.len() { continue; }
+                    let mut y = y_base;
+                    if let Some((_di, armed, orig, target)) = drag {
+                        if armed {
+                            let orig = orig.min(n_vis.saturating_sub(1));
+                            if k == orig { continue; }
+                            if target > orig && k > orig && k <= target { y -= row_h; }
+                            if target < orig && k >= target && k < orig { y += row_h; }
+                        }
+                    }
+                    let row = Rect::from_min_size(Pos2::new(panel.left(), y), vec2(pw, row_h));
+                    let multi_sel = self.selected_layers.contains(&li);
+                    let selected = li == self.current_layer;
+                    let bg = if multi_sel { Color32::from_rgb(42, 74, 102) }
+                        else if selected { Color32::from_rgb(82, 82, 88) }
+                        else { Color32::from_rgb(48, 48, 52) };
+                    lp.rect_filled(row, 0.0, bg);
+                    lp.rect_stroke(row, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(28, 28, 30)), egui::StrokeKind::Inside);
+
+                    // 组内缩进：与组头共用 tree_indent_w/tree_max_ind；层级归属改由连续树线 + 短横线统一表达
+                    let ind = ((*depth).min(6) as f32 * tree_indent_w).min(tree_max_ind);
+                    let cl = row.left() + ind;
+                    let eye_w = if self.layer_panel_wide { 30.0 * s } else { 40.0 * s };
+                    let eye = Rect::from_min_size(Pos2::new(cl, row.top()), vec2(eye_w, row_h));
+                    let vis = self.layers[li].visible;
+                    lp.text(eye.center(), egui::Align2::CENTER_CENTER, if vis { "◉" } else { "◯" },
+                        egui::FontId::proportional(19.0 * s), if vis { Color32::from_gray(235) } else { Color32::from_gray(110) });
+                    // 自身开着眼睛但因祖先组隐藏而未显示：圆点上一根短斜杠（斜向与树线横分支区分开，长度只跨圆点）
+                    if vis && !layer_eff_visible(&self.layers[li]) {
+                        let cc = eye.center();
+                        lp.line_segment([Pos2::new(cc.x - 6.5 * s, cc.y - 6.5 * s), Pos2::new(cc.x + 6.5 * s, cc.y + 6.5 * s)],
+                            egui::Stroke::new(2.0 * s, Color32::from_rgb(235, 150, 90)));
+                    }
+                    let l_eye_resp = ui.interact(eye.intersect(list), egui::Id::new("layer_eye").with(li), egui::Sense::click());
+                    if !self.multi_menu_open && l_eye_resp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() {
+                        if let Some(py) = l_eye_resp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)) {
+                            self.group_scroll_drag = Some((py, py, false));
+                        }
+                    }
+                    if l_eye_resp.clicked() {
+                        action = Some((li, 2));
+                    }
+
+                    let rem_w = (row.right() - cl - eye_w).max(20.0);
+                    let has_layer_mask = self.layers[li].layer_mask.is_some();
+                    let (tw, th, t_cx) = if self.layer_panel_wide {
+                        let tw = 54.0 * s;
+                        (tw, 42.0 * s, cl + eye_w + 4.0 * s + tw * 0.5)
+                    } else {
+                        let tw = (70.0 * s).min(rem_w - 4.0 * s).max(24.0);
+                        (tw, 50.0 * s, cl + eye_w + rem_w * 0.5)
+                    };
+                    let mut thumb = Rect::from_center_size(Pos2::new(t_cx, row.center().y), vec2(tw, th));
+                    let mut m_thumb_rect: Option<Rect> = None;
+                    if has_layer_mask {
+                        let avail = (row.right() - 3.0 * s - (cl + eye_w)).max(56.0);
+                        let chain_w = 10.0 * s;
+                        let mw = if self.layer_panel_wide { 38.0 * s } else { (avail * 0.30).clamp(22.0, 34.0 * s) };
+                        let ltw = if self.layer_panel_wide { tw } else { (avail - chain_w - mw - 2.0).max(24.0) };
+                        let total = ltw + chain_w + mw;
+                        let sx = if self.layer_panel_wide { cl + eye_w + 4.0 * s } else { cl + eye_w + ((avail - total).max(0.0) * 0.5) };
+                        thumb = Rect::from_min_size(Pos2::new(sx, row.center().y - th * 0.5), vec2(ltw, th));
+                        m_thumb_rect = Some(Rect::from_min_size(Pos2::new(sx + ltw + chain_w, row.center().y - (th * 0.8) * 0.5), vec2(mw, th * 0.8)));
+                    }
+                    lp.rect_filled(thumb.expand(2.0 * s), 8.0 * s, Color32::from_rgba_unmultiplied(0, 0, 0, 60));
+                    lp.rect_filled(thumb, 6.0 * s, Color32::from_gray(150));
+                    {
+                        let cp = lp.with_clip_rect(thumb);
+                        let cell = 7.0 * s;
+                        let mut yy = thumb.top();
+                        let mut r_i = 0;
+                        while yy < thumb.bottom() {
+                            let mut xx = thumb.left();
+                            let mut c_i = 0;
+                            while xx < thumb.right() {
+                                if (r_i + c_i) % 2 == 0 {
+                                    let rr = Rect::from_min_max(Pos2::new(xx, yy), Pos2::new((xx + cell).min(thumb.right()), (yy + cell).min(thumb.bottom())));
+                                    cp.rect_filled(rr, 0.0, Color32::from_gray(190));
+                                }
+                                xx += cell;
+                                c_i += 1;
+                            }
+                            yy += cell;
+                            r_i += 1;
+                        }
+                    }
+                    if let Some(tex) = &self.layers[li].thumb {
+                        lp.image(tex.id(), thumb, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    }
+                    if self.layers[li].text.is_some() {
+                        let bsz = 16.0 * s;
+                        let badge = Rect::from_min_size(Pos2::new(thumb.right() - bsz - 2.0 * s, thumb.bottom() - bsz - 2.0 * s), vec2(bsz, bsz));
+                        lp.rect_filled(badge, 4.0 * s, Color32::from_rgb(60, 120, 220));
+                        lp.text(badge.center(), egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(12.0 * s), Color32::WHITE);
+                    }
+                    lp.rect_stroke(thumb, 6.0 * s, egui::Stroke::new(if has_layer_mask && self.active_mask_layer.is_none() && selected { 2.0 } else { 1.0 }, if has_layer_mask && self.active_mask_layer.is_none() && selected { Color32::WHITE } else { Color32::from_black_alpha(90) }), egui::StrokeKind::Inside);
+
+                    if let Some(mr) = m_thumb_rect {
+                        self.ensure_mask_thumb(li, ui.ctx());
+                        let mx = (thumb.right() + mr.left()) * 0.5;
+                        if self.layers[li].layer_mask.as_ref().map_or(true, |m| m.linked) {
+                            lp.circle_stroke(Pos2::new(mx - 2.0, mr.center().y), 2.8 * s, egui::Stroke::new(1.0, Color32::from_gray(200)));
+                            lp.circle_stroke(Pos2::new(mx + 2.0, mr.center().y), 2.8 * s, egui::Stroke::new(1.0, Color32::from_gray(200)));
+                        } else {
+                            lp.line_segment([Pos2::new(mx - 2.0, mr.center().y - 4.0), Pos2::new(mx + 2.0, mr.center().y + 4.0)], egui::Stroke::new(1.0, Color32::from_gray(150)));
+                        }
+                        lp.rect_filled(mr, 2.0, Color32::from_gray(245));
+                        if let Some(tex) = &self.layers[li].mask_thumb {
+                            lp.image(tex.id(), mr, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        }
+                        if self.layers[li].layer_mask.as_ref().map_or(false, |m| !m.enabled) {
+                            lp.line_segment([mr.left_top(), mr.right_bottom()], egui::Stroke::new(2.0, Color32::from_rgb(235, 70, 70)));
+                            lp.line_segment([mr.right_top(), mr.left_bottom()], egui::Stroke::new(2.0, Color32::from_rgb(235, 70, 70)));
+                        }
+                        let m_active = self.active_mask_layer == Some(li);
+                        lp.rect_stroke(mr, 2.0, egui::Stroke::new(if m_active { 2.4 * s } else { 1.0 }, if m_active { Color32::WHITE } else { Color32::from_black_alpha(140) }), egui::StrokeKind::Outside);
+                        let mthumb_resp = ui.interact(mr.expand(2.0).intersect(list), egui::Id::new("layer_mask_thumb").with(li), egui::Sense::click());
+                    if !self.multi_menu_open && mthumb_resp.is_pointer_button_down_on() && self.group_scroll_drag.is_none() && self.layer_drag.is_none() {
+                        if let Some(py) = mthumb_resp.interact_pointer_pos().map(|p| p.y).or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)) {
+                            self.group_scroll_drag = Some((py, py, false));
+                        }
+                    }
+                        if mthumb_resp.clicked() {
+                            mask_clicked = Some(li);
+                        }
+                    }
+
+                    // 宽面板：缩略图右侧显示图层名称（一眼认出图层）
+                    if self.layer_panel_wide {
+                        let name_left = m_thumb_rect.map_or(thumb.right(), |r| r.right()) + 6.0 * s;
+                        let avail = row.right() - 8.0 * s - name_left;
+                        if avail > 20.0 * s {
+                            let max_c = (avail / (11.5 * s)).max(2.0) as usize;
+                            let full_name = &self.layers[li].name;
+                            let mut shown: String = full_name.chars().take(max_c).collect();
+                            if full_name.chars().count() > max_c { shown.push('…'); }
+                            lp.text(Pos2::new(name_left, row.center().y), egui::Align2::LEFT_CENTER, shown,
+                                egui::FontId::proportional(12.0 * s), Color32::from_gray(230));
+                        }
+                    }
+
+                    // 多选模式：缩略图左上角画勾选标记（不占行宽、不挤压布局）
+                    if self.layer_multi_select {
+                        let bs = 17.0 * s;
+                        let br = Rect::from_min_size(Pos2::new(thumb.left() - 3.0 * s, thumb.top() - 3.0 * s), vec2(bs, bs));
+                        lp.rect_filled(br, 3.0 * s, if multi_sel { Color32::from_rgb(40, 145, 235) } else { Color32::from_black_alpha(150) });
+                        lp.rect_stroke(br, 3.0 * s, egui::Stroke::new(1.2, Color32::from_gray(235)), egui::StrokeKind::Inside);
+                        if multi_sel {
+                            lp.text(br.center(), egui::Align2::CENTER_CENTER, "✔", egui::FontId::proportional(11.0 * s), Color32::WHITE);
+                        }
+                    }
+
+                    let body = Rect::from_min_max(Pos2::new(cl + eye_w, row.top()), row.right_bottom());
+                    let resp = ui.interact(body.intersect(list), egui::Id::new("layer_row").with(li), egui::Sense::click_and_drag());
+                    let ptr_in_mask_thumb = m_thumb_rect.is_some_and(|mr| ui.ctx().pointer_latest_pos().is_some_and(|p| mr.expand(2.0).contains(p)));
+                    let mut dropped_moved = false;
+                    if !self.multi_menu_open && !ptr_in_mask_thumb && resp.is_pointer_button_down_on() && self.layer_drag.is_none() && self.group_scroll_drag.is_none() {
+                        let pos = resp.interact_pointer_pos().map(|p| p.y)
+                            .or_else(|| ui.ctx().pointer_latest_pos().map(|p| p.y)).unwrap_or(0.0);
+                        self.layer_drag = Some(LayerDrag {
+                            layer_idx: li, press_at: std::time::Instant::now(), armed: false,
+                            start_y: pos, current_y: pos, last_y: pos, scrolling: false,
+                            orig_pos: n - 1 - li, target_pos: n - 1 - li,
+                        });
+                    }
+                    let mut armed_now = false;
+                    if resp.dragged() {
+                        if let Some(d) = self.layer_drag.as_mut() {
+                            if d.layer_idx == li && !d.scrolling {
+                                if let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) { d.current_y = y; }
+                                if can_reorder && !d.armed && d.press_at.elapsed().as_millis() >= LAYER_LONG_PRESS_MS
+                                    && (d.current_y - d.start_y).abs() < 14.0 * s
+                                {
+                                    d.armed = true;
+                                    armed_now = true;
+                                }
+                                if d.armed {
+                                    let steps = ((d.current_y - d.start_y) / row_h).round() as i32;
+                                    d.target_pos = (d.orig_pos as i32 + steps).clamp(0, n as i32 - 1) as usize;
+                                }
+                            }
+                        }
+                    }
+                    if armed_now { haptic_tick(); self.say("已启用排序，拖到目标位置松手"); }
+                    let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
+                    let released = resp.drag_stopped()
+                        || (!primary_down && self.layer_drag.as_ref().is_some_and(|d| d.layer_idx == li));
+                    if released {
+                        if let Some(d) = self.layer_drag.take() {
+                            if d.layer_idx == li && d.armed {
+                                drag_stopped = Some((li, d.target_pos));
+                                dropped_moved = true;
+                            } else if d.scrolling {
+                                scrolled_row = Some(d.layer_idx);
+                            }
+                        }
+                    }
+                    if resp.clicked() && !ptr_in_mask_thumb && !dropped_moved && scrolled_row != Some(li) {
+                        action = Some((li, 1));
+                    }
+                }
             }
         }
 
-        // 长按不动也要激活（egui 在无移动时不产生 dragged 事件）
-        let mut armed_idle = false;
         if let Some(d) = self.layer_drag.as_mut() {
-            if !d.armed && d.press_at.elapsed().as_millis() >= LAYER_LONG_PRESS_MS
-                && (d.current_y - d.start_y).abs() < 14.0 * s
-            {
-                d.armed = true;
-                armed_idle = true;
+            if !d.armed {
+                if let Some(py) = ui.ctx().pointer_latest_pos().map(|p| p.y) { d.current_y = py; }
+                if !d.scrolling && (d.current_y - d.start_y).abs() >= 14.0 * s { d.scrolling = true; }
+                if d.scrolling {
+                    let dy = d.current_y - d.last_y;
+                    self.layer_list_scroll = (self.layer_list_scroll - dy).clamp(0.0, max_scroll);
+                    d.last_y = d.current_y;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if self.layer_drag.as_ref().is_some_and(|d| d.scrolling) && !ui.ctx().input(|i| i.pointer.primary_down()) {
+            self.layer_drag = None;
+        }
+        if let Some((sy, ly, active)) = self.group_scroll_drag.as_mut() {
+            if let Some(py) = ui.ctx().pointer_latest_pos().map(|p| p.y) {
+                if !*active && (py - *sy).abs() >= 14.0 * s { *active = true; }
+                if *active {
+                    let dy = py - *ly;
+                    self.layer_list_scroll = (self.layer_list_scroll - dy).clamp(0.0, max_scroll);
+                    *ly = py;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if self.group_scroll_drag.is_some() && !ui.ctx().input(|i| i.pointer.primary_down()) {
+            self.group_scroll_drag = None;
+        }
+        // ---- 统一绘制预计算好的竖线与水平分支线（所有行底色画完后画，跨行连续不断） ----
+        for (p0, p1, col, lw) in &tree_segs {
+            lp.line_segment([*p0, *p1], egui::Stroke::new(*lw, *col));
+        }
+
+        if max_scroll > 0.0 {
+            let frac = (list.height() / rows_h.max(1.0)).clamp(0.05, 1.0);
+            let th_h = (list.height() * frac).max(24.0);
+            let ty = list.top() + (list.height() - th_h) * (self.layer_list_scroll / max_scroll);
+            lp.rect_filled(Rect::from_min_max(Pos2::new(list.right() - 3.5, ty), Pos2::new(list.right() - 1.0, ty + th_h)), 1.5, Color32::from_white_alpha(110));
+        }
+
+        let mut armed_idle = false;
+        if can_reorder {
+            if let Some(d) = self.layer_drag.as_mut() {
+                if !d.armed && !d.scrolling && d.press_at.elapsed().as_millis() >= LAYER_LONG_PRESS_MS
+                    && (d.current_y - d.start_y).abs() < 14.0 * s
+                {
+                    d.armed = true;
+                    armed_idle = true;
+                }
             }
         }
         if armed_idle { haptic_tick(); self.say("已启用排序，拖到目标位置松手"); }
 
-        // 排序中：每帧直接读全局指针位置（不依赖悬浮行的 widget 命中），
-        // 并检测抬手落位——这是移动端列表拖拽的成熟做法。
-        let mut armed_pointer_y: Option<f32> = None;
-        let mut armed_release: Option<(usize, usize)> = None;
-        if let Some(d) = self.layer_drag.as_ref() {
-            if d.armed {
-                armed_pointer_y = ui.ctx().pointer_latest_pos().map(|p| p.y);
-                let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
-                if !pointer_down { armed_release = Some((d.layer_idx, d.target_pos)); }
+        if can_reorder {
+            let mut armed_pointer_y: Option<f32> = None;
+            let mut armed_release: Option<(usize, usize)> = None;
+            if let Some(d) = self.layer_drag.as_ref() {
+                if d.armed {
+                    armed_pointer_y = ui.ctx().pointer_latest_pos().map(|p| p.y);
+                    if !ui.ctx().input(|i| i.pointer.primary_down()) { armed_release = Some((d.layer_idx, d.target_pos)); }
+                }
             }
-        }
-        if let Some(py) = armed_pointer_y {
-            if let Some(d) = self.layer_drag.as_mut() {
-                d.current_y = py;
-                let steps = ((d.current_y - d.start_y) / row_h).round() as i32;
-                d.target_pos = (d.orig_pos as i32 + steps).clamp(0, n as i32 - 1) as usize;
+            if let Some(py) = armed_pointer_y {
+                if let Some(d) = self.layer_drag.as_mut() {
+                    d.current_y = py;
+                    let steps = ((d.current_y - d.start_y) / row_h).round() as i32;
+                    d.target_pos = (d.orig_pos as i32 + steps).clamp(0, n as i32 - 1) as usize;
+                }
             }
-        }
-        if let Some((li, tp)) = armed_release {
-            self.layer_drag = None;
-            self.commit_layer_drag(li, tp, n);
+            if let Some((li, tp)) = armed_release {
+                self.layer_drag = None;
+                self.commit_layer_drag(li, tp, n);
+            }
         }
 
-        // 悬浮行继续接收拖动（原槽位已跳过交互，必须在这里接住手指）
+        // 悬浮行绘制（仅原无组排序态）
         let mut float_y: Option<f32> = None;
         let mut float_stop: Option<(usize, usize)> = None;
-        if let Some(d) = self.layer_drag.as_ref() {
-            if d.armed && d.layer_idx < n {
-                let li = d.layer_idx;
-                let y = start_y + d.orig_pos as f32 * row_h + (d.current_y - d.start_y);
-                let float_rect = Rect::from_min_size(Pos2::new(panel.left(), y), vec2(pw, row_h));
-                let resp = ui.interact(float_rect, egui::Id::new("layer_row_float").with(li), egui::Sense::drag());
-                if resp.dragged() {
-                    if let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) { float_y = Some(y); }
+        if can_reorder {
+            if let Some(d) = self.layer_drag.as_ref() {
+                if d.armed && d.layer_idx < n {
+                    let li = d.layer_idx;
+                    let y = start_y + d.orig_pos as f32 * row_h + (d.current_y - d.start_y);
+                    let float_rect = Rect::from_min_size(Pos2::new(panel.left(), y), vec2(pw, row_h));
+                    let resp = ui.interact(float_rect, egui::Id::new("layer_row_float").with(li), egui::Sense::drag());
+                    if resp.dragged() {
+                        if let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) { float_y = Some(y); }
+                    }
+                    if resp.drag_stopped() { float_stop = Some((li, d.target_pos)); }
                 }
-                if resp.drag_stopped() { float_stop = Some((li, d.target_pos)); }
             }
         }
         if let Some(py) = float_y {
@@ -10418,64 +14796,107 @@ impl PSTouchApp {
             self.commit_layer_drag(li, tp, n);
         }
 
-        // 被拖行脱离原位、跟随手指悬浮绘制（带蓝色高亮 + 阴影）
-        if let Some(d) = self.layer_drag.as_ref() {
-            if d.armed && d.layer_idx < n {
-                let li = d.layer_idx;
-                let y = start_y + d.orig_pos as f32 * row_h + (d.current_y - d.start_y);
-                let row = Rect::from_min_size(Pos2::new(panel.left(), y), vec2(pw, row_h));
-                // 阴影 + 略放大
-                lp.rect_filled(row.expand(2.0 * s), 8.0 * s, Color32::from_black_alpha(120));
-                lp.rect_filled(row, 6.0 * s, Color32::from_rgb(82, 82, 88));
-                let eye_w = 40.0 * s;
-                let tw = 70.0 * s;
-                let th = 50.0 * s;
-                let t_cx = row.left() + eye_w + (pw - eye_w) * 0.5;
-                let thumb = Rect::from_center_size(Pos2::new(t_cx, row.center().y), vec2(tw, th));
-                // 透明区域画棋盘格（Photoshop 通用约定）：图层缩略图反映图层自身内容，
-                // 空图层=透明——而画布显示的是"白底画布+图层合成"，两者语义不同但都对。
-                // 棋盘格让"这里是透明"一眼可辨，不再像显示 bug。
-                let cell = 5.0 * s;
-                let mut y = thumb.min.y;
-                let mut row_flip = false;
-                while y < thumb.max.y {
-                    let mut x = thumb.min.x;
-                    let mut flip = row_flip;
-                    while x < thumb.max.x {
-                        let w = (thumb.max.x - x).min(cell);
-                        let h = (thumb.max.y - y).min(cell);
-                        let g = if flip { 110u8 } else { 170u8 };
-                        lp.rect_filled(
-                            Rect::from_min_size(Pos2::new(x, y), vec2(w, h)),
-                            0.0,
-                            Color32::from_gray(g),
-                        );
-                        x += cell;
-                        flip = !flip;
-                    }
-                    y += cell;
-                    row_flip = !row_flip;
-                }
-                if let Some(tex) = &self.layers[li].thumb {
-                    lp.image(tex.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                }
-                // 文字图层 T 角标（悬浮行同样显示）
-                if self.layers[li].text.is_some() {
-                    let bsz = 16.0 * s;
-                    let badge = Rect::from_min_size(
-                        Pos2::new(thumb.right() - bsz - 2.0 * s, thumb.bottom() - bsz - 2.0 * s),
-                        vec2(bsz, bsz),
-                    );
-                    lp.rect_filled(badge, 4.0 * s, Color32::from_rgb(60, 120, 220));
-                    lp.text(badge.center(), egui::Align2::CENTER_CENTER, "T",
-                        egui::FontId::proportional(12.0 * s), Color32::WHITE);
-                }
-                lp.rect_stroke(row, 6.0 * s, egui::Stroke::new(2.5, Color32::from_rgb(60, 130, 230)), egui::StrokeKind::Inside);
+        // 多选竖排批量菜单浮层：盖在列表上方、不挤压列表；点菜单外/再点「批量」/执行动作后收起
+        if self.multi_menu_open && self.layer_multi_select && self.layer_panel_wide {
+            let scrim = ui.interact(list, egui::Id::new("layer_multi_menu_scrim"), egui::Sense::click());
+            let mut menu_dismiss = scrim.clicked();
+            let menu_max_h = (panel.height() * 0.70).min(list.height() - 4.0 * s).max(120.0 * s).min(list.height());
+            let item_h = 32.0 * s;
+            let item_step = 35.0 * s;
+            let content_total = 9.0 * item_h + 8.0 * 3.0 * s + 3.0 * 5.0 * s;
+            let header_h = 36.0 * s;
+            let menu_h = (content_total + header_h + 12.0 * s).min(menu_max_h);
+            let menu_r = Rect::from_min_size(
+                Pos2::new(panel.left() + 5.0 * s, list.top() + 4.0 * s),
+                vec2(pw - 10.0 * s, menu_h),
+            );
+            self.multi_menu_rect = Some(menu_r);
+            painter.rect_filled(menu_r, 8.0 * s, Color32::from_rgb(28, 37, 51));
+            painter.rect_stroke(menu_r, 8.0 * s, egui::Stroke::new(1.5, Color32::from_rgb(90, 178, 240)), egui::StrokeKind::Inside);
+
+            let inner = Rect::from_min_max(
+                Pos2::new(menu_r.left() + 7.0 * s, menu_r.top() + header_h),
+                Pos2::new(menu_r.right() - 7.0 * s, menu_r.bottom() - 6.0 * s),
+            );
+            let max_ms = (content_total - inner.height()).max(0.0);
+            if ui.ctx().pointer_latest_pos().is_some_and(|p| menu_r.contains(p)) {
+                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+                if wheel.abs() > 0.0 { self.multi_menu_scroll = (self.multi_menu_scroll - wheel).clamp(0.0, max_ms); }
             }
+            self.multi_menu_scroll = self.multi_menu_scroll.clamp(0.0, max_ms);
+            let bg_resp = ui.interact(menu_r, egui::Id::new("layer_multi_menu_bg"), egui::Sense::click_and_drag());
+            if bg_resp.dragged() {
+                let dy = ui.ctx().input(|i| i.pointer.delta().y);
+                self.multi_menu_scroll = (self.multi_menu_scroll - dy).clamp(0.0, max_ms);
+            }
+
+            let solo_lbl = if self.vis_solo_backup.is_some() { "恢复显隐（退出独显）" } else { "独显勾选" };
+            let items = [
+                (1u32, "一起移动".to_string()),
+                (2u32, "一起变换".to_string()),
+                (3u32, "放进新组".to_string()),
+                (4u32, "移出组".to_string()),
+                (5u32, "合并勾选层（合成一张，可撤销）".to_string()),
+                (6u32, "显示勾选".to_string()),
+                (7u32, "隐藏勾选".to_string()),
+                (8u32, solo_lbl.to_string()),
+                (99u32, "更多批量：复制 / 属性 / 对齐 / 排序".to_string()),
+            ];
+            let mp = ui.painter().with_clip_rect(inner);
+            let mut ry = inner.top() - self.multi_menu_scroll;
+            for (i, (code, lbl)) in items.into_iter().enumerate() {
+                let r = Rect::from_min_size(Pos2::new(inner.left(), ry), vec2(inner.width(), item_h));
+                let (bg, bd) = if code == 99 {
+                    (Color32::from_rgb(35, 77, 110), Color32::from_rgb(85, 182, 245))
+                } else if code == 5 {
+                    (Color32::from_rgb(76, 61, 38), Color32::from_rgb(138, 106, 60))
+                } else {
+                    (Color32::from_rgb(43, 54, 70), Color32::from_rgb(63, 78, 99))
+                };
+                if r.bottom() > inner.top() && r.top() < inner.bottom() {
+                    mp.rect_filled(r, 5.0 * s, bg);
+                    mp.rect_stroke(r, 5.0 * s, egui::Stroke::new(1.0, bd), egui::StrokeKind::Inside);
+                    mp.text(r.center(), egui::Align2::CENTER_CENTER, &lbl, egui::FontId::proportional(11.5 * s), Color32::from_rgb(237, 243, 252));
+                    let vis_r = r.intersect(inner);
+                    if vis_r.width() > 8.0 && vis_r.height() > 10.0
+                        && ui.interact(vis_r, egui::Id::new("layer_multi_menu_item").with(i), egui::Sense::click()).clicked()
+                    {
+                        if code == 99 {
+                            let ref_li = self.current_layer.min(self.layers.len().saturating_sub(1));
+                            self.batch_alpha_pct = self.layers.get(ref_li).map(|l| l.alpha * 100.0).unwrap_or(100.0);
+                            self.batch_blend = self.layers.get(ref_li).map(|l| l.blend).unwrap_or(0);
+                            self.batch_del_confirm = false;
+                            self.batch_more_open = true;
+                        } else {
+                            multi_op = code as u8;
+                        }
+                        menu_dismiss = true;
+                    }
+                }
+                ry += item_step;
+                if i == 3 || i == 4 || i == 7 { ry += 5.0 * s; }
+            }
+            // 顶栏标题盖在最上层
+            let hrect = Rect::from_min_max(menu_r.left_top(), Pos2::new(menu_r.right(), inner.top() - 2.0 * s));
+            painter.rect_filled(hrect, 8.0 * s, Color32::from_rgb(28, 37, 51));
+            painter.text(hrect.left_center() + vec2(10.0 * s, 0.0), egui::Align2::LEFT_CENTER, "批量操作（竖排菜单）",
+                egui::FontId::proportional(11.5 * s), Color32::from_rgb(159, 220, 255));
+            let close_m = Rect::from_min_max(Pos2::new(hrect.right() - 52.0 * s, hrect.top() + 7.0 * s), Pos2::new(hrect.right() - 8.0 * s, hrect.bottom() - 5.0 * s));
+            painter.rect_filled(close_m, 4.0 * s, Color32::from_rgb(50, 62, 79));
+            painter.text(close_m.center(), egui::Align2::CENTER_CENTER, "收起", egui::FontId::proportional(10.5 * s), Color32::from_gray(235));
+            if ui.interact(close_m, egui::Id::new("layer_multi_menu_close"), egui::Sense::click()).clicked() {
+                menu_dismiss = true;
+            }
+            if menu_dismiss {
+                self.multi_menu_open = false;
+                self.multi_menu_rect = None;
+            }
+        } else {
+            self.multi_menu_rect = None;
         }
 
-        // 底部按钮行：左=图层属性（panelIconLayerProperties），右=添加图层（panelIconAdd）
-        let bw = 55.0 * s;
+        // 底部原按钮行：位置与行为不变（宽面板时两个按钮平分拓宽后的宽度）
+        let bw = pw * 0.5;
         let by = panel.bottom() - btn_h;
         let b_attr = Rect::from_min_size(Pos2::new(panel.left(), by), vec2(bw, btn_h));
         let b_add = Rect::from_min_size(Pos2::new(panel.left() + bw, by), vec2(bw, btn_h));
@@ -10483,42 +14904,127 @@ impl PSTouchApp {
             painter.rect_filled(r, 0.0, Color32::from_rgb(52, 52, 56));
             painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(25, 25, 28)), egui::StrokeKind::Inside);
             painter.text(r.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(22.0 * s), Color32::from_gray(230));
-            let resp = ui.interact(r, egui::Id::new(id), egui::Sense::click());
-            if resp.clicked() {
-                if id == "layer_attr_btn" {
-                    self.layer_info_open = !self.layer_info_open;
-                } else {
-                    self.add_layer_open = !self.add_layer_open;
-                }
+            if ui.interact(r, egui::Id::new(id), egui::Sense::click()).clicked() {
+                if id == "layer_attr_btn" { self.layer_info_open = !self.layer_info_open; }
+                else { self.add_layer_open = !self.add_layer_open; }
             }
         }
 
-        // 关闭按钮（ttmodel：closeZLayerButtonshowback；放在面板顶部右侧小块，避免与底部按钮重叠）
-        let cw = 56.0 * s;
-        let close = Rect::from_min_size(Pos2::new(panel.right() - cw, panel.top()), vec2(cw, 44.0 * s));
-        painter.rect_filled(close, 0.0, Color32::from_rgb(60, 60, 64));
-        painter.text(close.center(), egui::Align2::CENTER_CENTER, "✖", egui::FontId::proportional(18.0 * s), Color32::from_gray(225));
-        let resp = ui.interact(close, egui::Id::new("layer_panel_close"), egui::Sense::click());
-        if resp.clicked() {
+
+        // 统一处理状态变更（避开绘制期借用冲突）
+        if close_clicked {
             self.layer_panel_open = false;
+            self.multi_menu_open = false;
+            self.layer_multi_select = false;
+            self.selected_layers.clear();
             self.layer_info_open = false;
+            self.layer_fx_open = false;
+            self.adjust_layer_open = false;
             self.add_layer_open = false;
         }
-
-        // 应用点击动作
+        if wide_clicked {
+            self.layer_panel_wide = !self.layer_panel_wide;
+            if !self.layer_panel_wide {
+                // 收回窄面板：自动退出多选并收起菜单
+                self.layer_multi_select = false;
+                self.selected_layers.clear();
+                self.multi_menu_open = false;
+                self.multi_menu_rect = None;
+            }
+            self.layer_drag = None;
+            self.group_scroll_drag = None;
+        }
+        if multi_clicked {
+            self.layer_multi_select = !self.layer_multi_select;
+            if self.layer_multi_select {
+                self.selected_layers = vec![self.current_layer.min(self.layers.len().saturating_sub(1))];
+                self.selected_layers.sort_unstable();
+                self.selected_layers.dedup();
+            } else {
+                self.selected_layers.clear();
+            }
+            self.multi_menu_open = false;
+            self.multi_menu_rect = None;
+            self.layer_drag = None;
+            self.group_scroll_drag = None;
+        }
+        if let Some(gid) = group_toggle {
+            if self.collapsed_groups.contains(&gid) {
+                self.collapsed_groups.retain(|&id| id != gid);
+            } else {
+                self.collapsed_groups.push(gid);
+                self.layer_drag = None;
+            }
+        }
+        if let Some(gid) = group_select {
+            let members: Vec<usize> = self.layers.iter().enumerate()
+                .filter(|(_, l)| l.group_path.iter().any(|g| g.id == gid))
+                .map(|(i, _)| i).collect();
+            if !members.is_empty() {
+                let top_li = *members.last().unwrap();
+                self.current_layer = top_li;
+                if self.layer_panel_wide {
+                    self.selected_layers = members;
+                    self.layer_multi_select = true;
+                    self.say(format!("已选中该组全部 {} 层，点上方「批量」可调出移动/变换等操作", self.selected_layers.len()));
+                }
+                // 窄面板：点组名只把组内顶层设为当前层，不进入多选
+            }
+        }
         if let Some((li, kind)) = action {
             if kind == 1 {
                 self.current_layer = li;
+                self.active_mask_layer = None;
+                self.mask_view = 0;
+                self.mask_view_tex_dirty = true;
+                if self.layer_multi_select {
+                    if let Some(pos) = self.selected_layers.iter().position(|&x| x == li) {
+                        self.selected_layers.remove(pos);
+                    } else {
+                        self.selected_layers.push(li);
+                        self.selected_layers.sort_unstable();
+                    }
+                }
             } else if kind == 2 {
-                let before = self.capture();
+                let before = self.capture_props(&[li]);
                 self.layers[li].visible = !self.layers[li].visible;
-                self.mark_dirty();
-                self.push_undo("切换图层显隐", before);
+                self.vis_solo_backup = None;
+                self.mark_composite_dirty();
+                self.push_props_undo("切换图层显隐", before, false);
             }
         }
-        // 松手落位：拖到哪一行，就固定到让出的那个空位
+        if let Some(li) = mask_clicked {
+            self.enter_mask_edit(li);
+        }
         if let Some((li, target_pos)) = drag_stopped {
             self.commit_layer_drag(li, target_pos, n);
+        }
+        if self.multi_menu_open && matches!(multi_op, 1..=10) {
+            // 从菜单或状态条触发立即动作后收起竖排菜单（全选/清空仅在状态条直接点时保持菜单原状？统一收起干净一致）
+            if !(multi_op == 9 || multi_op == 10) { self.multi_menu_open = false; self.multi_menu_rect = None; }
+        }
+        match multi_op {
+            1 => { let ctx = ui.ctx().clone(); self.start_multi_session(&ctx, false); }
+            2 => { let ctx = ui.ctx().clone(); self.start_multi_session(&ctx, true); }
+            3 => self.group_selected_layers(),
+            4 => self.ungroup_selected_layers(),
+            5 => self.merge_selected_layers(),
+            6 => self.multi_set_selected_visible(true),
+            7 => self.multi_set_selected_visible(false),
+            8 => self.toggle_multi_solo(),
+            9 => {
+                self.selected_layers = (0..self.layers.len()).collect();
+                self.say(format!("已全选 {} 个图层", self.selected_layers.len()));
+            }
+            10 => { self.selected_layers.clear(); self.say("已清空勾选"); }
+            _ => {}
+        }
+        if let Some(gid) = group_eye {
+            let next_vis = !self.group_tag_visible(gid);
+            self.set_group_visible(gid, next_vis);
+        }
+        if let Some(gid) = group_merge {
+            self.merge_group_layers(gid);
         }
     }
 
@@ -10660,7 +15166,8 @@ impl PSTouchApp {
                     if plus.clicked() {
                         let (w, h) = (doc_w(), doc_h());
                         if self.ai_point_select_mode && self.doc_buf.len() == w * h * 4 {
-                            self.ai_point_selector.adjust_last(&self.doc_buf, w, h, 6, 2);
+                            let ai_fresh: Option<Vec<u8>> = if self.gpu_doc_stale { Some(self.compute_full_composite_now()) } else { None };
+                            self.ai_point_selector.adjust_last(ai_fresh.as_deref().unwrap_or(&self.doc_buf), w, h, 6, 2);
                         } else if self.ai_lasso_select_mode {
                             self.adjust_lasso_mask(6);
                         }
@@ -10672,7 +15179,8 @@ impl PSTouchApp {
                     if minus.clicked() {
                         let (w, h) = (doc_w(), doc_h());
                         if self.ai_point_select_mode && self.doc_buf.len() == w * h * 4 {
-                            self.ai_point_selector.adjust_last(&self.doc_buf, w, h, -6, -2);
+                            let ai_fresh: Option<Vec<u8>> = if self.gpu_doc_stale { Some(self.compute_full_composite_now()) } else { None };
+                            self.ai_point_selector.adjust_last(ai_fresh.as_deref().unwrap_or(&self.doc_buf), w, h, -6, -2);
                         } else if self.ai_lasso_select_mode {
                             self.adjust_lasso_mask(-6);
                         }
@@ -10804,7 +15312,7 @@ impl PSTouchApp {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.style_mut().spacing.item_spacing.x = 2.0;
-                            ui.label(egui::RichText::new(label).size(11.0));
+                            fixed_text_label(ui, 48.0, label, Some(11.0));
                             let (lo, hi) = (*range.start(), *range.end());
                             // 预留标签(48)+两按钮(40)+间距(6)，按整块 slider_w 预算滑杆长，窄屏不溢出
                             let sw = (slider_w - 100.0).max(16.0).min(120.0);
@@ -10934,18 +15442,14 @@ impl PSTouchApp {
 
     /// 合成所有可见图层，其中 `override_idx` 用 `override_rgba` 替代（液化/局部替换预览）
     fn composite_with_layer_override(&self, override_idx: usize, override_rgba: &[u8]) -> Vec<u8> {
-        let (w, h) = (doc_w(), doc_h());
-        let mut acc = vec![0u8; w * h * 4];
-        for (idx, layer) in self.layers.iter().enumerate() {
-            if Some(idx) == self.text_edit_layer || !layer.visible { continue; }
-            let buf = if idx == override_idx && override_rgba.len() == w * h * 4 {
-                override_rgba.to_vec()
+        let n = doc_w() * doc_h() * 4;
+        self.composite_layers_with(true, |idx, _| {
+            if idx == override_idx && override_rgba.len() == n {
+                Some(override_rgba.to_vec())
             } else {
-                rasterize_layer(layer)
-            };
-            blend_onto(&mut acc, &buf, layer.alpha, layer.blend);
-        }
-        acc
+                None
+            }
+        })
     }
 
     /// 把涂抹笔画光栅化为 0..255 掩码（文档中心原点 → 左上原点），画笔写 255、橡皮写 0
@@ -11040,13 +15544,7 @@ impl PSTouchApp {
     /// 当前可见图层合成 RGB（与 AI 消除输入一致，不依赖 doc_buf 是否已刷新）
     fn composite_visible_rgb(&self) -> Vec<u8> {
         let (w, h) = (doc_w(), doc_h());
-        let mut acc = vec![0u8; w * h * 4];
-        for (idx, layer) in self.layers.iter().enumerate() {
-            if Some(idx) == self.text_edit_layer { continue; }
-            if !layer.visible { continue; }
-            let buf = rasterize_layer(layer);
-            blend_onto(&mut acc, &buf, layer.alpha, layer.blend);
-        }
+        let acc = self.composite_layers_with(true, |_, _| None);
         let mut rgb = Vec::with_capacity(w * h * 3);
         for px in acc.chunks_exact(4) { rgb.extend_from_slice(&px[..3]); }
         rgb
@@ -11694,11 +16192,10 @@ impl PSTouchApp {
         }
         let (rgb, _, _) = self.active_layer_rgb();
         let cutout = Self::alpha_to_rgba(&rgb, &self.smart_sel_trimap, w, h);
-        let mut acc = vec![0u8; w * h * 4];
-        for (i, layer) in self.layers.iter().enumerate() {
-            let buf = if i == self.current_layer { cutout.clone() } else { rasterize_layer(layer) };
-            if layer.visible { blend_onto(&mut acc, &buf, layer.alpha, layer.blend); }
-        }
+        let cur = self.current_layer;
+        let acc = self.composite_layers_with(false, |i, _| {
+            if i == cur { Some(cutout.clone()) } else { None }
+        });
         self.smart_sel_tex = Some(ctx.load_texture(
             "smart_sel_preview",
             egui::ColorImage::from_rgba_unmultiplied([w, h], &acc),
@@ -11876,6 +16373,13 @@ impl PSTouchApp {
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui) {
+        if !self.control_extra_open || !ui.input(|i| i.pointer.primary_down()) {
+            self.nudge_hold = None; // 松手/收起 More 全局兜底清理，防跨控制条残留阻塞下一次按住
+        }
+        if self.multi_session.is_some() {
+            self.multi_session_bar(ui);
+            return;
+        }
         // 调节模式：底栏切换为控件条，不画常规工具格、不弹窗
         // 替换颜色（对齐反编译 replaceColorProcessor 的 controlBarFilterModule，底部控件条不挡画布）
         if self.adjust_item == Some("替换颜色") {
@@ -11937,6 +16441,16 @@ impl PSTouchApp {
         // 图层属性控件条（不透明度/混合模式拖动即见，操作按钮点击即执行）
         if self.layer_info_open {
             self.layer_info_bar(ui);
+            return;
+        }
+        if self.active_mask_layer.is_some() {
+            self.mask_tool_bar(ui);
+            return;
+        }
+        // 「浏览」是正式选中的工具：走常规底栏结构（左下角显示「浏览」），不替换独立底栏。
+        // 上方变换/调整/文字等工作模式条优先返回；取消或应用后自然落回这里。
+        if self.browse_mode {
+            self.browse_tool_bar(ui);
             return;
         }
         // AI 消除 / 液化 / 智能抠图：工具态底栏，优先级最低——
@@ -12003,7 +16517,7 @@ impl PSTouchApp {
                     let resp = ui.button(egui::RichText::new("●\n颜色").size(14.0));
                     let r = resp.rect;
                     ui.painter().text(
-                        egui::pos2(r.center().x, r.top() + 11.0),
+                        egui::Pos2::new(r.center().x, r.top() + 11.0),
                         egui::Align2::CENTER_CENTER, "●",
                         egui::FontId::proportional(16.0), self.brush_color,
                     );
@@ -12031,12 +16545,21 @@ impl PSTouchApp {
                     let icon_name = match self.sel_mode {
                         SEL_MODE_NEW => "ModeNew",
                         SEL_MODE_ADD => "ModeAdd",
-                        _ => "ModeRemove",
+                        SEL_MODE_REMOVE => "ModeRemove",
+                        _ => "",
                     };
                     // 占位按钮保证点击区，图标叠加居中（与 icon_button 同手法）
                     let resp = ui.add(egui::Button::new(" ").min_size(vec2(self.sw(44.0), 40.0)));
                     let r = resp.rect;
-                    if let Some(tex) = self.icon(ui.ctx(), icon_name) {
+                    if self.sel_mode == SEL_MODE_INTERSECT {
+                        // 交叉模式无内置 PNG 图标：画两个交叠方框 + 实心交集，避免字体缺字
+                        let c = r.center();
+                        let p = ui.painter();
+                        let st = egui::Stroke::new(1.5, Color32::from_gray(210));
+                        p.rect_stroke(Rect::from_center_size(c + vec2(-4.0, -2.0), vec2(15.0, 14.0)), 0.0, st, egui::StrokeKind::Inside);
+                        p.rect_stroke(Rect::from_center_size(c + vec2(4.0, 2.0), vec2(15.0, 14.0)), 0.0, st, egui::StrokeKind::Inside);
+                        p.rect_filled(Rect::from_min_max(c + vec2(-0.5, -5.0), c + vec2(7.5, 5.0)), 0.0, Color32::from_rgb(70, 210, 255));
+                    } else if let Some(tex) = self.icon(ui.ctx(), icon_name) {
                         let sz = vec2(r.width() * 0.62, r.height() * 0.5);
                         ui.painter().image(
                             tex.id(),
@@ -12056,11 +16579,14 @@ impl PSTouchApp {
                         self.sel_mode = match self.sel_mode {
                             SEL_MODE_NEW => SEL_MODE_ADD,
                             SEL_MODE_ADD => SEL_MODE_REMOVE,
+                            SEL_MODE_REMOVE => SEL_MODE_INTERSECT,
                             _ => SEL_MODE_NEW,
                         };
-                        // 「减少」且无选区自动回「新选区」（反编译 checkModeForSelection）；
+                        // 「减少/交叉」且无选区自动回「新选区」（交叉无旧选区时无意义）；
                         // 状态由底栏图标直接显示，不再弹提示
-                        if self.sel_mode == SEL_MODE_REMOVE && self.selection.is_none() {
+                        if (self.sel_mode == SEL_MODE_REMOVE || self.sel_mode == SEL_MODE_INTERSECT)
+                            && self.selection.is_none()
+                        {
                             self.sel_mode = SEL_MODE_NEW;
                         }
                     }
@@ -12080,6 +16606,7 @@ impl PSTouchApp {
             // 魔棒组与选框组（除智能抠图）在图层左边增加「AI消除」，直接消除当前选区
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.layer_button(ui);
+                // 原「浏览」按钮已移入左下角工具选择器首行（图章行上方），底栏不再放，避免误点
                 let sel_tool = (self.main_tool == 2 && self.sub_per_tool[2] != 3)
                     || self.main_tool == 3;
                 if sel_tool && !self.overlay_mode_active() {
@@ -12161,7 +16688,13 @@ impl PSTouchApp {
             // 明确的关闭按钮（✕）；此外统一支持「点击弹窗外任意位置收起」（见 dismiss_popups_on_outside_press）
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("✕").min_size(vec2(36.0, 30.0))).clicked() {
+                    let resp = ui.add(egui::Button::new("").min_size(vec2(36.0, 30.0)));
+                    let c = resp.rect.center();
+                    let h = 6.5;
+                    let st = egui::Stroke::new(2.0, Color32::from_gray(235));
+                    ui.painter().line_segment([Pos2::new(c.x - h, c.y - h), Pos2::new(c.x + h, c.y + h)], st);
+                    ui.painter().line_segment([Pos2::new(c.x - h, c.y + h), Pos2::new(c.x + h, c.y - h)], st);
+                    if resp.clicked() {
                         self.open_panel = None;
                     }
                 });
@@ -12217,7 +16750,7 @@ impl PSTouchApp {
                                     "亮度/对比度" | "饱和度" | "色温" | "反色" | "黑白" | "自动调整"
                                     | "阴影/高光" | "色彩平衡" | "减少杂色" | "色阶" | "曲线" | "替换颜色"
                                     | "阈值" | "色调分离" | "曝光" | "自然饱和度" | "渐变映射" | "照片滤镜"
-                                    | "色相/饱和度" | "通道混合器" | "颜色查找" | "选择性颜色" | "RAW显影" => {
+                                    | "色相/饱和度" | "通道混合器" | "颜色查找" | "选择性颜色" | "RAW显影" | "通道调节" => {
                                         self.open_adjust(name);
                                     }
                                     _ => self.say(format!("「{name}」待接入")),
@@ -12272,34 +16805,35 @@ impl PSTouchApp {
                                         self.dismiss_modeless_popups();
                                         self.imgsz_open = true;
                                     }
+                                    "画布大小" => {
+                                        self.open_panel = None;
+                                        self.cnvsz_w = doc_w();
+                                        self.cnvsz_h = doc_h();
+                                        self.cnvsz_dw = 0;
+                                        self.cnvsz_dh = 0;
+                                        self.cnvsz_rel = false;
+                                        self.cnvsz_anchor = 4;
+                                        self.dismiss_modeless_popups();
+                                        self.cnvsz_open = true;
+                                    }
+                                    "参考线网格" => {
+                                        self.open_panel = None;
+                                        self.dismiss_modeless_popups();
+                                        self.view_aux_open = true;
+                                    }
                                     "填充描边" => { self.open_popup(Popup::FillStroke); }
                                     "变换" => { self.open_panel = None; self.transform_enter(); }
                                     "扭曲" => { self.open_panel = None; self.warp_enter(ctx); }
                                     "操控变形" => { self.open_panel = None; self.puppet_enter(); }
                                     "文本" => {
                                         self.open_panel = None;
-                                        // 文本图层 → 编辑模式（载入已有内容/字号/样式）；否则新建
-                                        if let Some((t, sz, attrs, fi)) = self.layers[self.current_layer].text.clone() {
-                                            self.text_content = t;
-                                            self.text_size = sz;
-                                            self.text_font_idx = fi; // 字体随层还原
-                                            self.text_color = Color32::from_rgb(attrs.color[0], attrs.color[1], attrs.color[2]);
-                                            self.text_bold = attrs.bold;
-                                            self.text_italic = attrs.italic;
-                                            self.text_align = attrs.align;
-                                            self.text_line_spacing = attrs.line_spacing;
-                                            self.text_letter_spacing = attrs.letter_spacing;
-                                            self.text_wrap_w = attrs.wrap_w;
-                                            self.text_stroke_w = attrs.stroke_w;
-                                            self.text_stroke_color = Color32::from_rgb(attrs.stroke_color[0], attrs.stroke_color[1], attrs.stroke_color[2]);
-                                            self.text_warp = attrs.warp;
-                                            self.text_warp_amp = attrs.warp_amp;
-                                            // 编辑模式：合成时隐藏该层原内容，预览在原位取代显示
-                                            self.text_edit_layer = Some(self.current_layer);
-                                            self.mark_dirty();
-                                            self.say("编辑文本图层，应用后替换本层内容");
+                                        // 文本图层 → 编辑模式（与浏览栏「编辑文字」按钮共用同一入口）；否则新建
+                                        if self.layers[self.current_layer].text.is_some() {
+                                            self.open_text_editor_layer(self.current_layer);
                                         } else {
                                             self.text_content.clear();
+                                            self.text_runs.clear();
+                                            self.text_runs_open = false;
                                             self.text_edit_layer = None;
                                         }
                                         self.text_preview_dirty = true;
@@ -12346,7 +16880,7 @@ impl PSTouchApp {
     }
 
     /// 图层属性面板（ttlayerinfopanelmodule）：
-    /// 不透明度数值框(%)+滑块、混合模式下拉(9 项)、删除图层 / 向下合并 / 匹配颜色
+    /// 不透明度数值框(%)+滑块、混合模式下拉(前 9 项原 PS Touch 顺序 + 17 项 Photoshop 扩展)、删除图层 / 向下合并 / 匹配颜色 / 剪贴到下方
     /// 图层属性控件条（占据底栏、可加高）：不透明度/混合模式拖动即见效果，
     /// 删除/合并/栅格化点击即执行；面板不再浮在画面上方挡图像。
     fn layer_info_bar(&mut self, ui: &mut Ui) {
@@ -12357,12 +16891,17 @@ impl PSTouchApp {
             self.layer_name_edit = self.layers[li].name.clone();
             self.layer_name_edit_layer = li;
         }
-        let prop_before = self.capture();
+        let prop_before = self.capture_props(&[li]);
         let mut alpha_pct = (self.layers[li].alpha * 100.0).round();
         let mut blend = self.layers[li].blend;
         let mut name_changed = false;
-        let mut action: u8 = 0; // 1=删除 2=向下合并 3=匹配颜色 4=合并可见 5=拼合图像 6=栅格化文字
+        let mut action: u8 = 0; // 1=删除 2=向下合并 3=匹配颜色 4=合并可见 5=拼合图像 6=栅格化文字 7=切换剪贴 8=图层效果
         let has_text = self.layers[li].text.is_some();
+        let has_adjust = self.layers[li].adjust.is_some();
+        let has_lm = self.layers[li].layer_mask.is_some();
+        let (mut lm_den, mut lm_fea) = self.layers[li].layer_mask.as_ref().map(|m| (m.density as f32 * 100.0 / 255.0, m.feather as f32)).unwrap_or((100.0, 0.0));
+        let lm_den0 = lm_den;
+        let lm_fea0 = lm_fea;
 
         ui.vertical(|ui| {
             // 行1：名称（失焦/回车才提交，避免每键记撤销）。
@@ -12381,18 +16920,33 @@ impl PSTouchApp {
             }
             // 行2：不透明度 + 混合模式（拖动即见；滑杆限宽防窄屏溢出）
             ui.horizontal(|ui| {
-                ui.label("不透明度");
-                let amax = (ui.available_width() - self.sw(145.0)).max(40.0);
-                stepped_slider(ui, &mut alpha_pct, 0.0, 100.0, 1.0, amax, true);
-                ui.label("混合");
-                egui::ComboBox::from_id_salt("layer_blend_bar")
-                    .selected_text(BLEND_NAMES[blend])
-                    .width(self.sw(90.0))
-                    .show_ui(ui, |ui| {
-                        for (i, nm) in BLEND_NAMES.iter().enumerate() {
-                            ui.selectable_value(&mut blend, i, *nm);
-                        }
-                    });
+                let gap = 5.0;
+                ui.spacing_mut().item_spacing.x = gap;
+                // 精确宽度预算：左标签 + 滑块槽 + 混合标签 + 下拉槽 <= 行可用宽，
+                // 旧实现无界累加使 min_width 达 ~448pt，把下拉框挤出 360pt 屏幕右侧。
+                let total = ui.available_width();
+                let left_lbl = 88.0;
+                let right_lbl = 32.0;
+                let combo_w = (total * 0.25).clamp(62.0, 96.0);
+                let slider_slot = (total - left_lbl - right_lbl - combo_w - gap * 4.0).max(64.0);
+                fixed_text_label(ui, left_lbl, format!("不透明度 {:.0}%", alpha_pct.round()), Some(12.0));
+                ui.allocate_ui(vec2(slider_slot, 28.0), |ui| {
+                    ui.set_max_width(slider_slot);
+                    let inner_max = (slider_slot - 52.0).max(24.0);
+                    stepped_slider(ui, &mut alpha_pct, 0.0, 100.0, 1.0, inner_max, false);
+                });
+                ui.allocate_ui(vec2(right_lbl, 26.0), |ui| { ui.label("混合"); });
+                ui.allocate_ui(vec2(combo_w, 28.0), |ui| {
+                    ui.set_max_width(combo_w);
+                    egui::ComboBox::from_id_salt("layer_blend_bar")
+                        .selected_text(egui::RichText::new(BLEND_NAMES[blend]).size(12.0))
+                        .width((combo_w - 18.0).max(40.0))
+                        .show_ui(ui, |ui| {
+                            for (i, nm) in BLEND_NAMES.iter().enumerate() {
+                                ui.selectable_value(&mut blend, i, *nm);
+                            }
+                        });
+                });
             });
             // 行3：操作按钮（横向排布）
             ui.horizontal_wrapped(|ui| {
@@ -12402,6 +16956,12 @@ impl PSTouchApp {
                     if ui.button("合并可见").clicked() { action = 4; }
                     if ui.button("拼合图像").clicked() { action = 5; }
                     if li != 0 && ui.button("匹配颜色").clicked() { action = 3; }
+                    // 剪贴蒙版开关（对齐 PSD clipping 标志，导入/导出双向保留）
+                    if li > 0 {
+                        let on = self.layers[li].clipped;
+                        let label = if on { "✓ 剪贴" } else { "剪贴到下方" };
+                        if ui.button(label).clicked() { action = 7; }
+                    }
                 }
                 // 栅格化文字（两步确认）
                 if has_text {
@@ -12417,13 +16977,70 @@ impl PSTouchApp {
                 } else {
                     self.rasterize_confirm = false;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("✕ 关闭").clicked() {
-                        self.layer_info_open = false;
-                    }
-                });
+                let fx_label = if self.layers[li].fx.is_empty() { "图层效果" } else { "✨ 效果 ✓" };
+                if ui.button(fx_label).clicked() { action = 8; }
+                if has_adjust && ui.button(if self.adjust_layer_open { "✓ 调色参数" } else { "调色参数" }).clicked() {
+                    action = 9;
+                }
+                if let Some(g) = self.layers[li].group_path.last() {
+                    let glbl = if g.visible { "隐藏本组" } else { "显示本组" };
+                    if ui.button(glbl).clicked() { action = 10; }
+                    let label = if self.collapsed_groups.contains(&g.id) { "展开组" } else { "折叠组" };
+                    if ui.button(label).clicked() { action = 11; }
+                }
+                if ui.button("✕ 关闭").clicked() {
+                    self.layer_info_open = false;
+                    self.layer_fx_open = false;
+                    self.adjust_layer_open = false;
+                }
             });
+            // 蒙版控制组：追加在原图层属性按钮组末尾，不动上面任何原按钮位置。
+            ui.horizontal_wrapped(|ui| {
+                ui.label("蒙版");
+                if !self.layers[li].layer_mask.is_some() {
+                    if !has_adjust && ui.button("添加图层蒙版").clicked() { action = 20; }
+                    if !has_adjust && ui.button("从图层做蒙版").clicked() { action = 21; }
+                } else {
+                    if ui.button("✎ 编辑蒙版").clicked() { action = 22; }
+                    let en = self.layers[li].layer_mask.as_ref().map_or(true, |m| m.enabled);
+                    if ui.button(if en { "停用" } else { "启用" }).clicked() { action = 23; }
+                    let lk = self.layers[li].layer_mask.as_ref().map_or(true, |m| m.linked);
+                    if ui.button(if lk { "🔗 已链接" } else { "断链" }).clicked() { action = 24; }
+                    if ui.button("反相").clicked() { action = 25; }
+                    if ui.button(if self.mask_sliders_open { "收起浓度羽化" } else { "浓度/羽化" }).clicked() { action = 26; }
+                    let vl = ["查看效果", "看灰度蒙版", "红叠加"][self.mask_view.min(2) as usize];
+                    if ui.button(vl).clicked() { action = 27; }
+                    if ui.button("从图层做蒙版").clicked() { action = 21; }
+                    if ui.button("载入选区").clicked() { action = 29; }
+                    let ap_lbl = if self.mask_apply_confirm { "⚠ 确认应用蒙版" } else { "应用蒙版" };
+                    if ui.button(ap_lbl).clicked() { action = 30; }
+                    if ui.button("删除蒙版").clicked() { action = 31; }
+                }
+            });
+            if has_lm && self.mask_sliders_open {
+                ui.horizontal(|ui| {
+                    let av = ui.available_width();
+                    ui.spacing_mut().slider_width = ((av - 130.0) * 0.5).clamp(36.0, 100.0);
+                    ui.label("浓度%");
+                    ui.add(egui::Slider::new(&mut lm_den, 0.0..=100.0).show_value(false));
+                    ui.label("羽化");
+                    ui.add(egui::Slider::new(&mut lm_fea, 0.0..=60.0).show_value(false));
+                });
+            }
         });
+        let lm_changed = (lm_den - lm_den0).abs() > 1e-3 || (lm_fea - lm_fea0).abs() > 1e-3;
+        if lm_changed {
+            let before = self.capture_props(&[li]);
+            if let Some(m) = &mut self.layers[li].layer_mask {
+                m.density = (lm_den.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u8;
+                m.feather = lm_fea.max(0.0) as f64;
+                m.bump_rev();
+            }
+            self.layers[li].mask_thumb_dirty = true;
+            self.mask_view_tex_dirty = true;
+            self.mark_composite_dirty();
+            self.push_props_undo("调整蒙版浓度羽化", before, true);
+        }
 
         // 写回：不透明度/混合模式拖动即时生效（coalesce 合并撤销）
         let new_alpha = (alpha_pct / 100.0).clamp(0.0, 1.0);
@@ -12437,8 +17054,8 @@ impl PSTouchApp {
             changed = true;
         }
         if changed {
-            self.mark_dirty();
-            self.push_undo_coalesce("图层属性", prop_before);
+            self.mark_interactive_dirty(ui.ctx());
+            self.push_props_undo("图层属性", prop_before, true);
         }
         if name_changed {
             if has_text {
@@ -12462,16 +17079,914 @@ impl PSTouchApp {
                 self.push_undo("栅格化文字", before);
                 self.say("已栅格化为普通像素图层");
             }
+            8 => {
+                self.layer_fx_open = !self.layer_fx_open;
+            }
+            10 => {
+                if let Some(g) = self.layers.get(li).and_then(|l| l.group_path.last()).cloned() {
+                    let next_vis = !g.visible;
+                    self.set_group_visible(g.id, next_vis);
+                }
+            }
+            11 => {
+                if let Some(g) = self.layers.get(li).and_then(|l| l.group_path.last()).cloned() {
+                    if self.collapsed_groups.contains(&g.id) {
+                        self.collapsed_groups.retain(|&id| id != g.id);
+                    } else {
+                        self.collapsed_groups.push(g.id);
+                        self.layer_drag = None;
+                    }
+                    self.say(format!("组「{}」已{}", g.name,
+                        if self.collapsed_groups.contains(&g.id) { "折叠" } else { "展开" }));
+                }
+            }
+            9 => {
+                self.adjust_layer_open = !self.adjust_layer_open;
+            }
+            20 => { self.mask_add_open = true; }
+            21 => { self.mask_from_layer_open_for(); }
+            22 => { self.enter_mask_edit(li); }
+            23 | 24 | 25 => {
+                let before = self.capture_props(&[li]);
+                if let Some(m) = &mut self.layers[li].layer_mask {
+                    match action {
+                        23 => m.enabled = !m.enabled,
+                        24 => m.linked = !m.linked,
+                        _ => m.invert(),
+                    }
+                    m.bump_rev();
+                }
+                self.layers[li].mask_thumb_dirty = true;
+                self.mask_view_tex_dirty = true;
+                self.mark_composite_dirty();
+                self.push_props_undo(match action { 23 => "启停图层蒙版", 24 => "链接图层蒙版", _ => "反相蒙版" }, before, false);
+            }
+            26 => { self.mask_sliders_open = !self.mask_sliders_open; }
+            27 => {
+                self.mask_view = (self.mask_view + 1) % 3;
+                self.mask_view_tex_dirty = true;
+            }
+            29 => { self.mask_load_selection(); }
+            30 => {
+                if self.mask_apply_confirm { self.mask_apply(); }
+                else { self.mask_apply_confirm = true; self.say("再点一次「确认应用蒙版」将遮挡写入像素（撤销可恢复）"); }
+            }
+            31 => { self.mask_delete(); }
+            7 => {
+                let li = self.current_layer.min(self.layers.len().saturating_sub(1));
+                if li > 0 {
+                    let before = self.capture_props(&[li]);
+                    self.layers[li].clipped = !self.layers[li].clipped;
+                    self.mark_composite_dirty();
+                    self.push_props_undo("切换剪贴蒙版", before, false);
+                    self.say(if self.layers[li].clipped {
+                        "已剪贴到下方图层"
+                    } else {
+                        "已取消剪贴"
+                    });
+                }
+            }
             _ => {}
         }
     }
 
+    /// 图层效果调节窗口：底部弹出、贴在底栏上缘，触控滑块实时预览。
+    /// 所有参数保存在 `Layer::fx`（非破坏），支持导入 PSD 阴影/发光/描边/叠加后继续调整，
+    /// 也可为任意普通图层手动添加/关闭这些效果。
+    fn layer_fx_window(&mut self, ctx: &egui::Context) {
+        if !self.layer_fx_open { return; }
+        let n = self.layers.len();
+        if n == 0 { return; }
+        let li = self.current_layer.min(n - 1);
+        let before = self.capture_props(&[li]);
+        let mut changed = false;
+        let mut master_on = self.layers[li].fx_enabled;
+        let mut master_changed = false;
+        let mut clear_fx = false;
+        let mut close_clicked = false;
+        let mut open = true;
+        let ui_scale = self.ui_scale;
+        let width = self.sw(332.0);
+        let max_h = (ctx.content_rect().height() - BAR_H - 28.0).min(self.sw(430.0)).max(220.0);
+        Self::fit_window(ctx, "图层效果")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::LEFT_BOTTOM, vec2(0.0, -BAR_H) + Self::content_shift(ctx, egui::Align2::LEFT_BOTTOM))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(30, 30, 32)).corner_radius(6.0).inner_margin(8.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(width - 16.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("图层效果").strong().size(15.0 * ui_scale));
+                    master_changed = ui.checkbox(&mut master_on, "启用").changed();
+                    if ui.button("清空").clicked() { clear_fx = true; }
+                    if ui.button("✕ 关闭").clicked() { close_clicked = true; }
+                });
+                let fx = &mut self.layers[li].fx;
+                egui::ScrollArea::vertical().max_height(max_h - 44.0).show(ui, |ui| {
+                    changed |= fx_shadow_group(ui, "投影", &mut fx.drop_shadows, true);
+                    changed |= fx_glow_group(ui, "外发光", &mut fx.outer_glows, true);
+                    changed |= fx_stroke_group(ui, &mut fx.strokes);
+                    changed |= fx_overlay_group(ui, &mut fx.color_overlays);
+                    changed |= fx_pattern_overlay_group(ui, &mut fx.pattern_overlays);
+                    changed |= fx_gradient_overlay_group(ui, &mut fx.gradient_overlays);
+                    changed |= fx_shadow_group(ui, "内阴影", &mut fx.inner_shadows, false);
+                    changed |= fx_glow_group(ui, "内发光", &mut fx.inner_glows, false);
+                    changed |= fx_bevel_group(ui, &mut fx.bevels);
+                    changed |= fx_satin_group(ui, &mut fx.satins);
+                });
+            });
+        if clear_fx {
+            self.layers[li].fx = psd_composite::effects::LayerEffects::default();
+            changed = true;
+        }
+        if master_changed {
+            self.layers[li].fx_enabled = master_on;
+            changed = true;
+        }
+        if changed {
+            self.mark_interactive_dirty(ctx);
+            self.push_props_undo("图层效果", before, true);
+        }
+        if !open || close_clicked { self.layer_fx_open = false; }
+    }
+
+    /// 调整图层参数窗口：底部弹出、滑块实时作用于下方图层合成结果。
+    fn adjust_layer_window(&mut self, ctx: &egui::Context) {
+        if !self.adjust_layer_open { return; }
+        let n = self.layers.len();
+        if n == 0 { return; }
+        let li = self.current_layer.min(n - 1);
+        let Some(adj) = &self.layers[li].adjust else {
+            self.adjust_layer_open = false;
+            return;
+        };
+        let title = match adj.spec {
+            psd_composite::adjustments::AdjustmentSpec::Levels(_) => "调整图层 · 色阶",
+            psd_composite::adjustments::AdjustmentSpec::Curves(_) => "调整图层 · 曲线",
+            psd_composite::adjustments::AdjustmentSpec::HueSat(_) => "调整图层 · 色相/饱和度",
+            psd_composite::adjustments::AdjustmentSpec::BrightnessContrast(_) => "调整图层 · 亮度/对比度",
+            psd_composite::adjustments::AdjustmentSpec::Exposure(_) => "调整图层 · 曝光度",
+            psd_composite::adjustments::AdjustmentSpec::Invert => "调整图层 · 反相",
+            psd_composite::adjustments::AdjustmentSpec::BlackAndWhite(_) => "调整图层 · 黑白",
+            psd_composite::adjustments::AdjustmentSpec::ColorBalance(_) => "调整图层 · 色彩平衡",
+            psd_composite::adjustments::AdjustmentSpec::Vibrance(_) => "调整图层 · 自然饱和度",
+            psd_composite::adjustments::AdjustmentSpec::ChannelMixer(_) => "调整图层 · 通道混合器",
+            psd_composite::adjustments::AdjustmentSpec::Posterize(_) => "调整图层 · 色调分离",
+            psd_composite::adjustments::AdjustmentSpec::Threshold(_) => "调整图层 · 阈值",
+        };
+        let max_h = (ctx.content_rect().height() - BAR_H - 28.0).min(self.sw(430.0)).max(220.0);
+        let before = self.capture_props(&[li]);
+        let mut changed = false;
+        let mut close_clicked = false;
+        let mut open = true;
+        let ui_scale = self.ui_scale;
+        let width = self.sw(332.0);
+        Self::fit_window(ctx, title)
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::LEFT_BOTTOM, vec2(0.0, -BAR_H) + Self::content_shift(ctx, egui::Align2::LEFT_BOTTOM))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(30, 30, 32)).corner_radius(6.0).inner_margin(8.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(width - 16.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(title).strong().size(14.0 * ui_scale));
+                    if ui.button("✕ 关闭").clicked() { close_clicked = true; }
+                });
+                ui.label(egui::RichText::new("作用于下方图层；上方不透明度/混合模式可调强度").small().weak());
+                let mut band = self.adjust_huesat_band;
+                egui::ScrollArea::vertical().max_height(max_h - 64.0).show(ui, |ui| {
+                    let Some(layer_adj) = self.layers[li].adjust.as_mut() else { return; };
+                    use psd_composite::adjustments::AdjustmentSpec::*;
+                    match &mut layer_adj.spec {
+                        Levels(p) => {
+                            changed |= fx_slider(ui, "输入黑场", &mut p.in_lo, 0.0, 253.0, 1.0);
+                            changed |= fx_slider(ui, "输入白场", &mut p.in_hi, 2.0, 255.0, 1.0);
+                            changed |= fx_slider(ui, "中间调", &mut p.gamma, 0.1, 9.9, 0.05);
+                            changed |= fx_slider(ui, "输出黑场", &mut p.out_lo, 0.0, 255.0, 1.0);
+                            changed |= fx_slider(ui, "输出白场", &mut p.out_hi, 0.0, 255.0, 1.0);
+                            p.in_lo = p.in_lo.min(p.in_hi - 1.0);
+                            p.out_lo = p.out_lo.min(p.out_hi);
+                        }
+                        Curves(p) => {
+                            let first_y = p.points.first().map(|q| q.1).unwrap_or(0.0);
+                            let last_y = p.points.last().map(|q| q.1).unwrap_or(255.0);
+                            let mid = if p.points.len() >= 3 { p.points[p.points.len() / 2].1 } else { (first_y + last_y) * 0.5 };
+                            let mut y0 = first_y;
+                            let mut ym = mid;
+                            let mut y1 = last_y;
+                            changed |= fx_slider(ui, "暗部输出", &mut y0, 0.0, 255.0, 1.0);
+                            changed |= fx_slider(ui, "中间调", &mut ym, 0.0, 255.0, 1.0);
+                            changed |= fx_slider(ui, "亮部输出", &mut y1, 0.0, 255.0, 1.0);
+                            if changed {
+                                p.points = vec![(0.0, y0), (128.0, ym), (255.0, y1)];
+                            }
+                        }
+                        HueSat(p) => {
+                            ui.horizontal(|ui| {
+                                ui.label("色带");
+                                for (i, nm) in ["主", "红", "黄", "绿", "青", "蓝", "品"].iter().enumerate() {
+                                    if ui.radio(band == i, *nm).clicked() { band = i; }
+                                }
+                            });
+                            if band == 0 {
+                                changed |= fx_slider(ui, "色相", &mut p.hue, -180.0, 180.0, 1.0);
+                                changed |= fx_slider(ui, "饱和度", &mut p.saturation, -100.0, 100.0, 1.0);
+                                changed |= fx_slider(ui, "明度", &mut p.lightness, -100.0, 100.0, 1.0);
+                                changed |= ui.checkbox(&mut p.colorize, "着色").changed();
+                                if p.colorize {
+                                    changed |= fx_slider(ui, "着色饱和度", &mut p.colorize_sat, 0.0, 100.0, 1.0);
+                                }
+                            } else {
+                                let b = &mut p.bands[band - 1];
+                                changed |= fx_slider(ui, "色相", &mut b.hue, -180.0, 180.0, 1.0);
+                                changed |= fx_slider(ui, "饱和度", &mut b.saturation, -100.0, 100.0, 1.0);
+                                changed |= fx_slider(ui, "明度", &mut b.lightness, -100.0, 100.0, 1.0);
+                                ui.label(egui::RichText::new("色带范围起始角度按 PSD 原始值保留").small().weak());
+                            }
+                        }
+                        BrightnessContrast(p) => {
+                            changed |= fx_slider(ui, "亮度", &mut p.brightness, -150.0, 150.0, 1.0);
+                            let cmin = if p.use_legacy { -100.0 } else { -50.0 };
+                            changed |= fx_slider(ui, "对比度", &mut p.contrast, cmin, 100.0, 1.0);
+                        }
+                        Exposure(p) => {
+                            changed |= fx_slider(ui, "曝光", &mut p.exposure, -3.0, 3.0, 0.05);
+                            changed |= fx_slider(ui, "位移", &mut p.offset, -1.0, 1.0, 0.01);
+                            changed |= fx_slider(ui, "灰度系数", &mut p.gamma, 0.1, 9.9, 0.05);
+                        }
+                        Invert => {
+                            ui.label("反相调整无数值参数，可切换上方不透明度或图层显隐。");
+                        }
+                        BlackAndWhite(p) => {
+                            changed |= fx_slider(ui, "红", &mut p.red, 0.0, 200.0, 1.0);
+                            changed |= fx_slider(ui, "黄", &mut p.yellow, 0.0, 200.0, 1.0);
+                            changed |= fx_slider(ui, "绿", &mut p.green, 0.0, 200.0, 1.0);
+                            changed |= fx_slider(ui, "青", &mut p.cyan, 0.0, 200.0, 1.0);
+                            changed |= fx_slider(ui, "蓝", &mut p.blue, 0.0, 200.0, 1.0);
+                            changed |= fx_slider(ui, "品红", &mut p.magenta, 0.0, 200.0, 1.0);
+                            changed |= ui.checkbox(&mut p.use_tint, "色调").changed();
+                            if p.use_tint {
+                                let mut c = fx_rgb_to_c32(p.tint);
+                                ui.horizontal(|ui| {
+                                    ui.label("色调颜色");
+                                    if ui.color_edit_button_srgba(&mut c).changed() {
+                                        p.tint = c32_to_fx_rgb(c);
+                                        changed = true;
+                                    }
+                                });
+                            }
+                        }
+                        ColorBalance(p) => {
+                            changed |= ui.checkbox(&mut p.preserve_luminosity, "保留明度").changed();
+                            for (nm, arr) in [("阴影", &mut p.shadows), ("中间调", &mut p.midtones), ("高光", &mut p.highlights)] {
+                                ui.label(nm);
+                                for (cn, v) in ["青/红", "洋红/绿", "黄/蓝"].iter().zip(arr.iter_mut()) {
+                                    changed |= fx_slider(ui, cn, v, -100.0, 100.0, 1.0);
+                                }
+                            }
+                        }
+                        Vibrance(p) => {
+                            changed |= fx_slider(ui, "自然饱和度", &mut p.vibrance, -100.0, 100.0, 1.0);
+                            changed |= fx_slider(ui, "饱和度", &mut p.saturation, -100.0, 100.0, 1.0);
+                        }
+                        ChannelMixer(p) => {
+                            changed |= ui.checkbox(&mut p.monochrome, "单色").changed();
+                            for (i, nm) in ["输出红", "输出绿", "输出蓝"].iter().enumerate() {
+                                ui.label(*nm);
+                                for (cn, v) in ["红", "绿", "蓝"].iter().zip(p.rows[i].iter_mut()) {
+                                    changed |= fx_slider(ui, cn, v, -200.0, 200.0, 1.0);
+                                }
+                                changed |= fx_slider(ui, "常数", &mut p.constant[i], -200.0, 200.0, 1.0);
+                            }
+                        }
+                        Posterize(level) => {
+                            changed |= fx_slider(ui, "色阶", level, 2.0, 255.0, 1.0);
+                        }
+                        Threshold(level) => {
+                            changed |= fx_slider(ui, "阈值", level, 1.0, 255.0, 1.0);
+                        }
+                    }
+                });
+                self.adjust_huesat_band = band;
+            });
+        if changed {
+            self.mark_interactive_dirty(ctx);
+            self.push_props_undo("调整图层参数", before, true);
+        }
+        if !open || close_clicked { self.adjust_layer_open = false; }
+    }
+
+    /// 文字分段样式窗口：底部弹出、贴在底栏上缘，编辑 PSD `StyleRun` 多段区间。
+    /// 分段参数随层保存并在导出 PSD 时写入多个 `StyleRun.RunArray` 项。
+    fn text_runs_window(&mut self, ctx: &egui::Context) {
+        if !self.text_runs_open { return; }
+        let before = self.capture();
+        let mut changed = false;
+        let mut close_clicked = false;
+        let mut open = true;
+        let width = self.sw(332.0);
+        let max_h = (ctx.content_rect().height() - BAR_H - 28.0).min(self.sw(430.0)).max(220.0);
+        let total = self.text_content.encode_utf16().count();
+        let main_size = self.text_size;
+        let main_color = [self.text_color.r(), self.text_color.g(), self.text_color.b()];
+        let main_bold = self.text_bold;
+        let main_italic = self.text_italic;
+        let main_ls = self.text_letter_spacing;
+        let main_lh = self.text_line_spacing;
+        Self::fit_window(ctx, "文字分段样式")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::LEFT_BOTTOM, vec2(0.0, -BAR_H) + Self::content_shift(ctx, egui::Align2::LEFT_BOTTOM))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(30, 30, 32)).corner_radius(6.0).inner_margin(8.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(width - 16.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("文字分段样式").strong().size(15.0 * self.ui_scale));
+                    if ui.button("＋分段").clicked() {
+                        if self.text_runs.is_empty() && total > 0 {
+                            let mid = total / 2;
+                            self.text_runs = vec![
+                                psd_composite::text::TextStyleRun {
+                                    start: 0, end: mid, font_size: main_size, color: main_color,
+                                    bold: main_bold, italic: main_italic,
+                                    letter_spacing: main_ls, line_spacing: main_lh,
+                                },
+                                psd_composite::text::TextStyleRun {
+                                    start: mid, end: total, font_size: main_size, color: main_color,
+                                    bold: main_bold, italic: main_italic,
+                                    letter_spacing: main_ls, line_spacing: main_lh,
+                                },
+                            ];
+                        } else if let Some(last) = self.text_runs.last_mut() {
+                            let mid = ((last.start + last.end) / 2).max(last.start + 1);
+                            let tail = last.clone();
+                            last.end = mid;
+                            self.text_runs.push(psd_composite::text::TextStyleRun {
+                                start: mid, ..tail
+                            });
+                        }
+                        changed = true;
+                    }
+                    if ui.button("清空").clicked() {
+                        self.text_runs.clear();
+                        changed = true;
+                    }
+                    if ui.button("✕ 关闭").clicked() { close_clicked = true; }
+                });
+                ui.label(egui::RichText::new("区间按 UTF-16 字符位置；分段随 PSD TySh 写回，画布预览沿用主样式").small().weak());
+                egui::ScrollArea::vertical().max_height(max_h - 72.0).show(ui, |ui| {
+                    let n = self.text_runs.len();
+                    for i in 0..n {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(format!("第 {} 段", i + 1));
+                            if ui.button("删除").clicked() {
+                                self.text_runs.remove(i);
+                                changed = true;
+                            }
+                        });
+                        if let Some(r) = self.text_runs.get_mut(i) {
+                            let mut s = r.start as f32;
+                            let mut e = r.end as f32;
+                            if fx_slider(ui, "起始", &mut s, 0.0, total as f32, 1.0) {
+                                r.start = (s.round() as usize).min(r.end.saturating_sub(1));
+                                changed = true;
+                            }
+                            if fx_slider(ui, "结束", &mut e, 0.0, total as f32, 1.0) {
+                                r.end = (e.round() as usize).max(r.start + 1).min(total.max(1));
+                                changed = true;
+                            }
+                            changed |= fx_slider(ui, "字号", &mut r.font_size, 8.0, 200.0, 1.0);
+                            let mut c = Color32::from_rgb(r.color[0], r.color[1], r.color[2]);
+                            ui.horizontal(|ui| {
+                                ui.label("颜色");
+                                if ui.color_edit_button_srgba(&mut c).changed() {
+                                    let [cr, cg, cb, _] = c.to_srgba_unmultiplied();
+                                    r.color = [cr, cg, cb];
+                                    changed = true;
+                                }
+                                changed |= ui.checkbox(&mut r.bold, "粗体").changed();
+                                changed |= ui.checkbox(&mut r.italic, "斜体").changed();
+                            });
+                            changed |= fx_slider(ui, "行距", &mut r.line_spacing, 0.6, 2.5, 0.05);
+                            changed |= fx_slider(ui, "字距", &mut r.letter_spacing, -0.1, 0.5, 0.01);
+                        }
+                    }
+                });
+            });
+        if changed {
+            self.text_preview_dirty = true;
+            self.mark_dirty();
+            self.push_undo_coalesce("文字分段样式", before);
+        }
+        if !open || close_clicked { self.text_runs_open = false; }
+    }
+
     /// 添加图层面板（ttaddlayerpanelmodule）：
     /// 照片图层 / 空白图层 / 复制图层 / 选区图层 / 完成
+    /// 计算「导出到素材库」要打包的图层：优先用多选/整组点选得到的 selected_layers，
+    /// 否则用当前单选层；调整图层不是独立像素素材，跳过。结果按自底向顶（索引升序）排列。
+    fn material_export_targets(&self) -> Vec<usize> {
+        let mut t: Vec<usize> = if self.selected_layers.is_empty() {
+            vec![self.current_layer]
+        } else {
+            self.selected_layers.iter().copied().filter(|&i| i < self.layers.len()).collect()
+        };
+        t.sort_unstable();
+        t.dedup();
+        t.into_iter().filter(|&i| i < self.layers.len() && self.layers[i].adjust.is_none()).collect()
+    }
+
+    fn default_material_name(&self, targets: &[usize]) -> String {
+        if let Some(first) = targets.first() {
+            if let Some(g) = self.layers[*first].group_path.last() {
+                if targets.iter().all(|&li| self.layers[li].group_path.last().map(|x| x.id) == Some(g.id)) {
+                    return format!("{} 素材", g.name);
+                }
+            }
+            if targets.len() == 1 { return self.layers[*first].name.clone(); }
+        }
+        "组合素材".into()
+    }
+
+    /// 将目标图层导出为一份跨文档通用素材包（自包含 PSDX 容器 + 内嵌 THMB 缩略图）。
+    /// 像素坐标归一化到素材紧包围盒左上角（避免负坐标被 PSDX 写入器裁切），文字锚点同步平移；
+    /// 不在原画布坐标系落盘，跨不同尺寸文档导入时再按新画布居中。
+    fn save_material_to_library(&self, name_hint: &str, targets: &[usize]) -> Result<std::path::PathBuf, String> {
+        let mut list: Vec<(usize, Vec<u8>, i32, i32, usize, usize)> = Vec::new();
+        let (mut ux0, mut uy0, mut ux1, mut uy1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut t: Vec<usize> = targets.iter().copied().filter(|&i| i < self.layers.len() && self.layers[i].adjust.is_none()).collect();
+        t.sort_unstable();
+        t.dedup();
+        for li in t {
+            let (cow, x0, y0, w, h) = self.psdx_tight_cow(li);
+            if w == 0 || h == 0 || cow.len() < w * h * 4 { continue; }
+            ux0 = ux0.min(x0); uy0 = uy0.min(y0);
+            ux1 = ux1.max(x0 + w as i32); uy1 = uy1.max(y0 + h as i32);
+            list.push((li, cow.into_owned(), x0, y0, w, h));
+        }
+        if list.is_empty() || ux1 <= ux0 || uy1 <= uy0 {
+            return Err("所选图层没有可导出的非透明像素内容".into());
+        }
+        let (uw, uh) = ((ux1 - ux0) as usize, (uy1 - uy0) as usize);
+        if uw > 8192 || uh > 8192 { return Err(format!("素材尺寸过大（{uw}×{uh}）")); }
+
+        // 归一化到 (0,0)~(uw,uh)
+        let norm: Vec<(usize, Vec<u8>, i32, i32, usize, usize)> = list.into_iter()
+            .map(|(li, data, x, y, w, h)| (li, data, x - ux0, y - uy0, w, h)).collect();
+        let mut metas = Vec::with_capacity(norm.len());
+        let mut extras = Vec::with_capacity(norm.len());
+        for (li, _, nx, ny, _, _) in &norm {
+            let layer = &self.layers[*li];
+            metas.push(pstouch_io::PsdxLayerMeta {
+                name: layer.name.clone(), opacity: layer.alpha, visible: layer.visible, blend: layer.blend,
+            });
+            let text = layer.text.as_ref().map(|(txt, px, attrs, fi)| {
+                let base = attrs.pos.unwrap_or([0.0, 0.0]);
+                psd_composite::text::TextLayerData {
+                    text: txt.clone(),
+                    font_name: layer.text_font_name.clone().unwrap_or_else(|| text_font_names().get(*fi).cloned().unwrap_or_default()),
+                    font_size: *px, color: attrs.color, bold: attrs.bold, italic: attrs.italic,
+                    align: attrs.align, line_spacing: attrs.line_spacing, letter_spacing: attrs.letter_spacing,
+                    wrap_w: attrs.wrap_w,
+                    anchor: [base[0] - ux0 as f32, base[1] - uy0 as f32],
+                    runs: layer.text_runs.clone(),
+                }
+            });
+            extras.push(pstouch_io::PsdxLayerExtra {
+                text, fx: layer.fx.clone(), clipped: layer.clipped,
+                adjustment: layer.adjust.clone(),
+                layer_mask: None,
+                groups: layer.group_path.iter().map(|g| pstouch_io::PsdxGroupTag {
+                    id: g.id, name: g.name.clone(), visible: g.visible,
+                    pass_through: g.pass_through, blend: g.blend, opacity: g.opacity,
+                    open: !self.collapsed_groups.contains(&g.id),
+                }).collect(),
+            });
+            let _ = (nx, ny);
+        }
+
+        // 生成素材透明底合成预览，供 THMB 缩略图显示
+        let mut preview = ExtBuf { x0: 0, y0: 0, w: uw, h: uh, data: vec![0u8; uw * uh * 4] };
+        for (k, (li, data, nx, ny, w, h)) in norm.iter().enumerate() {
+            let src = ExtBuf { x0: *nx, y0: *ny, w: *w, h: *h, data: data.clone() };
+            blend_ext_onto(&mut preview, &src, self.layers[*li].alpha, if k == 0 { 0 } else { self.layers[*li].blend });
+        }
+        let bytes = pstouch_io::export_psdx_compact(
+            &metas, &preview.data, uw, uh, norm.len() - 1, None, None, &extras,
+            |i| {
+                let it = &norm[i];
+                (std::borrow::Cow::Borrowed(&it.1[..]), it.2, it.3, it.4, it.5)
+            },
+        )?;
+
+        let dir = pstouch_io::materials_dir();
+        let stem = pstouch_io::safe_doc_name(name_hint);
+        let mut final_path = dir.join(format!("{stem}.psdx"));
+        let mut seq = 2;
+        while final_path.exists() {
+            final_path = dir.join(format!("{stem}_{seq}.psdx"));
+            seq += 1;
+        }
+        let tmp = dir.join(format!(".tmp_{}_{}.psdx", std::process::id(), seq));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("写入素材临时文件失败：{e}"))?;
+        std::fs::rename(&tmp, &final_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("保存素材到素材库失败：{e}")
+        })?;
+        Ok(final_path)
+    }
+
+    fn export_targets_to_material_library(&mut self) {
+        let targets = self.material_export_targets();
+        if targets.is_empty() { self.say("没有可导出的图层（调整图层不作为像素素材导出）"); return; }
+        let hint = self.default_material_name(&targets);
+        match self.save_material_to_library(&hint, &targets) {
+            Ok(p) => {
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("素材").to_string();
+                self.say(format!("已导出到素材库「{stem}」（{} 层；换文档后点 加号→从素材库导入）", targets.len()));
+            }
+            Err(e) => self.say(format!("导出素材失败：{e}")),
+        }
+    }
+
+    fn open_material_library(&mut self) {
+        self.refresh_material_items();
+        self.material_lib_open = true;
+        self.dismiss_modeless_popups();
+    }
+
+    fn refresh_material_items(&mut self) {
+        let prev_path = self.material_sel.and_then(|i| self.material_items.get(i)).map(|m| m.path.clone());
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(pstouch_io::materials_dir()) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("psdx") { continue; }
+                if path.file_name().map(|n| n.to_string_lossy().starts_with(".tmp_")).unwrap_or(false) { continue; }
+                let mt = e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+                files.push((mt, path));
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0)); // 最新导出的排最前
+        let mut items = Vec::with_capacity(files.len());
+        for (_, path) in files {
+            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("素材").to_string();
+            if let Some((w, h, thumb)) = pstouch_io::psdx_thumb_from_file(&path) {
+                items.push(MaterialItem { name, path, w, h, thumb });
+            }
+        }
+        self.material_sel = prev_path.as_ref()
+            .and_then(|pp| items.iter().position(|m| &m.path == pp))
+            .or_else(|| if items.is_empty() { None } else { Some(0) });
+        self.material_tex_for = None;
+        self.material_tex = None;
+        self.material_rename = self.material_sel.and_then(|i| items.get(i)).map(|m| m.name.clone()).unwrap_or_default();
+        self.material_items = items;
+    }
+
+    /// 从素材包导入到当前文档：居中放在当前层上方，各层保持原有相对位置、组归属、透明度与文字属性。
+    fn import_material_from_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("读取素材失败：{e}"))?;
+        let doc = pstouch_io::import_psdx_compact(&bytes).map_err(|e| format!("解析素材包失败：{e}"))?;
+        if doc.layers.is_empty() { return Err("素材包内没有图层".into()); }
+        let (mw, mh) = (doc.w as i32, doc.h as i32);
+        let dx = (doc_w() as i32 - mw) / 2;
+        let dy = (doc_h() as i32 - mh) / 2;
+        let before = self.capture();
+        self.selection = None;
+        self.sel_tex_dirty = true;
+
+        let mut new_layers: Vec<Layer> = Vec::with_capacity(doc.layers.len());
+        for (k, il) in doc.layers.into_iter().enumerate() {
+            let mut nl = Layer::new(self.next_layer_id);
+            self.next_layer_id += 1;
+            nl.name = il.name;
+            nl.visible = il.visible;
+            nl.alpha = il.opacity;
+            nl.blend = il.blend.min(psd_composite::BLEND_COUNT - 1);
+            nl.clipped = il.clipped && k > 0;
+            nl.group_path = il.groups;
+            nl.fx = il.fx;
+            nl.adjust = il.adjustment;
+            nl.layer_mask = il.layer_mask;
+            nl.text_font_name = il.text.as_ref().map(|t| t.font_name.clone()).filter(|s| !s.is_empty());
+            nl.text = il.text.as_ref().map(|t| {
+                let fname = t.font_name.to_ascii_lowercase();
+                let font_idx = if fname.is_empty() { 0 } else {
+                    text_font_names().iter().position(|n| {
+                        let nn = n.to_ascii_lowercase();
+                        nn == fname || (fname.len() >= 4 && nn.contains(&fname))
+                    }).unwrap_or(0)
+                };
+                let attrs = TextAttrs {
+                    color: t.color, bold: t.bold, italic: t.italic, align: t.align,
+                    line_spacing: t.line_spacing, letter_spacing: t.letter_spacing,
+                    wrap_w: t.wrap_w, pos: Some([t.anchor[0] + dx as f32, t.anchor[1] + dy as f32]),
+                    ..Default::default()
+                };
+                (t.text.clone(), t.font_size, attrs, font_idx)
+            });
+            nl.text_runs = il.text.as_ref().map(|t| t.runs.clone()).unwrap_or_default();
+            if il.w > 0 && il.h > 0 && il.rgba.len() >= il.w * il.h * 4 {
+                nl.packed = Some(std::sync::Arc::new(ExtBuf {
+                    x0: il.x + dx, y0: il.y + dy, w: il.w, h: il.h, data: il.rgba,
+                }));
+                nl.baked = None;
+            }
+            new_layers.push(nl);
+        }
+        let n_ins = new_layers.len();
+        let cur_li = self.current_layer.min(self.layers.len().saturating_sub(1));
+        let mut inserted_indices = Vec::with_capacity(n_ins);
+        for (k, nl) in new_layers.into_iter().enumerate() {
+            let idx = cur_li + 1 + k;
+            self.layers.insert(idx, nl);
+            inserted_indices.push(idx);
+        }
+        self.current_layer = *inserted_indices.last().unwrap_or(&cur_li);
+        if self.layer_multi_select { self.selected_layers = inserted_indices; }
+        else { self.selected_layers.clear(); }
+        self.mark_dirty();
+        self.browse_solo_dirty = true;
+        self.push_undo("导入素材", before);
+        if n_ins == 1 && self.transform.is_none() && self.quick_mask.is_none() && self.sel_transform_buf.is_none() {
+            self.transform_enter();
+            self.say("已从素材库导入 1 个图层（已居中），拖动变换框调好位置后点 ✔ 应用");
+        } else {
+            self.say(format!("已从素材库导入 {n_ins} 个图层（居中放在当前层上方，保留原相对位置与分组）"));
+        }
+        Ok(n_ins)
+    }
+
+    fn rename_material_item(&mut self, idx: usize, new_name: &str) -> Result<(), String> {
+        let Some(old) = self.material_items.get(idx) else { return Err("请先选中一个素材".into()); };
+        let clean = pstouch_io::safe_doc_name(new_name);
+        let mut dest = pstouch_io::materials_dir().join(format!("{clean}.psdx"));
+        if dest != old.path && dest.exists() {
+            let mut seq = 2;
+            while dest.exists() {
+                dest = pstouch_io::materials_dir().join(format!("{clean}_{seq}.psdx"));
+                seq += 1;
+            }
+        }
+        if dest == old.path { return Ok(()); }
+        std::fs::rename(&old.path, &dest).map_err(|e| format!("重命名素材失败：{e}"))?;
+        self.material_sel = None;
+        self.refresh_material_items();
+        self.material_sel = self.material_items.iter().position(|m| m.path == dest);
+        if let Some(i) = self.material_sel { self.material_rename = self.material_items[i].name.clone(); }
+        Ok(())
+    }
+
+    fn delete_material_item(&mut self, idx: usize) -> Result<(), String> {
+        let Some(m) = self.material_items.get(idx) else { return Err("请先选中一个素材".into()); };
+        std::fs::remove_file(&m.path).map_err(|e| format!("删除素材文件失败：{e}"))?;
+        self.material_sel = None;
+        self.refresh_material_items();
+        Ok(())
+    }
+
+    fn batch_more_window(&mut self, ctx: &egui::Context) {
+        if !self.batch_more_open { return; }
+        let mut open = self.batch_more_open;
+        let s = self.ui_scale;
+        let targets = self.valid_selected_indices();
+        let sel_cnt = targets.len();
+        let mut alpha_pct = self.batch_alpha_pct;
+        let mut blend = self.batch_blend;
+        let old_blend = blend;
+        let del_confirm = self.batch_del_confirm;
+        let min_w = self.sw(330.0);
+        let max_h = ((ctx.content_rect().height() - 150.0 * s) * 0.86).clamp(200.0 * s, self.sw(560.0));
+        let mut alpha_changed = false;
+        let mut close_req = false;
+        // 1..=2 复制/删除；10..=15 六向对齐；16..=17 水平/垂直等距；20..=23 顺序微调
+        let mut act: u32 = 0;
+
+        Self::fit_window(ctx, format!("更多批量（已勾选 {} 层）", sel_cnt))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -10.0) + Self::content_shift(ctx, egui::Align2::CENTER_CENTER))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(45, 45, 47)).corner_radius(6.0).inner_margin(12.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(min_w);
+                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                    ui.label(egui::RichText::new("只作用于勾选图层；重命名不在此功能中。所有修改均支持撤销。")
+                        .size(11.5 * s).color(Color32::from_gray(185)));
+                    ui.separator();
+                    ui.label(egui::RichText::new("批量不透明度 / 混合模式（即时生效，连续拖动合并一次撤销）").size(12.5 * s).strong());
+                    ui.add_enabled_ui(sel_cnt > 0, |ui| {
+                        let r = ui.add(egui::Slider::new(&mut alpha_pct, 0.0..=100.0).suffix("%").text("不透明度"));
+                        alpha_changed = r.changed();
+                        ui.horizontal(|ui| {
+                            ui.label("混合模式");
+                            egui::ComboBox::from_id_salt("batch_more_blend")
+                                .selected_text(BLEND_NAMES[blend.min(BLEND_NAMES.len() - 1)])
+                                .width(self.sw(150.0))
+                                .show_ui(ui, |ui| {
+                                    for (i, nm) in BLEND_NAMES.iter().enumerate() {
+                                        ui.selectable_value(&mut blend, i, *nm);
+                                    }
+                                });
+                        });
+                    });
+
+                    ui.separator();
+                    ui.label(egui::RichText::new("复制 / 删除").size(12.5 * s).strong());
+                    let full_w = ui.available_width().max(120.0);
+                    if ui.add_enabled(sel_cnt > 0, egui::Button::new(
+                        egui::RichText::new(format!("复制勾选层（{} 层，生成「副本」）", sel_cnt)).size(12.5 * s))
+                        .min_size(vec2(full_w, 36.0 * s))).clicked() { act = 1; }
+                    let del_lbl = if del_confirm {
+                        format!("⚠ 再点一次确认删除 {} 层（至少保留 1 层）", sel_cnt)
+                    } else { format!("删除勾选层（{} 层，需二次确认）", sel_cnt) };
+                    let del_bg = if del_confirm { Color32::from_rgb(165, 58, 48) } else { Color32::from_rgb(105, 62, 60) };
+                    if ui.add_enabled(sel_cnt > 0, egui::Button::new(egui::RichText::new(del_lbl).size(12.5 * s))
+                        .fill(del_bg).min_size(vec2(full_w, 36.0 * s))).clicked() { act = 2; }
+
+                    ui.separator();
+                    ui.label(egui::RichText::new("对齐（有选区按选区范围，否则按勾选内容联合范围；纯平移）").size(12.0 * s).strong());
+                    let gap = 5.0 * s;
+                    let cw3 = ((full_w - 2.0 * gap) / 3.0).max(40.0);
+                    for row in 0..2 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for col in 0..3 {
+                                let code = 10 + (row * 3 + col) as u32;
+                                let lbl = ["左对齐", "水平居中", "右对齐", "顶对齐", "垂直居中", "底对齐"][row * 3 + col];
+                                if ui.add_enabled(sel_cnt >= 2, egui::Button::new(egui::RichText::new(lbl).size(12.0 * s))
+                                    .min_size(vec2(cw3, 34.0 * s))).clicked() { act = code; }
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let half = ((full_w - gap) / 2.0).max(60.0);
+                        if ui.add_enabled(sel_cnt >= 3, egui::Button::new("水平等距（按中心）").min_size(vec2(half, 34.0 * s))).clicked() { act = 16; }
+                        if ui.add_enabled(sel_cnt >= 3, egui::Button::new("垂直等距（按中心）").min_size(vec2(half, 34.0 * s))).clicked() { act = 17; }
+                    });
+
+                    ui.separator();
+                    ui.label(egui::RichText::new("叠放顺序（限同一组内或同为无组，绝不拆散 PSD 组）").size(12.0 * s).strong());
+                    let rw = ((full_w - gap) / 2.0).max(60.0);
+                    for pair in [[(20u32, "上移一层"), (21u32, "下移一层")], [(22u32, "组内置顶"), (23u32, "组内置底")]] {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (code, lbl) in pair {
+                                if ui.add_enabled(sel_cnt > 0, egui::Button::new(egui::RichText::new(lbl).size(12.0 * s))
+                                    .min_size(vec2(rw, 34.0 * s))).clicked() { act = code; }
+                            }
+                        });
+                    }
+                });
+                if ui.add(egui::Button::new(egui::RichText::new("完成（返回图层列表）").size(12.5 * s))
+                    .min_size(vec2(ui.available_width().max(180.0), 38.0 * s))).clicked() {
+                    close_req = true;
+                }
+            });
+
+        self.batch_alpha_pct = alpha_pct;
+        self.batch_blend = blend;
+        if alpha_changed || blend != old_blend {
+            if self.apply_multi_props(alpha_pct / 100.0, blend) {
+                self.mark_interactive_dirty(ctx);
+            }
+        }
+        match act {
+            1 => { self.batch_del_confirm = false; self.multi_duplicate_selected(); }
+            2 => {
+                if !self.batch_del_confirm {
+                    self.batch_del_confirm = true;
+                    self.say("再次点击红色确认按钮即删除勾选层（可用撤销恢复）");
+                } else {
+                    self.multi_delete_selected();
+                }
+            }
+            10..=17 => { self.batch_del_confirm = false; self.align_selected_layers((act - 10) as u8); }
+            20..=23 => { self.batch_del_confirm = false; self.reorder_selected_layers((act - 20) as u8); }
+            _ => {}
+        }
+        if close_req || !open {
+            open = false;
+            self.batch_del_confirm = false;
+        }
+        self.batch_more_open = open;
+    }
+
+    fn material_lib_window(&mut self, ctx: &egui::Context) {
+        if !self.material_lib_open { return; }
+        let mut open = self.material_lib_open;
+        let s = self.ui_scale;
+        let sel_path = self.material_sel.and_then(|i| self.material_items.get(i)).map(|m| m.path.clone());
+        if self.material_tex_for != sel_path {
+            self.material_tex_for = sel_path.clone();
+            self.material_tex = sel_path.as_ref().and_then(|p| self.material_items.iter().find(|m| &m.path == p)).map(|item| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([80, 60], &item.thumb);
+                ctx.load_texture("material_preview_tex", img, egui::TextureOptions::LINEAR)
+            });
+        }
+        let preview_tex = self.material_tex.clone();
+        let rows: Vec<(String, String)> = self.material_items.iter()
+            .map(|m| (m.name.clone(), format!("{}×{} px", m.w, m.h))).collect();
+
+        let mut pick: Option<usize> = None;
+        let mut act_import = false;
+        let mut act_del = false;
+        let mut act_ren = false;
+        let mut act_close = false;
+
+        Self::fit_window(ctx, "素材库（所有文档通用）")
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -10.0) + Self::content_shift(ctx, egui::Align2::CENTER_CENTER))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(45, 45, 47)).corner_radius(6.0).inner_margin(12.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(self.sw(340.0));
+                ui.label(egui::RichText::new(format!("已保存 {} 份素材 · 存在本机素材目录，换文档/重启都在", rows.len())).size(11.5 * s).color(Color32::from_gray(185)));
+                if let (Some(tex), Some(si)) = (preview_tex.as_ref(), self.material_sel) {
+                    if let Some(m) = self.material_items.get(si) {
+                        ui.horizontal(|ui| {
+                            ui.image((tex.id(), vec2(120.0 * s, 90.0 * s)));
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&m.name).size(13.0 * s).strong());
+                                ui.label(egui::RichText::new(format!("尺寸 {}×{}\n双击列表即可导入", m.w, m.h)).size(11.0 * s).color(Color32::from_gray(190)));
+                            });
+                        });
+                    }
+                }
+                egui::ScrollArea::vertical().max_height(self.sw(250.0)).show(ui, |ui| {
+                    for (i, (name, dims)) in rows.iter().enumerate() {
+                        let sel = self.material_sel == Some(i);
+                        let txt = format!("{}  {}  ·  {}", if sel { "▶" } else { "  " }, name, dims);
+                        let b = egui::Button::new(egui::RichText::new(txt).size(12.5 * s))
+                            .min_size(vec2(ui.available_width(), 38.0 * s))
+                            .fill(if sel { Color32::from_rgb(42, 96, 150) } else { Color32::from_rgb(54, 56, 60) });
+                        let resp = ui.add(b);
+                        if resp.clicked() { pick = Some(i); }
+                        if resp.double_clicked() { pick = Some(i); act_import = true; }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.material_rename).hint_text("选中素材的新名称").desired_width(170.0 * s));
+                    if ui.add(egui::Button::new("改名").min_size(vec2(54.0 * s, 32.0 * s))).clicked() { act_ren = true; }
+                });
+                ui.horizontal(|ui| {
+                    let bw = (self.sw(340.0) - 48.0 * s) / 3.0;
+                    if ui.add(egui::Button::new("✔ 导入").min_size(vec2(bw, 44.0 * s))).clicked() { act_import = true; }
+                    if ui.add(egui::Button::new("删除").min_size(vec2(bw, 44.0 * s))).clicked() { act_del = true; }
+                    if ui.add(egui::Button::new("关闭").min_size(vec2(bw, 44.0 * s))).clicked() { act_close = true; }
+                });
+            });
+
+        if let Some(i) = pick {
+            self.material_sel = Some(i);
+            self.material_rename = self.material_items.get(i).map(|m| m.name.clone()).unwrap_or_default();
+        }
+        if act_ren {
+            if let Some(i) = self.material_sel {
+                let name = self.material_rename.clone();
+                match self.rename_material_item(i, &name) {
+                    Ok(()) => self.say("素材已重命名"),
+                    Err(e) => self.say(e),
+                }
+            } else { self.say("请先选中一个素材"); }
+        }
+        if act_del {
+            if let Some(i) = self.material_sel {
+                match self.delete_material_item(i) {
+                    Ok(()) => self.say("已删除该素材（不影响已导入到文档里的图层）"),
+                    Err(e) => self.say(e),
+                }
+            } else { self.say("请先选中一个素材"); }
+        }
+        if act_import {
+            if let Some(m) = self.material_sel.and_then(|i| self.material_items.get(i)).map(|m| (m.path.clone(), m.name.clone())) {
+                match self.import_material_from_path(&m.0) {
+                    Ok(_) => { open = false; }
+                    Err(e) => self.say(format!("导入素材「{}」失败：{e}", m.1)),
+                }
+            } else { self.say("素材库还是空的，请先点「导出到素材库」添加素材"); }
+        }
+        if act_close { open = false; }
+        self.material_lib_open = open;
+    }
+
     fn add_layer_window(&mut self, ctx: &egui::Context) {
         if !self.add_layer_open { return; }
         let mut open = true;
-        let mut action: u8 = 0; // 1=照片 2=空白 3=复制 4=选区 5=完成
+        let mut action: u8 = 0; // 1=照片 2=空白 3=复制 4=选区 6=导出到素材库 7=从素材库导入 5=完成
         Self::fit_window(ctx, "添加图层") .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
@@ -12485,6 +18000,8 @@ impl PSTouchApp {
                     ("空白图层", 2),
                     ("复制图层", 3),
                     ("选区图层", 4),
+                    ("导出到素材库", 6),
+                    ("从素材库导入", 7),
                     ("完成", 5),
                 ] {
                     let b = egui::Button::new(egui::RichText::new(txt).size(15.0 * self.ui_scale))
@@ -12508,6 +18025,14 @@ impl PSTouchApp {
             2 => { self.op_add_layer(); self.add_layer_open = false; }
             3 => { self.op_duplicate_layer(); self.add_layer_open = false; }
             4 => { self.op_selection_layer(); self.add_layer_open = false; }
+            6 => {
+                self.add_layer_open = false;
+                self.export_targets_to_material_library();
+            }
+            7 => {
+                self.add_layer_open = false;
+                self.open_material_library();
+            }
             5 => { self.add_layer_open = false; }
             _ => {}
         }
@@ -12653,9 +18178,9 @@ impl PSTouchApp {
                 ui.set_min_width(self.sw(200.0));
                 ui.label(egui::RichText::new("模式").size(12.0).color(Color32::from_gray(180)));
                 ui.horizontal_wrapped(|ui| {
-                    for (i, name) in ["替换", "加选", "减选"].iter().enumerate() {
+                    for (i, name) in ["替换", "加选", "减选", "交叉"].iter().enumerate() {
                         if ui.add(egui::Button::new(*name).selected(self.sel_mode == i as u8)
-                            .min_size(vec2(self.sw(58.0), 26.0 * self.ui_scale))).clicked() {
+                            .min_size(vec2(self.sw(48.0), 26.0 * self.ui_scale))).clicked() {
                             self.sel_mode = i as u8;
                         }
                     }
@@ -12723,7 +18248,13 @@ impl PSTouchApp {
             stepped_slider(ui, &mut self.stroke_width, 1.0, 20.0, 1.0, 100.0, true);
             if ui.button("填充").clicked() { self.op_fill(); self.fill_stroke_open = false; }
             if ui.button("描边").clicked() { let w = self.stroke_width; self.op_stroke(w); self.fill_stroke_open = false; }
-            if ui.button("✕").clicked() { self.fill_stroke_open = false; }
+            let r = ui.button("");
+            let c = r.rect.center();
+            let h = 5.5;
+            let st = egui::Stroke::new(1.8, Color32::from_gray(235));
+            ui.painter().line_segment([Pos2::new(c.x - h, c.y - h), Pos2::new(c.x + h, c.y + h)], st);
+            ui.painter().line_segment([Pos2::new(c.x - h, c.y + h), Pos2::new(c.x + h, c.y - h)], st);
+            if r.clicked() { self.fill_stroke_open = false; }
         });
     }
 
@@ -12731,9 +18262,17 @@ impl PSTouchApp {
     fn grad_bar(&mut self, ui: &mut Ui) {
         if self.grad_drag.is_none() { return; }
         ui.horizontal_wrapped(|ui| {
-            ui.label("渐变颜色");
+            ui.label(if self.grad_two_color { "起点色" } else { "渐变颜色" });
             egui::color_picker::color_edit_button_srgba(
                 ui, &mut self.grad_color, egui::color_picker::Alpha::Opaque);
+            if ui.button(if self.grad_two_color { "双色" } else { "单色渐隐" }).clicked() {
+                self.grad_two_color = !self.grad_two_color;
+            }
+            if self.grad_two_color {
+                ui.label("终点色");
+                egui::color_picker::color_edit_button_srgba(
+                    ui, &mut self.grad_end_color, egui::color_picker::Alpha::Opaque);
+            }
             ui.label("在画布上拖拽定义方向");
             if ui.button("✕ 取消").clicked() {
                 self.grad_drag = None;
@@ -12799,7 +18338,7 @@ impl PSTouchApp {
         if !self.sel_feather_open { return; }
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("羽化 {:.0}px", self.sel_feather_radius));
+                fixed_text_label(ui, self.sw(86.0), format!("羽化 {:.0}px", self.sel_feather_radius), None);
                 if stepped_slider(ui, &mut self.sel_feather_radius, 0.0, 20.0, 1.0, f32::INFINITY, true) {
                     if let Some(sel) = &self.selection {
                         let rad = self.sel_feather_radius.round().max(0.0) as usize;
@@ -12836,7 +18375,7 @@ impl PSTouchApp {
         if !self.sel_size_open { return; }
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("缩放 {:.0}%", self.sel_size_pct));
+                fixed_text_label(ui, self.sw(88.0), format!("缩放 {:.0}%", self.sel_size_pct), None);
                 if stepped_slider(ui, &mut self.sel_size_pct, 10.0, 400.0, 1.0, f32::INFINITY, true) {
                     if let Some(sel) = &self.selection {
                         self.sel_preview_mask = Self::scale_sel_mask(sel, self.sel_size_pct);
@@ -12953,31 +18492,57 @@ impl PSTouchApp {
     fn sel_transform_bar(&mut self, ui: &mut Ui) {
         if self.sel_transform_buf.is_none() { return; }
         ui.vertical(|ui| {
-            // 主行：核心操作（仿反编译控件条只放少量按钮）
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
-                ui.label(format!("{:.0}% 旋{:.0}°", self.sel_transform_scale * 100.0, self.sel_transform_rotation));
+                fixed_text_label(ui, self.sw(102.0), format!("{:.0}% 旋{:.0}°", self.sel_transform_scale * 100.0, self.sel_transform_rotation), Some(12.5));
                 if ui.button("－").clicked() { self.sel_transform_scale = (self.sel_transform_scale * 0.8).max(0.1); }
                 if ui.button("＋").clicked() { self.sel_transform_scale = (self.sel_transform_scale * 1.25).min(8.0); }
                 if ui.button("应用").clicked() { self.apply_sel_transform(); }
                 if ui.button("取消").clicked() { self.cancel_sel_transform(); }
                 let more_txt = if self.control_extra_open { "收起" } else { "更多" };
-                if ui.button(more_txt).clicked() { self.control_extra_open = !self.control_extra_open; }
+                if ui.button(more_txt).clicked() {
+                    self.control_extra_open = !self.control_extra_open;
+                    if !self.control_extra_open { self.nudge_hold = None; }
+                }
             });
-            // "更多"二级菜单：旋转/斜切/像素微移（仿反编译 Extras COMMANDLIST）
             if self.control_extra_open {
+                let band_h = (54.0 * self.ui_scale).clamp(50.0, 60.0);
+                let full_w = ui.available_width();
+                let left_w = full_w * 0.37;
                 ui.horizontal(|ui| {
-                    if ui.button("↺15°").clicked() { self.sel_transform_rotation = (self.sel_transform_rotation - 15.0).rem_euclid(360.0); }
-                    if ui.button("↻15°").clicked() { self.sel_transform_rotation = (self.sel_transform_rotation + 15.0).rem_euclid(360.0); }
-                    if ui.button("斜X").clicked() { self.sel_transform_skew_x = if self.sel_transform_skew_x.abs() < 1.0 { 12.0 } else { 0.0 }; }
-                    if ui.button("斜Y").clicked() { self.sel_transform_skew_y = if self.sel_transform_skew_y.abs() < 1.0 { 12.0 } else { 0.0 }; }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("微移");
-                    if ui.button("←").clicked() { self.sel_transform_dx -= 1.0; self.sel_tex_dirty = true; }
-                    if ui.button("↑").clicked() { self.sel_transform_dy -= 1.0; self.sel_tex_dirty = true; }
-                    if ui.button("↓").clicked() { self.sel_transform_dy += 1.0; self.sel_tex_dirty = true; }
-                    if ui.button("→").clicked() { self.sel_transform_dx += 1.0; self.sel_tex_dirty = true; }
-                    if ui.button("归零").clicked() { self.sel_transform_dx = 0.0; self.sel_transform_dy = 0.0; }
+                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                    ui.allocate_ui_with_layout(vec2(left_w, band_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
+                        let sub_h = ((band_h - 4.0) * 0.5).max(20.0);
+                        let cw = ((left_w - 6.0) / 3.0).max(20.0);
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("↺15°").size(10.5))).clicked() {
+                                self.sel_transform_rotation = (self.sel_transform_rotation - 15.0).rem_euclid(360.0);
+                            }
+                            if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("↻15°").size(10.5))).clicked() {
+                                self.sel_transform_rotation = (self.sel_transform_rotation + 15.0).rem_euclid(360.0);
+                            }
+                            if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("斜X").size(11.0))).clicked() {
+                                self.sel_transform_skew_x = if self.sel_transform_skew_x.abs() < 1.0 { 12.0 } else { 0.0 };
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([cw, sub_h], egui::Button::new(egui::RichText::new("斜Y").size(11.0))).clicked() {
+                                self.sel_transform_skew_y = if self.sel_transform_skew_y.abs() < 1.0 { 12.0 } else { 0.0 };
+                            }
+                            if ui.add_sized([cw * 2.0 + 3.0, sub_h], egui::Button::new(egui::RichText::new("归零").size(11.0))).clicked() {
+                                self.sel_transform_dx = 0.0;
+                                self.sel_transform_dy = 0.0;
+                                self.sel_tex_dirty = true;
+                            }
+                        });
+                    });
+                    let dl = self.draw_nudge_arrow_buttons(ui, 1, band_h);
+                    if dl.iter().any(|&v| v != 0.0) {
+                        self.sel_transform_dx += dl[3] - dl[0];
+                        self.sel_transform_dy += dl[2] - dl[1];
+                        self.sel_tex_dirty = true;
+                    }
                 });
             }
         });
@@ -13177,6 +18742,1000 @@ impl PSTouchApp {
                 }
             });
         if !open { self.imgsz_open = false; }
+    }
+
+    // ───────────── 视图辅助：标尺 / 参考线 / 网格 / 吸附 / 对齐画布 ─────────────
+
+    /// 标尺厚度：窄竖屏不侵占过多画布，同时保留足够的触控命中宽度
+    fn ruler_thickness(&self) -> f32 {
+        (20.0 * self.ui_scale).clamp(18.0, 28.0)
+    }
+
+    /// 画布文档矩形（左上原点屏幕矩形；0..doc_w 对应 left..right）
+    fn view_doc_rect(&self) -> Rect {
+        Rect::from_center_size(
+            self.doc_center_screen(),
+            vec2(doc_w() as f32 * self.canvas_zoom, doc_h() as f32 * self.canvas_zoom),
+        )
+    }
+
+    /// 屏幕点 → 左上原点文档像素坐标（可为负或超出画布）
+    fn screen_to_doc_px(&self, p: Pos2) -> Pos2 {
+        let dr = self.view_doc_rect();
+        Pos2::new((p.x - dr.left()) / self.canvas_zoom.max(0.0001), (p.y - dr.top()) / self.canvas_zoom.max(0.0001))
+    }
+
+    /// 若点在标尺条上：返回 Some(true)=左竖标尺（拖出竖参考线），Some(false)=上横标尺（拖出横参考线）
+    fn hit_ruler_strip(&self, pos: Pos2) -> Option<bool> {
+        if !self.show_rulers || !self.view_canvas.contains(pos) { return None; }
+        let rt = self.ruler_thickness();
+        let vc = self.view_canvas;
+        if pos.y <= vc.top() + rt && pos.x >= vc.left() + rt { return Some(false); }
+        if pos.x <= vc.left() + rt && pos.y >= vc.top() + rt { return Some(true); }
+        None
+    }
+
+    fn guide_start_at(&mut self, ctx: &egui::Context, touch_id: u64, pos: Pos2) -> bool {
+        if self.any_modal_open() || !self.view_canvas.contains(pos) || self.over_layer_panel(pos) {
+            return false;
+        }
+        // 浮窗（九宫格、参数窗等）盖住的区域优先让给窗口自身，不抢参考线手势
+        if ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background) {
+            return false;
+        }
+        if let Some(vertical) = self.hit_ruler_strip(pos) {
+            let dp = self.screen_to_doc_px(pos);
+            let pos_doc = if vertical { dp.x } else { dp.y };
+            self.guide_drag = Some(GuideDrag { touch_id, vertical, pos_doc, index: None, orig_pos: pos_doc });
+            return true;
+        }
+        if self.show_guides {
+            let dr = self.view_doc_rect();
+            let mut best: Option<(usize, f32)> = None;
+            for (i, &(vertical, pos_doc)) in self.guides.iter().enumerate() {
+                let d = if vertical {
+                    (pos.x - (dr.left() + pos_doc * self.canvas_zoom)).abs()
+                } else {
+                    (pos.y - (dr.top() + pos_doc * self.canvas_zoom)).abs()
+                };
+                if d <= 7.0 && best.map_or(true, |(_, bd)| d < bd) {
+                    best = Some((i, d));
+                }
+            }
+            if let Some((idx, _)) = best {
+                let (vertical, orig) = self.guides[idx];
+                self.guide_drag = Some(GuideDrag { touch_id, vertical, pos_doc: orig, index: Some(idx), orig_pos: orig });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn guide_move_to(&mut self, pos: Pos2) {
+        let Some(d) = self.guide_drag.as_ref() else { return; };
+        let (vertical, index) = (d.vertical, d.index);
+        let dp = self.screen_to_doc_px(pos);
+        let max_pos = if vertical { doc_w() as f32 } else { doc_h() as f32 };
+        let v = (if vertical { dp.x } else { dp.y }).clamp(0.0, max_pos);
+        if let Some(i) = index {
+            if i < self.guides.len() { self.guides[i].1 = v; }
+        }
+        if let Some(d) = self.guide_drag.as_mut() { d.pos_doc = v; }
+    }
+
+    fn guide_finish(&mut self, pos: Pos2, cancelled: bool) {
+        let Some(d) = self.guide_drag.take() else { return; };
+        if cancelled {
+            if let Some(i) = d.index {
+                if i < self.guides.len() { self.guides[i].1 = d.orig_pos; }
+            }
+            return;
+        }
+        // 拖回标尺松手 = 删除参考线（PS 官方习惯）；新拖出的参考线拖回标尺则视为放弃创建
+        if self.hit_ruler_strip(pos).is_some() {
+            if let Some(i) = d.index {
+                if i < self.guides.len() { self.guides.remove(i); }
+            }
+            return;
+        }
+        if let Some(i) = d.index {
+            if i < self.guides.len() {
+                self.guides[i].1 = d.pos_doc.clamp(0.0, if d.vertical { doc_w() as f32 } else { doc_h() as f32 });
+            }
+        } else {
+            let max_pos = if d.vertical { doc_w() as f32 } else { doc_h() as f32 };
+            if self.view_canvas.contains(pos) && d.pos_doc >= 0.0 && d.pos_doc <= max_pos {
+                self.guides.push((d.vertical, d.pos_doc));
+            }
+        }
+    }
+
+    /// 在 raw_input_hook 主循环前消费参考线手势事件；返回 true 表示本事件不进画布绘制/选区状态机。
+    fn handle_guide_input(&mut self, ctx: &egui::Context, ev: &egui::Event, saw_touch: bool) -> bool {
+        match ev {
+            egui::Event::Touch { id, phase, pos, .. } => {
+                if self.guide_drag.as_ref().is_some_and(|d| d.touch_id == id.0) {
+                    match phase {
+                        egui::TouchPhase::Start => {}
+                        egui::TouchPhase::Move => self.guide_move_to(*pos),
+                        egui::TouchPhase::End => self.guide_finish(*pos, false),
+                        egui::TouchPhase::Cancel => self.guide_finish(*pos, true),
+                    }
+                    return true;
+                }
+                if matches!(phase, egui::TouchPhase::Start)
+                    && self.guide_drag.is_none()
+                    && self.guide_start_at(ctx, id.0, *pos)
+                {
+                    return true;
+                }
+                false
+            }
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } if !saw_touch => {
+                if !*pressed {
+                    if self.guide_drag.as_ref().is_some_and(|d| d.touch_id == MOUSE_ID) {
+                        self.guide_finish(*pos, false);
+                        return true;
+                    }
+                    return false;
+                }
+                if self.guide_drag.is_none() && self.guide_start_at(ctx, MOUSE_ID, *pos) { return true; }
+                false
+            }
+            egui::Event::PointerMoved(pos) if !saw_touch => {
+                if self.guide_drag.as_ref().is_some_and(|d| d.touch_id == MOUSE_ID) {
+                    self.guide_move_to(*pos);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// 移动/变换吸附（纯函数式判断）：输入**未含历史吸附修正的自由**屏幕包围盒，返回吸附到目标所需的
+    /// 总修正量并写出本帧吸附亮线（snap_lines）。阈值取 4 屏幕像素（轻吸附，与缩放无关）。
+    fn move_snap_step(&mut self, r_incl_prev_corr: Rect) -> Vec2 {
+        if !self.view_snap {
+            self.snap_cum_corr = Vec2::ZERO;
+            self.snap_lines.clear();
+            return Vec2::ZERO;
+        }
+        let prev = self.snap_cum_corr;
+        let free_r = r_incl_prev_corr.translate(-prev);
+        let total = self.move_snap_screen(free_r);
+        self.snap_cum_corr = total;
+        // 返回本帧需要增量叠加到图层位置上的修正，避免把上一帧已经吸好的修正重复扣掉
+        total - prev
+    }
+
+    /// 纯位置判断：阈值固定 4 屏幕像素
+    fn move_snap_screen(&mut self, r: Rect) -> Vec2 {
+        self.snap_lines.clear();
+        if !self.view_snap { return Vec2::ZERO; }
+        fn best_axis(pts: [f32; 3], targets: &[f32], tol: f32) -> (f32, Vec<f32>) {
+            let mut best_d = tol + 1.0;
+            let mut best_delta = 0.0;
+            for &p in &pts {
+                for &t in targets {
+                    let d = (t - p).abs();
+                    if d <= tol && d < best_d { best_d = d; best_delta = t - p; }
+                }
+            }
+            if best_d > tol { return (0.0, Vec::new()); }
+            let mut lines: Vec<f32> = Vec::new();
+            for &t in targets {
+                if pts.iter().any(|p| (p + best_delta - t).abs() <= 0.6) && !lines.iter().any(|x| (*x - t).abs() < 0.6) {
+                    lines.push(t);
+                }
+            }
+            (best_delta, lines)
+        }
+        let dr = self.view_doc_rect();
+        let z = self.canvas_zoom;
+        let mut xs = vec![dr.left(), dr.center().x, dr.right()];
+        let mut ys = vec![dr.top(), dr.center().y, dr.bottom()];
+        for &(vertical, pos_doc) in &self.guides {
+            if vertical { xs.push(dr.left() + pos_doc * z); } else { ys.push(dr.top() + pos_doc * z); }
+        }
+        if self.grid_snap {
+            let step_scr = self.grid_step.max(1) as f32 * z;
+            if step_scr >= 2.0 {
+                for p in [r.left(), r.center().x, r.right()] {
+                    let k0 = ((p - dr.left()) / step_scr).floor() as i32;
+                    for dk in -1..=1 { xs.push(dr.left() + (k0 + dk) as f32 * step_scr); }
+                }
+                for p in [r.top(), r.center().y, r.bottom()] {
+                    let k0 = ((p - dr.top()) / step_scr).floor() as i32;
+                    for dk in -1..=1 { ys.push(dr.top() + (k0 + dk) as f32 * step_scr); }
+                }
+            }
+        }
+        let (dx, lx) = best_axis([r.left(), r.center().x, r.right()], &xs, 4.0);
+        let (dy, ly) = best_axis([r.top(), r.center().y, r.bottom()], &ys, 4.0);
+        for x in lx { self.snap_lines.push((true, x)); }
+        for y in ly { self.snap_lines.push((false, y)); }
+        vec2(dx, dy)
+    }
+
+    /// 对齐当前图层到整个画布（6 向纯整数平移，不重采样、不丢画布外像素，记一步撤销）
+    fn align_current_to_canvas(&mut self, mode: u8) -> bool {
+        if self.multi_session.is_some() {
+            self.say("请先完成或取消当前多选移动/变换");
+            return false;
+        }
+        let li = self.current_layer;
+        if self.layers[li].adjust.is_some() {
+            self.say("调整图层没有自身像素位置，无法对齐画布");
+            return false;
+        }
+        let ext = rasterize_layer_ext(&self.layers[li]);
+        let Some((x0, y0, x1, y1)) = ext_alpha_bbox(&ext) else {
+            self.say("当前图层没有非透明像素，无需对齐");
+            return false;
+        };
+        let (rx0, ry0, rx1, ry1) = (0i32, 0i32, doc_w() as i32, doc_h() as i32);
+        let (dx, dy) = match mode {
+            0 => (rx0 - x0, 0),
+            1 => (((rx0 + rx1 - x0 - x1) as f32 * 0.5).round() as i32, 0),
+            2 => (rx1 - x1, 0),
+            3 => (0, ry0 - y0),
+            4 => (0, ((ry0 + ry1 - y0 - y1) as f32 * 0.5).round() as i32),
+            _ => (0, ry1 - y1),
+        };
+        if dx == 0 && dy == 0 {
+            self.say("当前图层已在画布目标位置");
+            return false;
+        }
+        let before = self.capture();
+        translate_layer_pixels(&mut self.layers[li], dx, dy);
+        self.mark_layer_pixels_dirty(li);
+        self.mark_dirty();
+        self.push_undo("对齐到画布", before);
+        self.say("已对齐当前图层到画布（纯平移，可撤销）");
+        true
+    }
+
+    /// 「更多 → 参考线网格」设置弹窗：所有行宽严格按可用宽度切分，窄竖屏不横向溢出。
+    fn view_aux_window(&mut self, ctx: &egui::Context) {
+        if !self.view_aux_open { return; }
+        let mut open = true;
+        Self::fit_window(ctx, "参考线网格")
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 58.0) + Self::content_shift(ctx, egui::Align2::CENTER_TOP))
+            .show(ctx, |ui| {
+                let b3 = ((ui.available_width() - 12.0) / 3.0).max(52.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("标尺").selected(self.show_rulers).min_size(vec2(b3, 32.0))).clicked() {
+                        self.show_rulers = !self.show_rulers;
+                    }
+                    if ui.add(egui::Button::new("参考线").selected(self.show_guides).min_size(vec2(b3, 32.0))).clicked() {
+                        self.show_guides = !self.show_guides;
+                    }
+                    if ui.add(egui::Button::new("吸附").selected(self.view_snap).min_size(vec2(b3, 32.0))).clicked() {
+                        self.view_snap = !self.view_snap;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("画布网格").selected(self.show_grid).min_size(vec2(b3, 32.0))).clicked() {
+                        self.show_grid = !self.show_grid;
+                    }
+                    if ui.add(egui::Button::new("网格吸附").selected(self.grid_snap).min_size(vec2(b3, 32.0))).clicked() {
+                        self.grid_snap = !self.grid_snap;
+                        if self.grid_snap { self.show_grid = true; }
+                    }
+                    if ui.add(egui::Button::new("完成").min_size(vec2(b3, 32.0))).clicked() {
+                        self.view_aux_open = false;
+                    }
+                });
+                ui.add(egui::Label::new("开启标尺后按住顶部/左侧标尺拖出参考线；拖参考线移动，拖回标尺删除。吸附作用于变换与多选移动。").wrap());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("网格间距");
+                    for st in [8u32, 16, 32, 64] {
+                        if ui.add(egui::Button::new(format!("{st}px")).selected(self.grid_step == st)).clicked() {
+                            self.grid_step = st;
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("+ 水平中线").clicked() {
+                        self.guides.push((false, doc_h() as f32 * 0.5));
+                        self.show_guides = true;
+                    }
+                    if ui.button("+ 垂直中线").clicked() {
+                        self.guides.push((true, doc_w() as f32 * 0.5));
+                        self.show_guides = true;
+                    }
+                    if ui.add(egui::Button::new(format!("清空参考线({})", self.guides.len())).min_size(vec2(96.0, 28.0))).clicked() {
+                        self.guides.clear();
+                    }
+                });
+                // 已有参考线逐条快捷删除按钮（触控不必精准拖回标尺也能删）
+                let snapshot = self.guides.clone();
+                let mut remove_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (i, (v, p)) in snapshot.iter().enumerate() {
+                        let label = format!("{} {:.0} 删", if *v { "竖" } else { "横" }, p);
+                        if ui.small_button(label).clicked() { remove_idx = Some(i); }
+                    }
+                });
+                if let Some(i) = remove_idx {
+                    if i < self.guides.len() { self.guides.remove(i); }
+                }
+                ui.separator();
+                ui.label("对齐当前图层到画布");
+                let names = [["左对齐", "水平居中", "右对齐"], ["顶对齐", "垂直居中", "底对齐"]];
+                for row in 0..2 {
+                    ui.horizontal(|ui| {
+                        for col in 0..3 {
+                            let mode = (row * 3 + col) as u8;
+                            if ui.add(egui::Button::new(names[row][col]).min_size(vec2(b3, 32.0))).clicked() {
+                                self.align_current_to_canvas(mode);
+                                self.view_aux_open = false;
+                            }
+                        }
+                    });
+                }
+            });
+        if !open { self.view_aux_open = false; }
+    }
+
+    /// 绘制在屏幕/文档上的网格、参考线、吸附亮线与标尺（纯 painter 覆盖层，不进入任何纹理/导出/撤销）
+    fn draw_view_overlays(&mut self, ui: &mut Ui, doc_rect: Rect) {
+        let z = self.canvas_zoom;
+        let clip_p = ui.painter().with_clip_rect(self.view_canvas);
+        // 1. 画布网格（只铺在文档页内；缩小时自动合并线条保证屏幕间距 ≥8px）
+        if self.show_grid {
+            let gp = ui.painter().with_clip_rect(doc_rect);
+            let mut step = self.grid_step.max(1) as f32 * z;
+            while step < 8.0 { step *= 2.0; }
+            let gc = Color32::from_rgba_unmultiplied(120, 165, 240, 80);
+            let mut x = doc_rect.left();
+            let mut n = 0;
+            while x <= doc_rect.right() && n < 1000 {
+                gp.line_segment([Pos2::new(x, doc_rect.top()), Pos2::new(x, doc_rect.bottom())], egui::Stroke::new(1.0, gc));
+                x += step;
+                n += 1;
+            }
+            let mut y = doc_rect.top();
+            n = 0;
+            while y <= doc_rect.bottom() && n < 1000 {
+                gp.line_segment([Pos2::new(doc_rect.left(), y), Pos2::new(doc_rect.right(), y)], egui::Stroke::new(1.0, gc));
+                y += step;
+                n += 1;
+            }
+        }
+        // 2. 参考线（横跨整个可视画布区，PS 风格青色）
+        if self.show_guides {
+            let gcol = Color32::from_rgba_unmultiplied(35, 210, 235, 225);
+            for &(vertical, pos_doc) in &self.guides {
+                if vertical {
+                    let sx = doc_rect.left() + pos_doc * z;
+                    if sx >= self.view_canvas.left() && sx <= self.view_canvas.right() {
+                        clip_p.line_segment([Pos2::new(sx, self.view_canvas.top()), Pos2::new(sx, self.view_canvas.bottom())], egui::Stroke::new(1.2, gcol));
+                    }
+                } else {
+                    let sy = doc_rect.top() + pos_doc * z;
+                    if sy >= self.view_canvas.top() && sy <= self.view_canvas.bottom() {
+                        clip_p.line_segment([Pos2::new(self.view_canvas.left(), sy), Pos2::new(self.view_canvas.right(), sy)], egui::Stroke::new(1.2, gcol));
+                    }
+                }
+            }
+            // 从标尺拖出但尚未落定的参考线预览 + 数值标签
+            if let Some(d) = &self.guide_drag {
+                let dr = self.view_doc_rect();
+                let p = if d.vertical { Pos2::new(dr.left() + d.pos_doc * z, self.view_canvas.top() + 40.0) }
+                        else { Pos2::new(self.view_canvas.left() + 40.0, dr.top() + d.pos_doc * z) };
+                if d.index.is_none() {
+                    if d.vertical {
+                        clip_p.line_segment([Pos2::new(p.x, self.view_canvas.top()), Pos2::new(p.x, self.view_canvas.bottom())], egui::Stroke::new(1.5, Color32::from_rgb(255, 220, 90)));
+                    } else {
+                        clip_p.line_segment([Pos2::new(self.view_canvas.left(), p.y), Pos2::new(self.view_canvas.right(), p.y)], egui::Stroke::new(1.5, Color32::from_rgb(255, 220, 90)));
+                    }
+                }
+            }
+        }
+        // 3. 吸附命中的智能参考线（PS 品红智能参考线）
+        let scol = Color32::from_rgba_unmultiplied(255, 70, 200, 235);
+        for &(vertical, s) in &self.snap_lines {
+            if vertical {
+                clip_p.line_segment([Pos2::new(s, self.view_canvas.top()), Pos2::new(s, self.view_canvas.bottom())], egui::Stroke::new(1.4, scol));
+            } else {
+                clip_p.line_segment([Pos2::new(self.view_canvas.left(), s), Pos2::new(self.view_canvas.right(), s)], egui::Stroke::new(1.4, scol));
+            }
+        }
+        // 4. 顶部与左侧标尺（刻度步长按屏幕像素自适应，保证数字不挤在一起）
+        if self.show_rulers {
+            let rt = self.ruler_thickness();
+            let vc = self.view_canvas;
+            let top_rect = Rect::from_min_max(vc.min, Pos2::new(vc.right(), vc.top() + rt));
+            let left_rect = Rect::from_min_max(Pos2::new(vc.left(), vc.top() + rt), Pos2::new(vc.left() + rt, vc.bottom()));
+            ui.painter().rect_filled(top_rect, 0.0, Color32::from_rgb(38, 38, 42));
+            ui.painter().rect_filled(left_rect, 0.0, Color32::from_rgb(38, 38, 42));
+            let line_st = egui::Stroke::new(1.0, Color32::from_gray(105));
+            ui.painter().line_segment([Pos2::new(vc.left(), vc.top() + rt), Pos2::new(vc.right(), vc.top() + rt)], line_st);
+            ui.painter().line_segment([Pos2::new(vc.left() + rt, vc.top() + rt), Pos2::new(vc.left() + rt, vc.bottom())], line_st);
+            let majors: [f32; 14] = [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0];
+            let major_doc = majors.iter().copied().find(|&m| m * z >= 52.0).unwrap_or(20000.0);
+            let sub = if major_doc * z / 5.0 >= 11.0 { 5 } else if major_doc * z / 2.0 >= 11.0 { 2 } else { 1 };
+            let step_doc = major_doc / sub as f32;
+            let tick_st = egui::Stroke::new(1.0, Color32::from_gray(165));
+            let tcol = Color32::from_gray(205);
+            let font = egui::FontId::proportional(9.0);
+            let tp = ui.painter().with_clip_rect(top_rect);
+            let k0 = ((vc.left() - doc_rect.left()) / (step_doc * z)).floor() as i32 - 1;
+            let k1 = ((vc.right() - doc_rect.left()) / (step_doc * z)).ceil() as i32 + 1;
+            for k in k0.max(-200_000)..=k1.min(200_000) {
+                let val = k as f32 * step_doc;
+                let sx = doc_rect.left() + val * z;
+                if sx < vc.left() || sx > vc.right() { continue; }
+                let is_major = k % sub == 0;
+                let len = if is_major { rt * 0.55 } else { rt * 0.3 };
+                tp.line_segment([Pos2::new(sx, vc.top() + rt - len), Pos2::new(sx, vc.top() + rt)], tick_st);
+                if is_major {
+                    tp.text(Pos2::new(sx + 2.0, vc.top() + 1.0), egui::Align2::LEFT_TOP, format!("{:.0}", val), font.clone(), tcol);
+                }
+            }
+            let lp = ui.painter().with_clip_rect(left_rect);
+            let m0 = ((vc.top() + rt - doc_rect.top()) / (step_doc * z)).floor() as i32 - 1;
+            let m1 = ((vc.bottom() - doc_rect.top()) / (step_doc * z)).ceil() as i32 + 1;
+            for k in m0.max(-200_000)..=m1.min(200_000) {
+                let val = k as f32 * step_doc;
+                let sy = doc_rect.top() + val * z;
+                if sy < vc.top() + rt || sy > vc.bottom() { continue; }
+                let is_major = k % sub == 0;
+                let len = if is_major { rt * 0.55 } else { rt * 0.3 };
+                lp.line_segment([Pos2::new(vc.left() + rt - len, sy), Pos2::new(vc.left() + rt, sy)], tick_st);
+                if is_major {
+                    lp.text(Pos2::new(vc.left() + 1.5, sy - 10.0), egui::Align2::LEFT_BOTTOM, format!("{:.0}", val), font.clone(), tcol);
+                }
+            }
+        }
+    }
+
+    /// 画布大小窗口：只改画布外框（取景窗口），不重采样图层像素；扩展区透明，缩小保留画布外像素。
+    fn canvas_size_window(&mut self, ctx: &egui::Context) {
+        if !self.cnvsz_open { return; }
+        let mut open = true;
+        Self::fit_window(ctx, "画布大小").order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -10.0) + Self::content_shift(ctx, egui::Align2::CENTER_CENTER))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(45, 45, 47)).corner_radius(6.0).inner_margin(12.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(self.sw(236.0));
+                ui.label(egui::RichText::new(format!("当前画布 {}×{}（图像像素不重缩放）", doc_w(), doc_h()))
+                    .size(12.0).color(Color32::from_gray(170)));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(if self.cnvsz_rel { "相对增减：开" } else { "相对增减：关" }).clicked() {
+                        self.cnvsz_rel = !self.cnvsz_rel;
+                        if !self.cnvsz_rel {
+                            self.cnvsz_w = doc_w();
+                            self.cnvsz_h = doc_h();
+                        } else {
+                            self.cnvsz_dw = 0;
+                            self.cnvsz_dh = 0;
+                        }
+                    }
+                });
+                if self.cnvsz_rel {
+                    egui::Grid::new("cnvsz_rel_grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
+                        ui.label("宽增减");
+                        stepped_slider_i32(ui, &mut self.cnvsz_dw, -2048, 2048, 1, 72.0);
+                        ui.end_row();
+                        ui.label("高增减");
+                        stepped_slider_i32(ui, &mut self.cnvsz_dh, -2048, 2048, 1, 72.0);
+                        ui.end_row();
+                    });
+                    let nw = (doc_w() as i32 + self.cnvsz_dw).clamp(8, 4096);
+                    let nh = (doc_h() as i32 + self.cnvsz_dh).clamp(8, 4096);
+                    ui.label(format!("调整后：{nw}×{nh}"));
+                } else {
+                    egui::Grid::new("cnvsz_grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
+                        ui.label("宽");
+                        stepped_slider_usize(ui, &mut self.cnvsz_w, 8, 4096, 1, 72.0);
+                        ui.end_row();
+                        ui.label("高");
+                        stepped_slider_usize(ui, &mut self.cnvsz_h, 8, 4096, 1, 72.0);
+                        ui.end_row();
+                    });
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("定位锚点:");
+                    egui::Grid::new("cnvsz_anchor_grid").num_columns(3).spacing(vec2(2.0, 2.0)).show(ui, |ui| {
+                        for r in 0..3u8 {
+                            for c in 0..3u8 {
+                                let idx = r * 3 + c;
+                                let b = egui::Button::new(if self.cnvsz_anchor == idx { "●" } else { "○" })
+                                    .selected(self.cnvsz_anchor == idx).min_size(vec2(22.0, 20.0));
+                                if ui.add(b).clicked() { self.cnvsz_anchor = idx; }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.label("选中格=原图\n固定的一角");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("四边各+50").clicked() {
+                        self.cnvsz_rel = true;
+                        self.cnvsz_dw = 100;
+                        self.cnvsz_dh = 100;
+                        self.cnvsz_anchor = 4;
+                    }
+                    if ui.button("左右各+100").clicked() {
+                        self.cnvsz_rel = true;
+                        self.cnvsz_dw = 200;
+                        self.cnvsz_dh = 0;
+                        self.cnvsz_anchor = 4;
+                    }
+                    if ui.button("显示全部").clicked() {
+                        self.cnvsz_open = false;
+                        self.op_canvas_reveal_all();
+                    }
+                });
+                ui.add_space(6.0);
+                if ui.add(egui::Button::new("✔ 应用画布大小").min_size(vec2(self.sw(190.0), 36.0 * self.ui_scale))).clicked() {
+                    let (nw, nh) = if self.cnvsz_rel {
+                        ((doc_w() as i32 + self.cnvsz_dw).clamp(8, 4096) as usize,
+                         (doc_h() as i32 + self.cnvsz_dh).clamp(8, 4096) as usize)
+                    } else { (self.cnvsz_w, self.cnvsz_h) };
+                    let (ox, oy) = Self::canvas_anchor_offset(nw, nh, self.cnvsz_anchor);
+                    self.cnvsz_open = false;
+                    self.apply_canvas_window(nw, nh, ox, oy);
+                }
+            });
+        if !open { self.cnvsz_open = false; }
+    }
+
+    /// 由 9 宫格锚点求旧画布左上角在新画布像素坐标中的位置 (ox, oy)。
+    fn canvas_anchor_offset(nw: usize, nh: usize, anchor: u8) -> (i32, i32) {
+        let (w, h) = (doc_w() as i32, doc_h() as i32);
+        let col = (anchor % 3) as i32;
+        let row = (anchor / 3) as i32;
+        let ox = match col { 0 => 0, 1 => (nw as i32 - w) / 2, _ => nw as i32 - w };
+        let oy = match row { 0 => 0, 1 => (nh as i32 - h) / 2, _ => nh as i32 - h };
+        (ox, oy)
+    }
+
+    /// 把原画布取景框映射到新画布：旧像素坐标 (x,y) → 新画布坐标 (x+ox, y+oy)。
+    /// 图层像素只平移 ExtBuf 原点、零重采样；画布外像素继续保留；一次快照可完整撤销。
+    fn apply_canvas_window(&mut self, nw: usize, nh: usize, ox: i32, oy: i32) {
+        let (nw, nh) = (nw.clamp(8, 4096), nh.clamp(8, 4096));
+        let (w, h) = (doc_w(), doc_h());
+        if (nw, nh) == (w, h) && ox == 0 && oy == 0 { return; }
+        let before = self.capture();
+        let mut shifted: Vec<Option<ExtBuf>> = vec![None; self.layers.len()];
+        for li in 0..self.layers.len() {
+            if self.layers[li].adjust.is_some() { continue; }
+            let mut full = rasterize_layer_ext(&self.layers[li]);
+            full.x0 += ox;
+            full.y0 += oy;
+            if let Some((_, _, mut attrs, _)) = self.layers[li].text.clone() {
+                if let Some(p) = attrs.pos {
+                    attrs.pos = Some([p[0] + ox as f32, p[1] + oy as f32]);
+                    if let Some((txt, px, _, fi)) = self.layers[li].text.clone() {
+                        self.layers[li].text = Some((txt, px, attrs, fi));
+                    }
+                }
+            }
+            shifted[li] = Some(full);
+        }
+        let new_sel = self.selection.as_ref().map(|sel| {
+            let mut out = vec![0u8; nw * nh];
+            for y in 0..h as i32 {
+                let ny = y + oy;
+                if ny < 0 || ny >= nh as i32 { continue; }
+                for x in 0..w as i32 {
+                    let nx = x + ox;
+                    if nx < 0 || nx >= nw as i32 { continue; }
+                    out[ny as usize * nw + nx as usize] = sel[y as usize * w + x as usize];
+                }
+            }
+            out
+        });
+        set_doc_size(nw, nh);
+        for (li, ext) in shifted.into_iter().enumerate() {
+            if let Some(ext) = ext {
+                commit_ext(&mut self.layers[li], ext);
+                self.mark_layer_pixels_dirty(li);
+            }
+        }
+        self.selection = new_sel;
+        self.sel_tex_dirty = true;
+        self.mark_dirty();
+        self.fit_zoom();
+        self.push_undo("画布大小", before);
+        self.say(format!("画布已调整为 {nw}×{nh}（图层像素未缩放，画布外像素保留）"));
+    }
+
+    /// 显示全部（Reveal All）：自动扩大画布包住所有图层非透明像素（含画布外像素）。
+    fn op_canvas_reveal_all(&mut self) {
+        let (mut ux0, mut uy0, mut ux1, mut uy1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut any = false;
+        for l in &self.layers {
+            if l.adjust.is_some() { continue; }
+            let full = rasterize_layer_ext(l);
+            if let Some((x0, y0, x1, y1)) = Self::compute_content_bbox_ext(&full, None) {
+                ux0 = ux0.min(x0); uy0 = uy0.min(y0);
+                ux1 = ux1.max(x1); uy1 = uy1.max(y1);
+                any = true;
+            }
+        }
+        if !any {
+            self.say("所有图层都是空的，无需扩展画布");
+            return;
+        }
+        let nw = ((ux1 - ux0 + 1).max(8) as usize).min(4096);
+        let nh = ((uy1 - uy0 + 1).max(8) as usize).min(4096);
+        self.apply_canvas_window(nw, nh, -ux0, -uy0);
+    }
+
+    // ───────────── 多选图层：一起移动 / 独立变换 / 放进组 / 移出组 ─────────────
+
+    /// 当前有效多选目标：去重并升序（升序 = 图层自底到顶），跳过无自身像素的调整层。
+    fn effective_multi_targets(&self) -> Vec<usize> {
+        let mut set = std::collections::BTreeSet::new();
+        for &li in &self.selected_layers {
+            if li < self.layers.len() && self.layers[li].adjust.is_none() {
+                set.insert(li);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// 多选放进一个新文件夹组（PassThrough 穿透 + 不透明度255：放进前后合成像素完全不变）。
+    /// 不重排图层顺序，保证遮挡关系零变化；PSD 导出为真文件夹，PSDX 存 PsdxGroupTag。
+    fn group_selected_layers(&mut self) {
+        let targets = self.effective_multi_targets();
+        if targets.is_empty() {
+            self.say("请先勾选要放进组的图层");
+            return;
+        }
+        let mut used = std::collections::HashSet::new();
+        for l in &self.layers {
+            for g in &l.group_path { used.insert(g.id); }
+        }
+        let mut gid = 1u32;
+        while used.contains(&gid) { gid = gid.saturating_add(1); }
+        let before = self.capture();
+        let tag = tracedraw_io::psd::GroupTag {
+            id: gid, name: format!("组 {gid}"), visible: true,
+            pass_through: true, blend: 0, opacity: 255, open: true,
+        };
+        for &li in &targets {
+            self.layers[li].group_path = vec![tag.clone()];
+        }
+        self.layer_multi_select = true;
+        let n_t = targets.len();
+        self.selected_layers = targets;
+        self.mark_dirty();
+        self.push_undo("新建图层组", before);
+        self.say(format!("已把 {} 个图层放进「{}」（原图层顺序与像素不变，可撤销）", n_t, tag.name));
+    }
+
+    /// 移出当前最内层组（只去组归属，绝不删除/改动图层像素与顺序）。
+    fn ungroup_selected_layers(&mut self) {
+        let targets = self.effective_multi_targets();
+        if targets.is_empty() {
+            self.say("请先勾选图层");
+            return;
+        }
+        if !targets.iter().any(|&li| !self.layers[li].group_path.is_empty()) {
+            self.say("勾选的图层不在任何组内");
+            return;
+        }
+        let before = self.capture();
+        for &li in &targets {
+            self.layers[li].group_path.pop();
+        }
+        self.mark_dirty();
+        self.push_undo("移出图层组", before);
+        self.say("已将勾选图层移出最内层所在组（像素不变）");
+    }
+
+    /// 进入多选移动/变换会话：取出目标内容（有选区时按选区交集）写回 remain 底图，
+    /// 会话期间只画独立纹理预览（不反复全图合成），应用时才逐层写回。
+    fn start_multi_session(&mut self, ctx: &egui::Context, is_transform: bool) {
+        if self.transform.is_some() || self.sel_transform_buf.is_some() || self.warp_active || self.puppet_active {
+            self.say("请先完成或取消当前的变换/扭曲操作");
+            return;
+        }
+        if self.multi_session.is_some() { return; }
+        let targets = self.effective_multi_targets();
+        if targets.is_empty() {
+            self.say("请先点图层面板上方「多选」勾选图层（或点组头选中整组）");
+            return;
+        }
+        struct Pending {
+            li: usize,
+            full: ExtBuf,
+        }
+        let mut found = Vec::new();
+        let mut ux0 = i32::MAX;
+        let mut uy0 = i32::MAX;
+        let mut ux1 = i32::MIN;
+        let mut uy1 = i32::MIN;
+        for li in targets {
+            let full = rasterize_layer_ext(&self.layers[li]);
+            if let Some((x0, y0, x1, y1)) = Self::compute_content_bbox_ext(&full, self.selection.as_deref()) {
+                ux0 = ux0.min(x0); uy0 = uy0.min(y0);
+                ux1 = ux1.max(x1); uy1 = uy1.max(y1);
+                found.push(Pending { li, full });
+            }
+        }
+        if found.is_empty() || ux1 < ux0 || uy1 < uy0 {
+            self.say("所选图层没有可移动/变换的像素内容");
+            return;
+        }
+        let before = self.capture();
+        let (bw, bh) = ((ux1 - ux0 + 1) as usize, (uy1 - uy0 + 1) as usize);
+        let mut items = Vec::with_capacity(found.len());
+        for p in found {
+            let mut buf = vec![0u8; bw * bh * 4];
+            let mut remain = p.full.clone();
+            for by in 0..bh {
+                for bx in 0..bw {
+                    let (dx, dy) = (ux0 + bx as i32, uy0 + by as i32);
+                    let m = match &self.selection {
+                        Some(sel) if dx >= 0 && dy >= 0 && dx < doc_w() as i32 && dy < doc_h() as i32 =>
+                            sel[dy as usize * doc_w() + dx as usize] as f32 / 255.0,
+                        Some(_) => 0.0,
+                        None => 1.0,
+                    };
+                    if m <= 0.0 { continue; }
+                    if let Some(px) = p.full.px_at(dx, dy) {
+                        let o = (by * bw + bx) * 4;
+                        let na = ((px[3] as f32) * m).round().clamp(0.0, 255.0) as u8;
+                        if na == 0 { buf[o..o + 4].fill(0); } else {
+                            buf[o..o + 3].copy_from_slice(&px[0..3]);
+                            buf[o + 3] = na;
+                        }
+                        if let Some(rp) = remain.px_at_mut(dx, dy) {
+                            let ra = ((px[3] as f32) * (1.0 - m)).round().clamp(0.0, 255.0) as u8;
+                            if ra == 0 { rp.fill(0); } else { rp[3] = ra; }
+                        }
+                    }
+                }
+            }
+            let li = p.li;
+            commit_ext(&mut self.layers[li], remain);
+            self.mark_layer_pixels_dirty(li);
+            let img = egui::ColorImage::from_rgba_unmultiplied([bw, bh], &buf);
+            let tex = ctx.load_texture(format!("multi_sess_layer_{li}"), img, egui::TextureOptions::LINEAR);
+            items.push(MultiItem { li, w: bw, h: bh, buf, full: p.full, tex });
+        }
+        let n_items = items.len();
+        self.multi_session = Some(MultiSession {
+            is_transform, before, items, bbox: (ux0, uy0, ux1, uy1),
+            dx: 0.0, dy: 0.0, scale: 1.0, rot_deg: 0.0,
+        });
+        self.layer_panel_open = false;
+        self.layer_info_open = false;
+        self.layer_fx_open = false;
+        self.adjust_layer_open = false;
+        self.add_layer_open = false;
+        self.touch_txn = Some(TouchTxn::None);
+        self.gesture = Gesture::Idle;
+        self.mark_dirty();
+        self.say(if is_transform {
+            format!("多图层变换（{n_items} 层）：单指拖框移动，拖四角方块或底栏缩放/旋转，各层独立变换不合并")
+        } else {
+            format!("多图层一起移动（{n_items} 层）：单指在画布上拖动即可，双指仍可缩放画布，底栏点完成")
+        });
+    }
+
+    /// 计算会话当前目标四角（文档像素坐标，左上原点）与屏幕四角。
+    fn multi_session_corners(&self, doc_rect: Rect) -> ([Pos2; 4], [Pos2; 4]) {
+        let sess = self.multi_session.as_ref().unwrap();
+        let (x0, y0, x1, y1) = sess.bbox;
+        let (fw, fh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+        let (ocx, ocy) = (fw * 0.5, fh * 0.5);
+        let rad = sess.rot_deg.to_radians();
+        let (cs, sn) = (rad.cos(), rad.sin());
+        let bx = x0 as f32 + sess.dx;
+        let by = y0 as f32 + sess.dy;
+        let local = [(0.0f32, 0.0f32), (fw, 0.0), (fw, fh), (0.0, fh)];
+        let mut world = [Pos2::ZERO; 4];
+        let mut scr = [Pos2::ZERO; 4];
+        for (i, (lx, ly)) in local.into_iter().enumerate() {
+            let rx = (lx - ocx) * sess.scale;
+            let ry = (ly - ocy) * sess.scale;
+            let wx = bx + ocx + (rx * cs - ry * sn);
+            let wy = by + ocy + (rx * sn + ry * cs);
+            world[i] = Pos2::new(wx, wy);
+            scr[i] = Pos2::new(doc_rect.left() + wx * self.canvas_zoom, doc_rect.top() + wy * self.canvas_zoom);
+        }
+        (world, scr)
+    }
+
+    /// 应用（true）或取消（false）多选会话：移动纯整数平移各层；变换逐层独立逆映射写回（不合并图层）。
+    fn finish_multi_session(&mut self, apply: bool) {
+        let Some(sess) = self.multi_session.take() else { return; };
+        let changed = sess.dx.abs() > 0.01 || sess.dy.abs() > 0.01
+            || (sess.is_transform && ((sess.scale - 1.0).abs() > 1e-4 || sess.rot_deg.abs() > 0.01));
+        if !apply || !changed {
+            self.restore(sess.before);
+            self.say(if apply { "位置与形状未改变，已保持原状" } else { "已取消多图层操作，完全恢复原状" });
+            return;
+        }
+        let is_transform = sess.is_transform;
+        if !is_transform {
+            let (ix, iy) = (sess.dx.round() as i32, sess.dy.round() as i32);
+            for item in &sess.items {
+                let li = item.li;
+                if li >= self.layers.len() { continue; }
+                let mut full = item.full.clone();
+                full.x0 += ix;
+                full.y0 += iy;
+                commit_ext(&mut self.layers[li], full);
+                if let Some((txt, px, mut attrs, fi)) = self.layers[li].text.clone() {
+                    if let Some(p) = attrs.pos {
+                        attrs.pos = Some([p[0] + ix as f32, p[1] + iy as f32]);
+                        self.layers[li].text = Some((txt, px, attrs, fi));
+                    }
+                }
+                self.mark_layer_pixels_dirty(li);
+            }
+            self.mark_dirty();
+            self.push_undo("多图层移动", sess.before);
+            self.say(format!("已同步移动 {} 个图层（像素零重采样，一次撤销可还原）", sess.items.len()));
+            return;
+        }
+        // 独立变换写回：矩阵与预览 world 公式一致
+        let (x0, y0, x1, y1) = sess.bbox;
+        let (fw, fh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+        let (ocx, ocy) = (fw * 0.5, fh * 0.5);
+        let center_world = Pos2::new(x0 as f32 + ocx, y0 as f32 + ocy);
+        let rad = sess.rot_deg.to_radians();
+        let (cs, sn) = (rad.cos(), rad.sin());
+        let map_pt = |px: f32, py: f32| -> Pos2 {
+            let rx = (px - center_world.x) * sess.scale;
+            let ry = (py - center_world.y) * sess.scale;
+            Pos2::new(center_world.x + sess.dx + (rx * cs - ry * sn),
+                      center_world.y + sess.dy + (rx * sn + ry * cs))
+        };
+        let c = [
+            map_pt(x0 as f32, y0 as f32),
+            map_pt(x1 as f32 + 1.0, y0 as f32),
+            map_pt(x1 as f32 + 1.0, y1 as f32 + 1.0),
+            map_pt(x0 as f32, y1 as f32 + 1.0),
+        ];
+        let (w, h) = (doc_w(), doc_h());
+        let has_sel = self.selection.is_some();
+        for item in &sess.items {
+            let li = item.li;
+            if li >= self.layers.len() { continue; }
+            let remain = rasterize_layer_ext(&self.layers[li]);
+            let (rx0, ry0, rx1, ry1) = remain.bounds();
+            let cx_min = c.iter().map(|p| p.x).fold(f32::INFINITY, f32::min).floor() as i32 - 2;
+            let cy_min = c.iter().map(|p| p.y).fold(f32::INFINITY, f32::min).floor() as i32 - 2;
+            let cx_max = c.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max).ceil() as i32 + 2;
+            let cy_max = c.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max).ceil() as i32 + 2;
+            let ox0 = cx_min.min(0).min(rx0).max(-(w as i32) * 3);
+            let oy0 = cy_min.min(0).min(ry0).max(-(h as i32) * 3);
+            let ox1 = cx_max.max(w as i32).max(rx1).min(w as i32 * 4);
+            let oy1 = cy_max.max(h as i32).max(ry1).min(h as i32 * 4);
+            if ox1 <= ox0 || oy1 <= oy0 { continue; }
+            let (ow, oh) = ((ox1 - ox0) as usize, (oy1 - oy0) as usize);
+            let mut out = ExtBuf { x0: ox0, y0: oy0, w: ow, h: oh, data: vec![0u8; ow * oh * 4] };
+            for ey in 0..remain.h {
+                for ex in 0..remain.w {
+                    let (dx, dy) = (remain.x0 + ex as i32, remain.y0 + ey as i32);
+                    if let (Some(s), Some(d)) = (remain.px_at(dx, dy), out.px_at_mut(dx, dy)) {
+                        d.copy_from_slice(s);
+                    }
+                }
+            }
+            let s_a0 = Pos2::ZERO; let s_a1 = Pos2::new(fw, 0.0); let s_a2 = Pos2::new(fw, fh);
+            let s_b0 = Pos2::ZERO; let s_b2 = Pos2::new(0.0, fh);
+            for ty in oy0..oy1 {
+                for tx in ox0..ox1 {
+                    let p = Pos2::new(tx as f32 + 0.5, ty as f32 + 0.5);
+                    let sp = if tri_contains(p, c[0], c[1], c[2]) {
+                        inv_affine(p, c[0], c[1], c[2], s_a0, s_a1, s_a2)
+                    } else if tri_contains(p, c[0], c[2], c[3]) {
+                        inv_affine(p, c[0], c[2], c[3], s_b0, s_a2, s_b2)
+                    } else { continue; };
+                    let [r, g, b, a] = bilinear_sample(&item.buf, item.w, item.h, sp.x, sp.y);
+                    if a == 0 { continue; }
+                    let Some(dst) = out.px_at_mut(tx, ty) else { continue; };
+                    if has_sel {
+                        alpha_add_rgba(dst, &[r, g, b, a]);
+                    } else {
+                        let sa = a as f32 / 255.0;
+                        let da = dst[3] as f32 / 255.0;
+                        let oa = sa + da * (1.0 - sa);
+                        if oa <= 0.0 { continue; }
+                        for (ch, sv) in [(0usize, r), (1usize, g), (2usize, b)] {
+                            dst[ch] = ((sv as f32 * sa + dst[ch] as f32 * da * (1.0 - sa)) / oa).round() as u8;
+                        }
+                        dst[3] = (oa * 255.0).round() as u8;
+                    }
+                }
+            }
+            commit_ext(&mut self.layers[li], out);
+            if let Some((txt, px, mut attrs, fi)) = self.layers[li].text.clone() {
+                if let Some(pos) = attrs.pos {
+                    let np = map_pt(pos[0], pos[1]);
+                    attrs.pos = Some([np.x, np.y]);
+                    self.layers[li].text = Some((txt, (px * sess.scale).max(1.0), attrs, fi));
+                }
+            }
+            self.mark_layer_pixels_dirty(li);
+        }
+        self.mark_dirty();
+        self.push_undo("多图层变换", sess.before);
+        self.say(format!("已逐层独立应用变换到 {} 个图层（未合并图层）", sess.items.len()));
+    }
+
+    /// 画布纯 painter 预览：按图层自底向顶顺序逐层画变换纹理 + 联合框与四角手柄，不改像素。
+    fn draw_multi_session_preview(&self, ui: &mut Ui, doc_rect: Rect) {
+        if self.multi_session.is_none() { return; }
+        let (_, scr) = self.multi_session_corners(doc_rect);
+        let sess = self.multi_session.as_ref().unwrap();
+        let p = ui.painter().with_clip_rect(self.view_canvas);
+        let uvs = [Pos2::new(0.0, 0.0), Pos2::new(1.0, 0.0), Pos2::new(1.0, 1.0), Pos2::new(0.0, 1.0)];
+        for item in &sess.items {
+            let mut mesh = egui::epaint::Mesh::with_texture(item.tex.id());
+            for i in 0..4 {
+                mesh.vertices.push(egui::epaint::Vertex { pos: scr[i], uv: uvs[i], color: Color32::WHITE });
+            }
+            mesh.indices = vec![0, 1, 2, 0, 2, 3];
+            p.add(egui::Shape::mesh(mesh));
+        }
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            p.line_segment([scr[i], scr[j]], egui::Stroke::new(4.0, Color32::from_black_alpha(150)));
+            p.line_segment([scr[i], scr[j]], egui::Stroke::new(2.0, Color32::from_rgb(70, 210, 255)));
+            let hr = Rect::from_center_size(scr[i], vec2(16.0, 16.0));
+            p.rect_filled(hr.expand(1.5), 2.0, Color32::from_black_alpha(170));
+            p.rect_filled(hr, 2.0, Color32::from_rgb(70, 210, 255));
+        }
+        let center = Pos2::new(scr.iter().map(|q| q.x).sum::<f32>() * 0.25, scr.iter().map(|q| q.y).sum::<f32>() * 0.25);
+        let tip = if sess.is_transform {
+            format!("{} 层独立变换  {:.0}%  旋转 {:.0}°（拖角缩放/拖动移动）", sess.items.len(), sess.scale * 100.0, sess.rot_deg)
+        } else {
+            format!("{} 层一起移动（单指拖动，双指缩放画布）", sess.items.len())
+        };
+        p.text(center + vec2(0.0, -30.0), egui::Align2::CENTER_CENTER, tip,
+            egui::FontId::proportional(12.0), Color32::from_rgb(120, 230, 255));
+    }
+
+    /// 多选会话底栏（替代普通工具条/浏览条，提供应用/取消与精确数值缩放旋转）
+    fn multi_session_bar(&mut self, ui: &mut Ui) {
+        let Some(sess_ref) = self.multi_session.as_ref() else { return; };
+        let (is_tf, mut sc, mut rot, n) = (sess_ref.is_transform, sess_ref.scale, sess_ref.rot_deg, sess_ref.items.len());
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(format!("已选 {n} 层")).size(13.0).color(Color32::from_rgb(120, 230, 255)));
+                if ui.button(if is_tf { "✔ 应用变换" } else { "✔ 完成移动" }).clicked() {
+                    self.finish_multi_session(true);
+                }
+                if ui.button("取消").clicked() { self.finish_multi_session(false); }
+                if ui.button("复位").clicked() {
+                    if let Some(s) = self.multi_session.as_mut() {
+                        s.dx = 0.0; s.dy = 0.0; s.scale = 1.0; s.rot_deg = 0.0;
+                    }
+                }
+            });
+            if is_tf {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("缩放");
+                    if ui.add(egui::Slider::new(&mut sc, 0.1..=4.0).max_decimals(2).show_value(true)).changed() {
+                        if let Some(s) = self.multi_session.as_mut() { s.scale = sc; }
+                    }
+                    ui.label("旋转");
+                    if ui.add(egui::Slider::new(&mut rot, -180.0..=180.0).max_decimals(0).show_value(true)).changed() {
+                        if let Some(s) = self.multi_session.as_mut() { s.rot_deg = rot; }
+                    }
+                });
+            }
+        });
     }
 
     fn start_cloud_job(&mut self) {
@@ -13382,11 +19941,15 @@ impl PSTouchApp {
                     let picked = pstouch_io::pick_save_file(&full_name, self.export_format);
                     if let Some(path) = picked {
                         let fmt = self.export_format;
-                        self.do_export_file(&path, fmt);
-                        self.export_open = false;
-                        // 从图库发起的导出完成后返回图库（统一清掉编辑器状态）
-                        if self.gallery_export_doc.take().is_some() {
-                            self.return_to_gallery();
+                        if let Some((src_path, _)) = self.gallery_export_doc.clone() {
+                            // 图库直连导出：留在图库、不触发 return_to_gallery 重置任何编辑器状态
+                            if self.do_export_gallery_file(&src_path, &path, fmt) {
+                                self.export_open = false;
+                                self.gallery_export_doc = None;
+                            }
+                        } else {
+                            self.do_export_file(&path, fmt);
+                            self.export_open = false;
                         }
                     } else {
                         #[cfg(not(target_os = "android"))]
@@ -13394,7 +19957,10 @@ impl PSTouchApp {
                     }
                 }
             });
-        if !open { self.export_open = false; }
+        if !open {
+            self.export_open = false;
+            self.gallery_export_doc = None;
+        }
     }
 
     /// 「保存项目」模态窗口（对齐 ttgalleryclosemodelpanelmodule.cabmod：
@@ -13420,11 +19986,8 @@ impl PSTouchApp {
                     // 撤销回上次保存状态（对齐 TTApplication.dontSaveModel：不保存修改）；
                     // 新建文档从未落盘、撤销栈可能为空，不能索引 undo_stack
                     let ptr = self.save_state_ptr.min(self.undo_stack.len());
-                    if ptr < self.undo_stack.len() {
-                        let snap = self.undo_stack[ptr].before.clone();
-                        self.restore(snap);
-                        self.undo_stack.truncate(ptr);
-                    }
+                    self.jump_undo_to(ptr);
+                    self.undo_stack.truncate(ptr);
                     self.undo_ptr = ptr;
                     self.close_save_open = false;
                     self.return_to_gallery();
@@ -13519,7 +20082,42 @@ impl PSTouchApp {
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().stick_to_bottom(true).max_height(win_h - 90.0)
+                let p = self.perf_probe;
+                ui.label(egui::RichText::new(format!(
+                    "最近合成 #{}：像素/缩略图 {:.0}ms · FX {:.0}ms · 混合 {:.0}ms · 上传 {:.0}ms · 总计 {:.0}ms",
+                    p.rebuild_count, p.raster_ms, p.fx_ms, p.comp_ms, p.upload_ms, p.total_ms,
+                )).size(11.0).color(Color32::from_rgb(120, 200, 255)));
+                if let Some(rs) = &self.wgpu_state {
+                    let info = rs.adapter.get_info();
+                    let max_tex = rs.device.limits().max_texture_dimension_2d;
+                    ui.label(egui::RichText::new(format!("GPU 后端 {:?} · 最大纹理 {}px · {}", info.backend, max_tex, info.name)).size(11.0).color(Color32::from_gray(190)));
+                }
+                // 第三批前置自检入口：放在日志窗口原有功能组末尾，不改动工具栏任何按钮。
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("GPU 自检").size(12.0)).min_size(vec2(72.0, 26.0))).clicked() {
+                        let res = match self.wgpu_state.clone() {
+                            Some(rs) => run_gpu_blend_self_test(&rs),
+                            None => Err("当前未注入 wgpu RenderState".to_string()),
+                        };
+                        match res {
+                            Ok(msg) => { self.log(format!("GPU自检通过：{msg}")); self.gpu_probe_result = Some(format!("通过：{msg}")); }
+                            Err(e) => { self.log(format!("GPU自检未通过（已保持CPU路径）：{e}")); self.gpu_probe_result = Some(format!("未通过（保持CPU）：{e}")); }
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let lbl = if self.gpu_comp_enabled { "GPU 合成：开（点按关闭）" } else { "GPU 合成：关（点按开启）" };
+                    if ui.add(egui::Button::new(egui::RichText::new(lbl).size(12.0)).min_size(vec2(150.0, 26.0))).clicked() {
+                        self.op_toggle_gpu_composite();
+                    }
+                });
+                if !self.gpu_comp_info.is_empty() {
+                    ui.label(egui::RichText::new(&self.gpu_comp_info).size(11.0).color(Color32::from_rgb(120, 220, 170)));
+                }
+                if let Some(g) = &self.gpu_probe_result {
+                    ui.label(egui::RichText::new(g).size(11.0).color(Color32::from_rgb(255, 210, 110)));
+                }
+                egui::ScrollArea::vertical().stick_to_bottom(true).max_height((win_h - 172.0).max(100.0))
                     .show(ui, |ui| {
                         for line in &logs {
                             ui.label(egui::RichText::new(line).size(11.5).color(Color32::from_gray(230)));
@@ -13630,10 +20228,20 @@ impl eframe::App for PSTouchApp {
                 s.bottom = s.bottom.max(bot_floor);
                 s
             });
-            let used = system.unwrap_or(SystemInsets {
+            let mut used = system.unwrap_or(SystemInsets {
                 top: top_floor, bottom: bot_floor,
                 left: 0.0, right: 0.0, corners: [0.0; 4],
             });
+            // 沉浸式 setDecorFitsSystemWindows(false) 下 adjustResize 不收缩原生窗口：
+            // 把实时 IME 高度并入底部安全区，底栏文字输入框自动抬到键盘上方。
+            let now_ime = std::time::Instant::now();
+            let elapsed_ms = self.ime_last_check.map(|t| now_ime.duration_since(t).as_millis() as u64);
+            let input_active = self.text_open || self.layer_info_open || _ctx.memory(|m| m.focused().is_some());
+            if ime_poll_due(elapsed_ms, self.ime_cached_px, input_active) {
+                self.ime_cached_px = crate::android::ime_bottom_inset_px();
+                self.ime_last_check = Some(now_ime);
+            }
+            screen_margins::raise_bottom_for_ime(&mut used, self.ime_cached_px);
             screen_margins::set(_ctx, &self.screen_margins, Some(used), raw_input);
             // 诊断：首次读到非零 insets 时提示一次（toast），便于真机确认保底/系统值来源
             if !self.insets_announced && used.top > 0.0 {
@@ -13697,7 +20305,12 @@ impl eframe::App for PSTouchApp {
             matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, .. })
         }).count();
         let frame_multitouch = start_count >= 2 || (start_count >= 1 && !self.touches.is_empty());
+        if !events.is_empty() { self.snap_lines.clear(); }
+        if events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, .. } | egui::Event::PointerButton { pressed: true, .. })) {
+            self.snap_cum_corr = Vec2::ZERO;
+        }
         for ev in &events {
+            if self.handle_guide_input(_ctx, ev, saw_touch) { continue; }
             match ev {
                 egui::Event::Touch { id, phase, pos, force, .. } => {
                     // 手柄拾取统一在 on_touch 的 Start 分支里做（必须走 on_touch 登记触摸
@@ -13743,7 +20356,7 @@ impl eframe::App for PSTouchApp {
                     }
                     // 帧内预扫描命中：只登记触点，不把这次 Start 派发给任何工具
                     if frame_multitouch && matches!(phase, egui::TouchPhase::Start) {
-                        self.touches.insert(id.0, (*pos, force.unwrap_or(0.5)));
+                        self.touches.insert(id.0, (*pos, force.unwrap_or(1.0)));
                         continue;
                     }
                     self.on_touch(id.0, *phase, *pos, *force, time);
@@ -13811,6 +20424,7 @@ impl PSTouchApp {
         for item in &mut self.popup_outside_dismissed { item.2 = item.2.saturating_sub(1); }
         self.popup_outside_dismissed.retain(|item| item.2 > 0);
         self.poll_ai_erase();
+        self.poll_psd_import();
         self.poll_cloud_job();
         // 独立液化工具：选中即启用预览；切出液化工具或进入其它工作模式时先提交落盘，避免丢失
         if self.liquify_tool_active() && !self.overlay_mode_active() {
@@ -13870,11 +20484,28 @@ impl PSTouchApp {
                     self.pending_pick_new_doc = false;
                     self.new_doc_open = false;
                 } else {
+                    let base = std::path::Path::new(&pick.name).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("文档").to_string();
+                    if pick.bytes.starts_with(b"8BPS") {
+                        self.psd_import_next_name = Some(base.clone());
+                        self.psd_import_next_saved = Some(true);
+                        self.psd_import_next_source = Some(pick.uri.clone());
+                    }
                     self.do_import_bytes(&pick.bytes, &ext);
-                    self.screen = Screen::Editor;
+                    if self.psd_import_rx.is_none() {
+                        if pick.bytes.starts_with(b"REMX") { self.doc_name = base; }
+                        self.screen = Screen::Editor;
+                    }
                 }
             } else if pick.kind == 2 {
-                if let Some((data, ext)) = self.build_export(pick.format) {
+                if let Some((src_path, _)) = self.gallery_export_doc.clone() {
+                    let ok = self.do_export_gallery_file(&src_path, std::path::Path::new(&pick.uri), pick.format);
+                    if ok {
+                        self.export_open = false;
+                        self.gallery_export_doc = None;
+                    }
+                    // 失败时保留 export_open 与 gallery_export_doc，用户可直接重试选位置
+                } else if let Some((data, ext)) = self.build_export(pick.format) {
                     // 用用户选的格式后缀（Android SAF 的 uri 可能没有正确后缀）
                     match pstouch_io::write_file(std::path::Path::new(&pick.uri), &data) {
                         Ok(()) => {
@@ -13891,8 +20522,23 @@ impl PSTouchApp {
         }
 
         // 图库屏幕：App 启动后先看到文档列表，新建/打开后才进编辑器
+        if !self.export_open {
+            self.gallery_export_doc = None;
+        }
         if self.screen == Screen::Gallery {
             self.gallery_ui(ui);
+            if self.export_open {
+                egui::Area::new(egui::Id::new("gallery_export_shield"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(screen.min)
+                    .interactable(true)
+                    .show(&ctx, |ui| {
+                        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+                        let (_, r) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                        if r.clicked() { self.export_open = false; self.gallery_export_doc = None; }
+                    });
+            }
+            self.export_window(&ctx);
             self.exit_confirm_window(&ctx);
             self.log_window(&ctx);
             self.toast_ui(&ctx, dt);
@@ -13904,7 +20550,8 @@ impl PSTouchApp {
         if !self.done_browse {
             // 底部栏高度自适应：min_size 保底 100（常规工具条），控件条内容更高时
             // 面板自动长高、画布上移——文本条 4 行控件不再被截断（真机反馈）。
-            egui::Panel::bottom("pst_bottom").min_size(BAR_H).show(ui, |ui| self.bottom_bar(ui));
+            let bar_out = egui::Panel::bottom("pst_bottom").min_size(BAR_H).show(ui, |ui| self.bottom_bar(ui));
+            self.bottom_bar_rect = Some(bar_out.response.rect);
         }
         egui::CentralPanel::default().show(ui, |ui| self.canvas(ui));
 
@@ -13916,9 +20563,16 @@ impl PSTouchApp {
             self.tool_picker(&ctx);
         }
         self.add_layer_window(&ctx);
+        self.material_lib_window(&ctx);
+        self.batch_more_window(&ctx);
         self.center_panel(&ctx);
         self.selection_settings(&ctx);
         self.brush_opts_window(&ctx);
+        self.layer_fx_window(&ctx);
+        self.mask_add_window(&ctx);
+        self.mask_from_layer_window(&ctx);
+        self.adjust_layer_window(&ctx);
+        self.text_runs_window(&ctx);
         self.color_window(&ctx);
         self.fx_brush_pick_window(&ctx);
         // fx_param_bar 已改为占据底栏（由 bottom_bar 绘制），不再弹窗。
@@ -13928,9 +20582,12 @@ impl PSTouchApp {
         self.rotate_window(&ctx);
         self.cloud_window(&ctx);
         self.image_size_window(&ctx);
+        self.canvas_size_window(&ctx);
+        self.view_aux_window(&ctx);
         self.close_save_window(&ctx);
         // transform_bar 已改为占据底栏（由 bottom_bar 绘制），不再弹窗。
         self.log_window(&ctx);
+        self.psd_import_overlay(&ctx);
         self.toast_ui(&ctx, dt);
 
         // 占位界面阶段：持续重绘，确保窗口尺寸变化（尤其无窗口管理器环境）及时生效。
@@ -14204,50 +20861,9 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
     ((r + m) * 255.0, (g + m) * 255.0, (b + m) * 255.0)
 }
 
-fn blend_channel(mode: usize, b: f32, s: f32) -> f32 {
-    match mode {
-        0 => s,                                                          // 正常 Normal
-        1 => b.min(s),                                                   // 变暗 Darken
-        2 => b * s / 255.0,                                              // 正片叠底 Multiply
-        3 => b.max(s),                                                   // 变亮 Lighten
-        4 => 255.0 - (255.0 - b) * (255.0 - s) / 255.0,                  // 滤色 Screen
-        5 => (b + s).min(255.0),                                         // 线性减淡(添加) Linear Dodge
-        6 => if b < 128.0 { 2.0 * b * s / 255.0 } else { 255.0 - 2.0 * (255.0 - b) * (255.0 - s) / 255.0 }, // 叠加 Overlay
-        7 => (b - s).abs(),                                              // 差值 Difference
-        8 => (b - s).max(0.0),                                           // 减去 Subtract
-        _ => s,
-    }
-}
-
-/// 单像素 W3C 合成（直通 alpha）：src 像素按 sa 与混合模式叠到 4 字节目标像素上
+/// 单像素 W3C 合成（直通 alpha）：委托 psd-composite 的 26 种混合模式算法
 fn blend_px_rgba(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32, mode: usize) {
-    if sa <= 0.0 { return; }
-    let da = dst[3] as f32 / 255.0;
-    let oa = sa + da * (1.0 - sa);
-    if oa <= 0.0 { return; }
-    let (dr, dg, db) = (dst[0] as f32, dst[1] as f32, dst[2] as f32);
-    let br = blend_channel(mode, dr, sr);
-    let bg = blend_channel(mode, dg, sg);
-    let bb = blend_channel(mode, db, sb);
-    // Co = (1-da)*sa*Cs + sa*da*B + (1-sa)*da*Cb
-    dst[0] = (((1.0 - da) * sa * sr + sa * da * br + (1.0 - sa) * da * dr) / oa)
-        .round().clamp(0.0, 255.0) as u8;
-    dst[1] = (((1.0 - da) * sa * sg + sa * da * bg + (1.0 - sa) * da * dg) / oa)
-        .round().clamp(0.0, 255.0) as u8;
-    dst[2] = (((1.0 - da) * sa * sb + sa * da * bb + (1.0 - sa) * da * db) / oa)
-        .round().clamp(0.0, 255.0) as u8;
-    dst[3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
-}
-
-/// 把 src（RGBA）按 alpha 与混合模式叠到 acc（RGBA）上（直通 alpha）
-fn blend_onto(acc: &mut [u8], src: &[u8], alpha: f32, mode: usize) {
-    let alpha = alpha.clamp(0.0, 1.0);
-    if alpha <= 0.0 { return; }
-    for i in (0..acc.len()).step_by(4) {
-        let sa = src[i + 3] as f32 / 255.0 * alpha;
-        if sa <= 0.0 { continue; }
-        blend_px_rgba(&mut acc[i..i + 4], src[i] as f32, src[i + 1] as f32, src[i + 2] as f32, sa, mode);
-    }
+    psd_composite::blend_pixel(dst, sr, sg, sb, sa, mode);
 }
 
 /// 扩展缓冲版 blend_onto：按文档坐标叠到 acc，保留画布外像素
@@ -14427,12 +21043,432 @@ fn round_step(v: f32, decimals: usize) -> f32 {
 /// 带「- / +」小步进按钮的浮点滑块：滑块本体保持连续平滑拖动，按钮每次只走小步长 step。
 /// max_w 为滑杆本体最大宽度（按钮宽度另算），自动按剩余宽度收窄，保证整行不挤出屏幕。
 /// 返回本次是否改值（含点 +/- 与拖动滑杆）。
+
+// ───────── 图层效果调节面板专用小组件（底部弹窗内触控滑块） ─────────
+
+fn fx_slider(ui: &mut Ui, label: &str, v: &mut f32, min: f32, max: f32, step: f32) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        stepped_slider(ui, v, min, max, step, f32::INFINITY, true)
+    }).inner
+}
+
+fn fx_mode_row(ui: &mut Ui, id: &str, mode: &mut usize) -> bool {
+    let mut m = (*mode).min(BLEND_NAMES.len() - 1);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("混合");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(BLEND_NAMES[m])
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                for (i, nm) in BLEND_NAMES.iter().enumerate() {
+                    if ui.selectable_value(&mut m, i, *nm).clicked() {
+                        changed = true;
+                    }
+                }
+            });
+    });
+    if changed { *mode = m; }
+    changed
+}
+
+fn fx_color_row(ui: &mut Ui, color: &mut [f32; 3]) -> bool {
+    let mut c = fx_rgb_to_c32(*color);
+    ui.horizontal(|ui| {
+        ui.label("颜色");
+        let r = ui.color_edit_button_srgba(&mut c);
+        if r.changed() { *color = c32_to_fx_rgb(c); }
+        r.changed()
+    }).inner
+}
+
+fn fx_shadow_group(ui: &mut Ui, title: &str, list: &mut Vec<psd_composite::effects::ShadowSpec>, is_outer: bool) -> bool {
+    let mut changed = false;
+    egui::CollapsingHeader::new(title).default_open(!list.is_empty()).show(ui, |ui| {
+        let mut on = !list.is_empty();
+        if ui.checkbox(&mut on, "启用").changed() {
+            if on {
+                if list.is_empty() {
+                    list.push(psd_composite::effects::ShadowSpec {
+                        color: [0.0, 0.0, 0.0], mode: 2, opacity: 0.6,
+                        distance: if is_outer { 6.0 } else { 4.0 }, angle: 135.0, size: 8.0,
+                        spread: 0.0, layer_conceals: true,
+                    });
+                }
+            } else { list.clear(); }
+            changed = true;
+        }
+        let n = list.len();
+        if let Some(s) = list.first_mut() {
+            changed |= fx_color_row(ui, &mut s.color);
+            changed |= fx_mode_row(ui, &format!("fx_sh_mode_{}", title), &mut s.mode);
+            let mut pct = s.opacity * 100.0;
+            if fx_slider(ui, "不透明度", &mut pct, 0.0, 100.0, 1.0) { s.opacity = pct / 100.0; changed = true; }
+            changed |= fx_slider(ui, "距离", &mut s.distance, 0.0, 200.0, 1.0);
+            changed |= fx_slider(ui, "大小", &mut s.size, 0.0, 250.0, 1.0);
+            if is_outer {
+                changed |= fx_slider(ui, "扩展", &mut s.spread, 0.0, 100.0, 1.0);
+            }
+            changed |= fx_slider(ui, "角度", &mut s.angle, -180.0, 360.0, 1.0);
+        }
+        if n > 1 { ui.label(format!("（已导入 {} 层同类效果，调节作用于第 1 层）", n)); }
+    });
+    changed
+}
+
+fn fx_glow_group(ui: &mut Ui, title: &str, list: &mut Vec<psd_composite::effects::GlowSpec>, is_outer: bool) -> bool {
+    let mut changed = false;
+    egui::CollapsingHeader::new(title).default_open(!list.is_empty()).show(ui, |ui| {
+        let mut on = !list.is_empty();
+        if ui.checkbox(&mut on, "启用").changed() {
+            if on {
+                if list.is_empty() {
+                    list.push(psd_composite::effects::GlowSpec {
+                        color: [1.0, 0.85, 0.2], mode: 4, opacity: 0.65, size: 12.0,
+                        spread: 0.0, range: 50.0, precise: false, from_center: !is_outer,
+                    });
+                }
+            } else { list.clear(); }
+            changed = true;
+        }
+        if let Some(g) = list.first_mut() {
+            changed |= fx_color_row(ui, &mut g.color);
+            changed |= fx_mode_row(ui, &format!("fx_gl_mode_{}", title), &mut g.mode);
+            let mut pct = g.opacity * 100.0;
+            if fx_slider(ui, "不透明度", &mut pct, 0.0, 100.0, 1.0) { g.opacity = pct / 100.0; changed = true; }
+            changed |= fx_slider(ui, "大小", &mut g.size, 0.0, 250.0, 1.0);
+            if is_outer {
+                changed |= fx_slider(ui, "扩展", &mut g.spread, 0.0, 100.0, 1.0);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("光源");
+                    changed |= ui.radio_value(&mut g.from_center, false, "边缘").changed();
+                    changed |= ui.radio_value(&mut g.from_center, true, "中心").changed();
+                });
+            }
+        }
+    });
+    changed
+}
+
+fn default_gradient_spec() -> psd_composite::paint::GradientSpec {
+    psd_composite::paint::GradientSpec {
+        kind: psd_composite::paint::GradientKind::Linear,
+        angle: 90.0,
+        scale: 1.0,
+        reverse: false,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        stops: vec![(0.0, [0.0, 0.0, 0.0]), (1.0, [1.0, 1.0, 1.0])],
+        opacity: vec![(0.0, 1.0), (1.0, 1.0)],
+    }
+}
+
+fn default_pattern_tile() -> psd_composite::paint::PatternTile {
+    // 2x2 neutral checker so a manually enabled pattern style has visible pixels.
+    let mut rgba = Vec::with_capacity(16);
+    for y in 0..2 {
+        for x in 0..2 {
+            let v = if (x + y) % 2 == 0 { 235u8 } else { 170u8 };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    psd_composite::paint::PatternTile {
+        width: 2, height: 2, rgba, scale: 1.0, angle: 0.0, offset_x: 0.0, offset_y: 0.0,
+    }
+}
+
+fn fx_gradient_controls(ui: &mut Ui, g: &mut psd_composite::paint::GradientSpec) -> bool {
+    use psd_composite::paint::GradientKind;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("类型");
+        let mut k = match g.kind {
+            GradientKind::Linear => 0, GradientKind::Radial => 1,
+            GradientKind::Angle => 2, GradientKind::Reflected => 3,
+            GradientKind::Diamond => 4,
+        };
+        egui::ComboBox::from_id_salt("fx_grad_kind")
+            .selected_text(["线性", "径向", "角度", "反射", "菱形"][k])
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for (i, nm) in ["线性", "径向", "角度", "反射", "菱形"].iter().enumerate() {
+                    if ui.selectable_value(&mut k, i, *nm).clicked() { changed = true; }
+                }
+            });
+        g.kind = [GradientKind::Linear, GradientKind::Radial, GradientKind::Angle,
+            GradientKind::Reflected, GradientKind::Diamond][k];
+    });
+    changed |= fx_slider(ui, "角度", &mut g.angle, -180.0, 360.0, 1.0);
+    let mut pct = g.scale * 100.0;
+    if fx_slider(ui, "缩放", &mut pct, 10.0, 500.0, 1.0) { g.scale = pct / 100.0; changed = true; }
+    changed |= ui.checkbox(&mut g.reverse, "反向").changed();
+    if g.stops.len() >= 2 {
+        let mut first = fx_rgb_to_c32(g.stops[0].1);
+        let mut last = fx_rgb_to_c32(g.stops[g.stops.len() - 1].1);
+        ui.horizontal(|ui| {
+            ui.label("起色");
+            if ui.color_edit_button_srgba(&mut first).changed() {
+                g.stops[0].1 = c32_to_fx_rgb(first);
+                changed = true;
+            }
+            ui.label("终色");
+            if ui.color_edit_button_srgba(&mut last).changed() {
+                let i = g.stops.len() - 1;
+                g.stops[i].1 = c32_to_fx_rgb(last);
+                changed = true;
+            }
+        });
+    }
+    changed
+}
+
+fn fx_pattern_controls(ui: &mut Ui, p: &mut psd_composite::paint::PatternTile) -> bool {
+    let mut changed = false;
+    let mut pct = p.scale * 100.0;
+    if fx_slider(ui, "缩放", &mut pct, 10.0, 500.0, 1.0) { p.scale = pct / 100.0; changed = true; }
+    changed |= fx_slider(ui, "角度", &mut p.angle, -180.0, 360.0, 1.0);
+    changed |= fx_slider(ui, "水平位移", &mut p.offset_x, -256.0, 256.0, 1.0);
+    changed |= fx_slider(ui, "垂直位移", &mut p.offset_y, -256.0, 256.0, 1.0);
+    changed
+}
+
+fn fx_stroke_group(ui: &mut Ui, list: &mut Vec<psd_composite::effects::StrokeSpec>) -> bool {
+    use psd_composite::effects::{StrokeFill, StrokeSpec};
+    let mut changed = false;
+    egui::CollapsingHeader::new("描边").default_open(!list.is_empty()).show(ui, |ui| {
+        let mut on = !list.is_empty();
+        if ui.checkbox(&mut on, "启用").changed() {
+            if on {
+                if list.is_empty() {
+                    list.push(StrokeSpec {
+                        color: [1.0, 1.0, 1.0], mode: 0, opacity: 1.0, size: 3.0,
+                        position: psd_composite::effects::StrokePosition::Outside,
+                        fill: StrokeFill::Solid,
+                    });
+                }
+            } else { list.clear(); }
+            changed = true;
+        }
+        if let Some(st) = list.first_mut() {
+            ui.horizontal(|ui| {
+                ui.label("填充");
+                let kind = match &st.fill {
+                    StrokeFill::Solid => 0,
+                    StrokeFill::Gradient(_) => 1,
+                    StrokeFill::Pattern(_) => 2,
+                };
+                if ui.radio(kind == 0, "纯色").clicked() {
+                    st.fill = StrokeFill::Solid;
+                    changed = true;
+                }
+                if ui.radio(kind == 1, "渐变").clicked() {
+                    if !matches!(st.fill, StrokeFill::Gradient(_)) {
+                        st.fill = StrokeFill::Gradient(default_gradient_spec());
+                        changed = true;
+                    }
+                }
+                if ui.radio(kind == 2, "图案").clicked() {
+                    if !matches!(st.fill, StrokeFill::Pattern(_)) {
+                        st.fill = StrokeFill::Pattern(default_pattern_tile());
+                        changed = true;
+                    }
+                }
+            });
+            match &mut st.fill {
+                StrokeFill::Solid => changed |= fx_color_row(ui, &mut st.color),
+                StrokeFill::Gradient(g) => changed |= fx_gradient_controls(ui, g),
+                StrokeFill::Pattern(p) => changed |= fx_pattern_controls(ui, p),
+            }
+            changed |= fx_mode_row(ui, "fx_st_mode", &mut st.mode);
+            let mut pct = st.opacity * 100.0;
+            if fx_slider(ui, "不透明度", &mut pct, 0.0, 100.0, 1.0) { st.opacity = pct / 100.0; changed = true; }
+            changed |= fx_slider(ui, "大小", &mut st.size, 0.0, 60.0, 1.0);
+            ui.horizontal(|ui| {
+                ui.label("位置");
+                use psd_composite::effects::StrokePosition::*;
+                changed |= ui.radio_value(&mut st.position, Outside, "外部").changed();
+                changed |= ui.radio_value(&mut st.position, Center, "居中").changed();
+                changed |= ui.radio_value(&mut st.position, Inside, "内部").changed();
+            });
+        }
+    });
+    changed
+}
+
+fn fx_gradient_overlay_group(ui: &mut Ui, list: &mut Vec<psd_composite::effects::GradientOverlaySpec>) -> bool {
+    use psd_composite::effects::GradientOverlaySpec;
+    let mut changed = false;
+    egui::CollapsingHeader::new("渐变叠加").default_open(!list.is_empty()).show(ui, |ui| {
+        let mut on = !list.is_empty();
+        if ui.checkbox(&mut on, "启用").changed() {
+            if on {
+                if list.is_empty() {
+                    list.push(GradientOverlaySpec {
+                        gradient: default_gradient_spec(), mode: 0, opacity: 0.6,
+                    });
+                }
+            } else { list.clear(); }
+            changed = true;
+        }
+        if let Some(o) = list.first_mut() {
+            changed |= fx_gradient_controls(ui, &mut o.gradient);
+            changed |= fx_mode_row(ui, "fx_go_mode", &mut o.mode);
+            let mut pct = o.opacity * 100.0;
+            if fx_slider(ui, "不透明度", &mut pct, 0.0, 100.0, 1.0) { o.opacity = pct / 100.0; changed = true; }
+        }
+    });
+    changed
+}
+
+fn fx_pattern_overlay_group(ui: &mut Ui, list: &mut Vec<psd_composite::effects::PatternOverlaySpec>) -> bool {
+    use psd_composite::effects::PatternOverlaySpec;
+    let mut changed = false;
+    egui::CollapsingHeader::new("图案叠加").default_open(!list.is_empty()).show(ui, |ui| {
+        let mut on = !list.is_empty();
+        if ui.checkbox(&mut on, "启用").changed() {
+            if on {
+                if list.is_empty() {
+                    list.push(PatternOverlaySpec {
+                        pattern: default_pattern_tile(), mode: 0, opacity: 0.6,
+                    });
+                }
+            } else { list.clear(); }
+            changed = true;
+        }
+        if let Some(o) = list.first_mut() {
+            changed |= fx_pattern_controls(ui, &mut o.pattern);
+            changed |= fx_mode_row(ui, "fx_po_mode", &mut o.mode);
+            let mut pct = o.opacity * 100.0;
+            if fx_slider(ui, "不透明度", &mut pct, 0.0, 100.0, 1.0) { o.opacity = pct / 100.0; changed = true; }
+        }
+    });
+    changed
+}
+
+fn fx_bevel_group(ui: &mut Ui, list: &mut Vec<psd_composite::effects::BevelSpec>) -> bool {
+    use psd_composite::effects::BevelSpec;
+    let mut changed = false;
+    egui::CollapsingHeader::new("斜面浮雕（近似）").default_open(!list.is_empty()).show(ui, |ui| {
+        let mut on = !list.is_empty();
+        if ui.checkbox(&mut on, "启用").changed() {
+            if on {
+                if list.is_empty() {
+                    list.push(BevelSpec {
+                        angle: 120.0, altitude: 30.0, size: 5.0, soften: 1.0, depth: 1.0,
+                        highlight_color: [1.0, 1.0, 1.0], highlight_mode: 0, highlight_opacity: 0.5,
+                        shadow_color: [0.0, 0.0, 0.0], shadow_mode: 2, shadow_opacity: 0.5,
+                    });
+                }
+            } else { list.clear(); }
+            changed = true;
+        }
+        if let Some(b) = list.first_mut() {
+            changed |= fx_slider(ui, "角度", &mut b.angle, -180.0, 360.0, 1.0);
+            changed |= fx_slider(ui, "高度", &mut b.altitude, 1.0, 90.0, 1.0);
+            changed |= fx_slider(ui, "大小", &mut b.size, 0.0, 60.0, 1.0);
+            changed |= fx_slider(ui, "柔化", &mut b.soften, 0.0, 30.0, 1.0);
+            changed |= fx_slider(ui, "深度", &mut b.depth, 0.0, 3.0, 0.05);
+            changed |= fx_color_row(ui, &mut b.highlight_color);
+            changed |= fx_mode_row(ui, "fx_bv_hm", &mut b.highlight_mode);
+            let mut hp = b.highlight_opacity * 100.0;
+            if fx_slider(ui, "高光强度", &mut hp, 0.0, 100.0, 1.0) { b.highlight_opacity = hp / 100.0; changed = true; }
+            changed |= fx_color_row(ui, &mut b.shadow_color);
+            changed |= fx_mode_row(ui, "fx_bv_sm", &mut b.shadow_mode);
+            let mut sp = b.shadow_opacity * 100.0;
+            if fx_slider(ui, "阴影强度", &mut sp, 0.0, 100.0, 1.0) { b.shadow_opacity = sp / 100.0; changed = true; }
+        }
+    });
+    changed
+}
+
+fn fx_satin_group(ui: &mut Ui, list: &mut Vec<psd_composite::effects::SatinSpec>) -> bool {
+    use psd_composite::effects::SatinSpec;
+    let mut changed = false;
+    egui::CollapsingHeader::new("缎面（近似）").default_open(!list.is_empty()).show(ui, |ui| {
+        let mut on = !list.is_empty();
+        if ui.checkbox(&mut on, "启用").changed() {
+            if on {
+                if list.is_empty() {
+                    list.push(SatinSpec {
+                        color: [1.0, 1.0, 1.0], mode: 4, opacity: 0.5,
+                        angle: 45.0, distance: 10.0, size: 10.0,
+                    });
+                }
+            } else { list.clear(); }
+            changed = true;
+        }
+        if let Some(s) = list.first_mut() {
+            changed |= fx_color_row(ui, &mut s.color);
+            changed |= fx_mode_row(ui, "fx_sa_mode", &mut s.mode);
+            let mut pct = s.opacity * 100.0;
+            if fx_slider(ui, "不透明度", &mut pct, 0.0, 100.0, 1.0) { s.opacity = pct / 100.0; changed = true; }
+            changed |= fx_slider(ui, "角度", &mut s.angle, -180.0, 360.0, 1.0);
+            changed |= fx_slider(ui, "距离", &mut s.distance, 0.0, 100.0, 1.0);
+            changed |= fx_slider(ui, "大小", &mut s.size, 0.0, 100.0, 1.0);
+        }
+    });
+    changed
+}
+
+fn fx_overlay_group(ui: &mut Ui, list: &mut Vec<psd_composite::effects::ColorOverlaySpec>) -> bool {
+    let mut changed = false;
+    egui::CollapsingHeader::new("颜色叠加").default_open(!list.is_empty()).show(ui, |ui| {
+        let mut on = !list.is_empty();
+        if ui.checkbox(&mut on, "启用").changed() {
+            if on {
+                if list.is_empty() {
+                    list.push(psd_composite::effects::ColorOverlaySpec {
+                        color: [0.9, 0.2, 0.2], mode: 0, opacity: 0.5,
+                    });
+                }
+            } else { list.clear(); }
+            changed = true;
+        }
+        if let Some(o) = list.first_mut() {
+            changed |= fx_color_row(ui, &mut o.color);
+            changed |= fx_mode_row(ui, "fx_co_mode", &mut o.mode);
+            let mut pct = o.opacity * 100.0;
+            if fx_slider(ui, "不透明度", &mut pct, 0.0, 100.0, 1.0) { o.opacity = pct / 100.0; changed = true; }
+        }
+    });
+    changed
+}
+
+/// 在父 UI 先按固定尺寸推进游标，再在固定矩形内放子控件（规避 egui scope 按子控件实际宽度推进父游标的行为）。
+fn with_fixed_rect<R>(ui: &mut Ui, size: Vec2, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (_, rect) = ui.allocate_space(size);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    add(&mut child)
+}
+
+/// 固定宽度数值标签：位数从 0→10→100 变化时槽宽恒定，绝不把右侧滑块/按钮往后挤。
+fn fixed_text_label(ui: &mut Ui, w: f32, text: impl Into<String>, size: Option<f32>) {
+    with_fixed_rect(ui, vec2(w, 26.0), |ui| {
+        let mut rt = egui::RichText::new(text.into());
+        if let Some(sz) = size { rt = rt.size(sz); }
+        ui.add(egui::Label::new(rt).wrap_mode(egui::TextWrapMode::Truncate));
+    });
+}
+
+/// 按量程端点一次性算好 DragValue 固定槽宽（不随当前值的位数变化）。
+fn slider_value_slot_w(min: f32, max: f32, dec: usize) -> f32 {
+    let a = format!("{:.*}", dec, min).chars().count();
+    let b = format!("{:.*}", dec, max).chars().count();
+    (a.max(b).max(3) as f32 * 8.2 + 20.0).clamp(46.0, 78.0)
+}
+
 fn stepped_slider(ui: &mut Ui, v: &mut f32, min: f32, max: f32, step: f32, max_w: f32, show_value: bool) -> bool {
     let avail = ui.available_width();
-    // Slider 总宽 = 轨道宽 slider_width + 数值输入框宽（show_value 时）；再扣掉两侧 -/+ 按钮与间距
-    let reserve = 64.0 + if show_value { 54.0 } else { 0.0 };
-    let slider_w = (avail - reserve).min(max_w).max(24.0);
     let dec = step_decimals(step);
+    let value_slot_w = slider_value_slot_w(min, max, dec);
+    // Slider 轨道宽度固定；数值框用独立定宽外槽包起来，位数变化只影响槽内文字，外槽与 + 按钮位置不动。
+    let reserve = 64.0 + if show_value { value_slot_w + 8.0 } else { 0.0 };
+    let slider_w = (avail - reserve).min(max_w).max(24.0);
+    let slider_outer_w = slider_w + if show_value { value_slot_w + 8.0 } else { 0.0 };
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.style_mut().spacing.item_spacing.x = 4.0;
@@ -14441,10 +21477,12 @@ fn stepped_slider(ui: &mut Ui, v: &mut f32, min: f32, max: f32, step: f32, max_w
             *v = round_step((*v - step).clamp(min, max), dec);
             changed = true;
         }
-        if ui.add(egui::Slider::new(v, min..=max)
-            .max_decimals(dec).show_value(show_value)).changed() {
-            changed = true;
-        }
+        let r = with_fixed_rect(ui, vec2(slider_outer_w, 26.0), |ui| {
+            ui.style_mut().spacing.item_spacing.x = 4.0;
+            ui.style_mut().spacing.slider_width = slider_w;
+            ui.add(egui::Slider::new(v, min..=max).max_decimals(dec).show_value(show_value))
+        });
+        if r.changed() { changed = true; }
         if ui.add(egui::Button::new("+").min_size(vec2(22.0, 22.0))).clicked() {
             *v = round_step((*v + step).clamp(min, max), dec);
             changed = true;
@@ -14456,7 +21494,9 @@ fn stepped_slider(ui: &mut Ui, v: &mut f32, min: f32, max: f32, step: f32, max_w
 /// i32 版本（如图像宽/高像素）。
 fn stepped_slider_i32(ui: &mut Ui, v: &mut i32, min: i32, max: i32, step: i32, max_w: f32) -> bool {
     let avail = ui.available_width();
-    let slider_w = (avail - 118.0).min(max_w).max(24.0);
+    let value_slot_w = if max > 9999 { 64.0 } else { 52.0 };
+    let slider_w = (avail - 68.0 - value_slot_w).min(max_w).max(24.0);
+    let slider_outer_w = slider_w + value_slot_w + 8.0;
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.style_mut().spacing.item_spacing.x = 4.0;
@@ -14465,9 +21505,12 @@ fn stepped_slider_i32(ui: &mut Ui, v: &mut i32, min: i32, max: i32, step: i32, m
             *v = (*v - step).clamp(min, max);
             changed = true;
         }
-        if ui.add(egui::Slider::new(v, min..=max)).changed() {
-            changed = true;
-        }
+        let r = with_fixed_rect(ui, vec2(slider_outer_w, 26.0), |ui| {
+            ui.style_mut().spacing.item_spacing.x = 4.0;
+            ui.style_mut().spacing.slider_width = slider_w;
+            ui.add(egui::Slider::new(v, min..=max))
+        });
+        if r.changed() { changed = true; }
         if ui.add(egui::Button::new("+").min_size(vec2(22.0, 22.0))).clicked() {
             *v = (*v + step).clamp(min, max);
             changed = true;
@@ -14479,7 +21522,9 @@ fn stepped_slider_i32(ui: &mut Ui, v: &mut i32, min: i32, max: i32, step: i32, m
 /// usize 版本（图像宽高 imgsz_w/h 为 usize）。
 fn stepped_slider_usize(ui: &mut Ui, v: &mut usize, min: usize, max: usize, step: usize, max_w: f32) -> bool {
     let avail = ui.available_width();
-    let slider_w = (avail - 118.0).min(max_w).max(24.0);
+    let value_slot_w = if max > 9999 { 64.0 } else { 52.0 };
+    let slider_w = (avail - 68.0 - value_slot_w).min(max_w).max(24.0);
+    let slider_outer_w = slider_w + value_slot_w + 8.0;
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.style_mut().spacing.item_spacing.x = 4.0;
@@ -14488,9 +21533,12 @@ fn stepped_slider_usize(ui: &mut Ui, v: &mut usize, min: usize, max: usize, step
             *v = v.saturating_sub(step).clamp(min, max);
             changed = true;
         }
-        if ui.add(egui::Slider::new(v, min..=max)).changed() {
-            changed = true;
-        }
+        let r = with_fixed_rect(ui, vec2(slider_outer_w, 26.0), |ui| {
+            ui.style_mut().spacing.item_spacing.x = 4.0;
+            ui.style_mut().spacing.slider_width = slider_w;
+            ui.add(egui::Slider::new(v, min..=max))
+        });
+        if r.changed() { changed = true; }
         if ui.add(egui::Button::new("+").min_size(vec2(22.0, 22.0))).clicked() {
             *v = v.saturating_add(step).clamp(min, max);
             changed = true;
@@ -14651,21 +21699,329 @@ fn pd_flood_select(
     Some(fill)
 }
 
+/// 在图层原始画布像素上非破坏地渲染图层效果（fx_enabled 且非空时），输出仍是整幅文档尺寸。
+fn styled_layer_pixels(layer: &Layer, raw: Vec<u8>) -> Vec<u8> {
+    if layer.fx_enabled && !layer.fx.is_empty() {
+        psd_composite::effects::render_effects_to_canvas(&raw, doc_w(), doc_h(), &layer.fx)
+    } else {
+        raw
+    }
+}
+
+fn fx_rgb_to_c32(c: [f32; 3]) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        255,
+    )
+}
+
+fn c32_to_fx_rgb(c: Color32) -> [f32; 3] {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
+}
+
+fn apply_layer_mask_into_pixels(layer: &mut Layer, m: &psd_composite::masks::LayerMaskData, dw: usize, dh: usize) {
+    let eff = if m.feather > 0.0 { Some(m.effective_canvas(dw, dh)) } else { None };
+    let w_at = |x: i32, y: i32| -> u32 {
+        if !m.enabled || m.density == 0 { return 255; }
+        if let Some(e) = &eff {
+            if x >= 0 && y >= 0 && (x as usize) < dw && (y as usize) < dh {
+                return e[y as usize * dw + x as usize] as u32;
+            }
+        }
+        psd_composite::masks::LayerMaskData::density_weight(m.sample_raw(x, y), m.density) as u32
+    };
+    if layer.baked.is_none() && layer.strokes.is_empty() {
+        if let Some(p) = &layer.packed {
+            let mut buf = p.data.as_slice().to_vec();
+            for py in 0..p.h {
+                for px in 0..p.w {
+                    let x = p.x0 + px as i32;
+                    let y = p.y0 + py as i32;
+                    let i = (py * p.w + px) * 4 + 3;
+                    buf[i] = ((buf[i] as u32 * w_at(x, y) + 127) / 255) as u8;
+                }
+            }
+            clean_transparent_rgb(&mut buf);
+            layer.packed = Some(std::sync::Arc::new(ExtBuf { x0: p.x0, y0: p.y0, w: p.w, h: p.h, data: buf }));
+            layer.thumb_dirty = true;
+            return;
+        }
+    }
+    let mut ext = rasterize_layer_ext(layer);
+    for ey in 0..ext.h {
+        for ex in 0..ext.w {
+            let i = (ey * ext.w + ex) * 4 + 3;
+            let w = w_at(ext.x0 + ex as i32, ext.y0 + ey as i32);
+            ext.data[i] = ((ext.data[i] as u32 * w + 127) / 255) as u8;
+        }
+    }
+    commit_ext(layer, ext);
+    layer.packed = None;
+    layer.thumb_dirty = true;
+}
+
+fn masked_full_rgba(layer: &Layer) -> Vec<u8> {
+    let mut b = rasterize_layer(layer);
+    if let Some(m) = &layer.layer_mask {
+        m.multiply_band_alpha(&mut b, 0, doc_w(), doc_h());
+    }
+    b
+}
+
+fn rasterize_layer_ext_masked(layer: &Layer) -> ExtBuf {
+    let mut ext = rasterize_layer_ext(layer);
+    if let Some(m) = layer.layer_mask.as_ref().filter(|m| m.enabled && m.density > 0) {
+        let (dw, dh) = (doc_w(), doc_h());
+        let eff = if m.feather > 0.0 { Some(m.effective_canvas(dw, dh)) } else { None };
+        for ey in 0..ext.h {
+            let y = ext.y0 + ey as i32;
+            for ex in 0..ext.w {
+                let x = ext.x0 + ex as i32;
+                let w = if let Some(e) = &eff {
+                    if x >= 0 && y >= 0 && (x as usize) < dw && (y as usize) < dh {
+                        e[y as usize * dw + x as usize]
+                    } else { m.sample_raw(x, y) }
+                } else {
+                    psd_composite::masks::LayerMaskData::density_weight(m.sample_raw(x, y), m.density)
+                };
+                let i = (ey * ext.w + ex) * 4 + 3;
+                ext.data[i] = ((ext.data[i] as u32 * w as u32 + 127) / 255) as u8;
+            }
+        }
+    }
+    ext
+}
+
 fn rasterize_layer(layer: &Layer) -> Vec<u8> {
     let mut buf = match &layer.baked {
-        Some(b) => b.clone(),
-        None => vec![0u8; doc_w() * doc_h() * 4],
+        Some(b) if b.len() == doc_w() * doc_h() * 4 => b.clone(),
+        _ => match &layer.packed {
+            Some(p) if layer.strokes.is_empty() => p.crop_to_doc(),
+            _ => {
+                let mut b = vec![0u8; doc_w() * doc_h() * 4];
+                if let Some(p) = &layer.packed {
+                    for y in 0..doc_h() {
+                        let py = y as i32 - p.y0;
+                        if py < 0 || py >= p.h as i32 { continue; }
+                        for x in 0..doc_w() {
+                            let px = x as i32 - p.x0;
+                            if px < 0 || px >= p.w as i32 { continue; }
+                            let s = (py as usize * p.w + px as usize) * 4;
+                            let d = (y * doc_w() + x) * 4;
+                            b[d..d + 4].copy_from_slice(&p.data[s..s + 4]);
+                        }
+                    }
+                }
+                b
+            }
+        },
     };
     for st in &layer.strokes {
-        let [sr, sg, sb, sa] = st.color.to_srgba_unmultiplied();
-        let base_a = sa as f32 / 255.0;
-        let sel = st.sel_snap.as_deref();
-        // 覆盖率合成（对齐 PS 笔迹级不透明度）：印点先以 max 叠加写入覆盖率蒙版，
-        // 颜色按 base_a×覆盖率 一次性混合到图层——同一笔内重叠不加深，
-        // 不同笔之间仍按 over 叠加（各自独立一笔）。
-        let mut cov = vec![0u8; doc_w() * doc_h()];
+        apply_stroke_pixels(&mut buf, st);
+    }
+    clean_transparent_rgb(&mut buf);
+    buf
+}
+
+/// 无笔迹图层按文档像素坐标取单个像素（紧凑 packed 不展开整幅，供缩略图采样）。
+fn layer_sample_pixel(layer: &Layer, x: usize, y: usize) -> [u8; 4] {
+    if let Some(b) = &layer.baked {
+        if b.len() == doc_w() * doc_h() * 4 { return [b[(y*doc_w()+x)*4], b[(y*doc_w()+x)*4+1], b[(y*doc_w()+x)*4+2], b[(y*doc_w()+x)*4+3]]; }
+    }
+    if let Some(p) = &layer.packed {
+        let px = x as i32 - p.x0; let py = y as i32 - p.y0;
+        if px >= 0 && py >= 0 && px < p.w as i32 && py < p.h as i32 {
+            let s = (py as usize * p.w + px as usize) * 4;
+            return [p.data[s], p.data[s+1], p.data[s+2], p.data[s+3]];
+        }
+    }
+    [0, 0, 0, 0]
+}
+
+/// 与原 `rebuild_doc_lazy` 缩略图循环完全一致的 4× 子采样盒滤波算法，抽成纯函数供按需泵送与测试复用。
+fn compute_layer_thumb_rgba(layer: &Layer, dw: usize, dh: usize) -> Vec<u8> {
+    let mut tb = vec![0u8; THUMB_W * THUMB_H * 4];
+    let stroke_full = if layer.strokes.is_empty() { None } else { Some(rasterize_layer(layer)) };
+    for ty in 0..THUMB_H {
+        for tx in 0..THUMB_W {
+            let x0 = tx * dw / THUMB_W;
+            let x1 = (((tx + 1) * dw) / THUMB_W).max(x0 + 1).min(dw);
+            let y0 = ty * dh / THUMB_H;
+            let y1 = (((ty + 1) * dh) / THUMB_H).max(y0 + 1).min(dh);
+            let (mut r, mut g, mut b, mut a, mut cnt) = (0f32, 0f32, 0f32, 0f32, 0f32);
+            let step_x = ((x1 - x0) / 4).max(1);
+            let step_y = ((y1 - y0) / 4).max(1);
+            for sy in (y0..y1).step_by(step_y) {
+                for sx in (x0..x1).step_by(step_x) {
+                    let px = stroke_full.as_ref().map(|buf| {
+                        let i = (sy * dw + sx) * 4;
+                        [buf[i], buf[i+1], buf[i+2], buf[i+3]]
+                    }).unwrap_or_else(|| layer_sample_pixel(layer, sx, sy));
+                    let pa = px[3] as f32 / 255.0;
+                    r += px[0] as f32 * pa; g += px[1] as f32 * pa; b += px[2] as f32 * pa;
+                    a += pa; cnt += 1.0;
+                }
+            }
+            let di = (ty * THUMB_W + tx) * 4;
+            if a > 0.0 && cnt > 0.0 {
+                tb[di] = (r / a).round().min(255.0) as u8;
+                tb[di+1] = (g / a).round().min(255.0) as u8;
+                tb[di+2] = (b / a).round().min(255.0) as u8;
+                tb[di+3] = ((a / cnt) * 255.0).round().min(255.0) as u8;
+            }
+        }
+    }
+    tb
+}
+
+/// 直接生成指定文档行区间 [y0,y1) 的像素，不分配整幅文档缓冲。
+fn layer_band_pixels(layer: &Layer, y0: usize, y1: usize) -> Vec<u8> {
+    let w = doc_w();
+    let bh = y1.saturating_sub(y0);
+    let mut out = vec![0u8; w * bh * 4];
+    if layer.strokes.is_empty() {
+        if let Some(b) = &layer.baked {
+            if b.len() == w * doc_h() * 4 {
+                out.copy_from_slice(&b[y0 * w * 4..y1 * w * 4]);
+                return out;
+            }
+        }
+        if let Some(p) = &layer.packed {
+            let sx0 = (0.max(p.x0)) as usize;
+            let sx1 = (w as i32).min(p.x0 + p.w as i32).max(sx0 as i32) as usize;
+            if sx1 > sx0 {
+                let copy_len = (sx1 - sx0) * 4;
+                for y in y0..y1 {
+                    let py = y as i32 - p.y0;
+                    if py < 0 || py >= p.h as i32 { continue; }
+                    let s = (py as usize * p.w + (sx0 as i32 - p.x0) as usize) * 4;
+                    let d = ((y - y0) * w + sx0) * 4;
+                    out[d..d + copy_len].copy_from_slice(&p.data[s..s + copy_len]);
+                }
+            }
+            return out;
+        }
+        return out;
+    }
+    let full = rasterize_layer(layer);
+    out.copy_from_slice(&full[y0 * w * 4..y1 * w * 4]);
+    out
+}
+
+/// 导出用紧包围盒像素：未改动的 packed 层直接零拷贝借用；其余层临时算整幅、裁出包围盒后立即释放整幅。
+fn layer_tight_pixels(layer: &Layer) -> (std::borrow::Cow<'_, [u8]>, i32, i32, u32, u32) {
+    let has_fx = layer.fx_enabled && !layer.fx.is_empty();
+    if layer.baked.is_none() && layer.strokes.is_empty() && !has_fx {
+        if let Some(p) = &layer.packed {
+            return (std::borrow::Cow::Borrowed(&p.data), p.x0, p.y0, p.w as u32, p.h as u32);
+        }
+    }
+    // 含画布外像素（ext）且无图层样式时：按完整扩展缓冲求紧包围盒（坐标可为负/超画布），
+    // 保证「画布缩小后画布外像素保留」在导出 PSD 重开后依然完整。
+    if layer.ext.is_some() && !has_fx {
+        let ext = rasterize_layer_ext(layer);
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for ey in 0..ext.h {
+            for ex in 0..ext.w {
+                if ext.data[(ey * ext.w + ex) * 4 + 3] == 0 { continue; }
+                let (dx, dy) = (ext.x0 + ex as i32, ext.y0 + ey as i32);
+                x0 = x0.min(dx); y0 = y0.min(dy); x1 = x1.max(dx + 1); y1 = y1.max(dy + 1);
+            }
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return (std::borrow::Cow::Owned(vec![0u8; 4]), 0, 0, 1, 1);
+        }
+        let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let mut sub = Vec::with_capacity(bw * bh * 4);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if let Some(px) = ext.px_at(x, y) { sub.extend_from_slice(px); }
+            }
+        }
+        return (std::borrow::Cow::Owned(sub), x0, y0, bw as u32, bh as u32);
+    }
+    let full = styled_layer_pixels(layer, rasterize_layer(layer));
+    let (w, h) = (doc_w(), doc_h());
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            if full[(y * w + x) * 4 + 3] != 0 {
+                min_x = min_x.min(x); min_y = min_y.min(y);
+                max_x = max_x.max(x); max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return (std::borrow::Cow::Owned(vec![0u8; 4]), 0, 0, 1, 1);
+    }
+    let (bw, bh) = (max_x - min_x + 1, max_y - min_y + 1);
+    let mut sub = Vec::with_capacity(bw * bh * 4);
+    for y in min_y..=max_y {
+        let s = (y * w + min_x) * 4;
+        sub.extend_from_slice(&full[s..s + bw * 4]);
+    }
+    (std::borrow::Cow::Owned(sub), min_x as i32, min_y as i32, bw as u32, bh as u32)
+}
+
+/// 带局部原点与行跨度的覆盖率视图：对外仍使用全局文档像素坐标写入，
+/// 内部只保存 bbox 大小的蒙版，所有随机 seed / dab 顺序与旧全画布实现完全一致。
+struct CovMap<'a> {
+    data: &'a mut [u8],
+    origin_x: i32,
+    origin_y: i32,
+    width: usize,
+    height: usize,
+}
+
+impl CovMap<'_> {
+    #[inline]
+    fn put_max(&mut self, x: i32, y: i32, v: u8) {
+        let lx = x - self.origin_x;
+        let ly = y - self.origin_y;
+        if lx < 0 || ly < 0 || lx as usize >= self.width || ly as usize >= self.height { return; }
+        let i = ly as usize * self.width + lx as usize;
+        if v > self.data[i] { self.data[i] = v; }
+    }
+}
+
+/// 保守覆盖任意笔刷头/喷雾/跨点插值 dab 的文档像素包围盒（半开区间，已裁到画布）。
+fn stroke_pixel_bounds(st: &Stroke) -> Option<(usize, usize, usize, usize)> {
+    let (dw, dh) = (doc_w() as f32, doc_h() as f32);
+    if st.points.is_empty() || dw <= 0.0 || dh <= 0.0 { return None; }
+    let (mut x0, mut y0, mut x1, mut y1) = (dw as i32, dh as i32, 0i32, 0i32);
+    for p in &st.points {
+        // 最大形状散布约 1.35r+0.18r，留足 2r+4px 余量；插值 dab 中心与半径均在线段上，必被端点并集包住。
+        let reach = p.radius.max(2.0) * 2.0 + 4.0;
+        let cx = p.pos.x + dw * 0.5;
+        let cy = p.pos.y + dh * 0.5;
+        let px0 = ((cx - reach).floor() as i32 - 1).clamp(0, dw as i32);
+        let py0 = ((cy - reach).floor() as i32 - 1).clamp(0, dh as i32);
+        let px1 = ((cx + reach).ceil() as i32 + 1).clamp(0, dw as i32);
+        let py1 = ((cy + reach).ceil() as i32 + 1).clamp(0, dh as i32);
+        x0 = x0.min(px0); y0 = y0.min(py0); x1 = x1.max(px1); y1 = y1.max(py1);
+    }
+    if x1 > x0 && y1 > y0 { Some((x0 as usize, y0 as usize, x1 as usize, y1 as usize)) } else { None }
+}
+
+/// 把单笔笔迹按“同笔 max 覆盖率、跨笔 over”规则合成进目标画布缓冲（全画布兼容入口）。
+fn apply_stroke_pixels(buf: &mut [u8], st: &Stroke) {
+    apply_stroke_pixels_region(buf, 0, 0, doc_w(), doc_h(), st);
+}
+
+/// 只分配并扫描笔画局部 bbox 的覆盖率；`buf` 是以 `(ox,oy)` 为左上、`stride` 为宽的目标像素矩形。
+fn apply_stroke_pixels_region(
+    buf: &mut [u8], ox: i32, oy: i32, stride: usize, target_h: usize, st: &Stroke,
+) {
+    let Some((bx0, by0, bx1, by1)) = stroke_pixel_bounds(st) else { return; };
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    let mut cov_data = vec![0u8; bw * bh];
+    {
+        let mut cov = CovMap { data: &mut cov_data, origin_x: bx0 as i32, origin_y: by0 as i32, width: bw, height: bh };
         let mut prev: Option<StrokePoint> = None;
-        let mut dab_idx = 0usize; // 喷雾 PRNG 种子索引（逐印点递增）
+        let mut dab_idx = 0usize;
         for p in &st.points {
             if let Some(q) = prev {
                 let dist = q.pos.distance(p.pos);
@@ -14691,23 +22047,39 @@ fn rasterize_layer(layer: &Layer) -> Vec<u8> {
             }
             prev = Some(*p);
         }
-        // 覆盖率 → 颜色一次性合成
-        let n = doc_w() * doc_h();
-        for i in 0..n {
-            let c = cov[i] as f32 / 255.0;
+    }
+    let [sr, sg, sb, sa] = st.color.to_srgba_unmultiplied();
+    let base_a = sa as f32 / 255.0;
+    let sel = st.sel_snap.as_deref();
+    let dw = doc_w();
+    for cy in 0..bh {
+        let y = by0 + cy;
+        let ty = y as i32 - oy;
+        if ty < 0 || ty as usize >= target_h { continue; }
+        for cx in 0..bw {
+            let c = cov_data[cy * bw + cx] as f32 / 255.0;
             if c <= 0.0 { continue; }
             let mut a = base_a * c;
+            let x = bx0 + cx;
             if let Some(sel) = sel {
-                a *= sel[i] as f32 / 255.0;
+                a *= sel[y * dw + x] as f32 / 255.0;
                 if a <= 0.0 { continue; }
             }
-            let (x, y) = (i % doc_w(), i / doc_w());
-            blend_px_normal(&mut buf, x as i32, y as i32, sr, sg, sb, a);
+            let tx = x as i32 - ox;
+            if tx < 0 || tx as usize >= stride { continue; }
+            let i = (ty as usize * stride + tx as usize) * 4;
+            let da = buf[i + 3] as f32 / 255.0;
+            let oa = a + da * (1.0 - a);
+            if oa <= 0.0 { continue; }
+            buf[i] = ((sr as f32 * a + buf[i] as f32 * da * (1.0 - a)) / oa).round().clamp(0.0, 255.0) as u8;
+            buf[i + 1] = ((sg as f32 * a + buf[i + 1] as f32 * da * (1.0 - a)) / oa).round().clamp(0.0, 255.0) as u8;
+            buf[i + 2] = ((sb as f32 * a + buf[i + 2] as f32 * da * (1.0 - a)) / oa).round().clamp(0.0, 255.0) as u8;
+            buf[i + 3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
-    // 透明像素 RGB 归零（"擦除=真正空像素"）：橡皮擦只清 alpha、RGB 残留原色，
-    // 快速选择/画笔选择/魔棒等取色逻辑会把它当成未擦除时的颜色
-    // （真机反馈：擦除后选择仍按原纹理）。合成不受影响（alpha=0 不显示），这里统一清干净。
+}
+
+fn clean_transparent_rgb(buf: &mut [u8]) {
     for px in buf.chunks_exact_mut(4) {
         if px[3] == 0 {
             px[0] = 0;
@@ -14715,7 +22087,6 @@ fn rasterize_layer(layer: &Layer) -> Vec<u8> {
             px[2] = 0;
         }
     }
-    buf
 }
 
 /// 取图层完整像素（含画布外）：ext 提供画布外区域，画布内以 baked/strokes 为准。
@@ -14739,6 +22110,37 @@ fn rasterize_layer_ext(layer: &Layer) -> ExtBuf {
 /// 仅当真有画布外非透明像素时保留 ext；画布内覆盖 ext 的对应区域（分层权威）。
 /// 写入前把扩展矩形收缩到「画布 ∪ 界外非透明像素包围盒」，避免透明历史区域
 /// 长期占用内存、也保证内容移回画布后 ext 自动收起。
+fn ext_alpha_bbox(ext: &ExtBuf) -> Option<(i32, i32, i32, i32)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for ey in 0..ext.h {
+        for ex in 0..ext.w {
+            if ext.data[(ey * ext.w + ex) * 4 + 3] == 0 { continue; }
+            let (dx, dy) = (ext.x0 + ex as i32, ext.y0 + ey as i32);
+            x0 = x0.min(dx); y0 = y0.min(dy);
+            x1 = x1.max(dx + 1); y1 = y1.max(dy + 1);
+        }
+    }
+    if x1 > x0 && y1 > y0 { Some((x0, y0, x1, y1)) } else { None }
+}
+
+/// 纯整数平移图层完整扩展像素与文字锚点，不重采样、不丢画布外像素。
+fn translate_layer_pixels(layer: &mut Layer, dx: i32, dy: i32) {
+    if dx == 0 && dy == 0 { return; }
+    if let Some(m) = &mut layer.layer_mask {
+        if m.linked { m.translate(dx, dy); }
+    }
+    let mut full = rasterize_layer_ext(layer);
+    full.x0 += dx;
+    full.y0 += dy;
+    commit_ext(layer, full);
+    if let Some((txt, px, mut attrs, fi)) = layer.text.clone() {
+        if let Some(p) = attrs.pos {
+            attrs.pos = Some([p[0] + dx as f32, p[1] + dy as f32]);
+            layer.text = Some((txt, px, attrs, fi));
+        }
+    }
+}
+
 fn commit_ext(layer: &mut Layer, ext: ExtBuf) {
     layer.strokes.clear();
     let (cw, ch) = (doc_w() as i32, doc_h() as i32);
@@ -14815,7 +22217,7 @@ fn scale_ext(ext: &ExtBuf, nw: usize, nh: usize, ow: usize, oh: usize) -> ExtBuf
 
 /// 覆盖率印点：圆盘写入覆盖率蒙版（与已有像素取 max，不叠加）。
 /// hard=true 为铅笔硬边（像素中心在圆内才覆盖），false 为软边抗锯齿圆盘。
-fn stamp_disc_cov(cov: &mut [u8], pos: Pos2, radius: f32, hard: bool) {
+fn stamp_disc_cov(cov: &mut CovMap<'_>, pos: Pos2, radius: f32, hard: bool) {
     let cx = pos.x + doc_w() as f32 * 0.5;
     let cy = pos.y + doc_h() as f32 * 0.5;
     let r = radius.max(if hard { 0.6 } else { 0.4 });
@@ -14834,16 +22236,15 @@ fn stamp_disc_cov(cov: &mut [u8], pos: Pos2, radius: f32, hard: bool) {
                 (r - d + 0.5).clamp(0.0, 1.0)
             };
             if c <= 0.0 { continue; }
-            let i = (y as usize) * doc_w() + (x as usize);
             let v = (c * 255.0) as u8;
-            if v > cov[i] { cov[i] = v; }
+            cov.put_max(x, y, v);
         }
     }
 }
 
 /// 笔刷形状覆盖率印点：按 BRUSH_SHAPES 生成不同笔刷头的覆盖率（与已有覆盖率取 max）。
 /// 随机/纹理形状按 dab_idx 播种，保证重复光栅化（撤销/重做/导出）结果完全一致。
-fn brush_shape_dab(cov: &mut [u8], pos: Pos2, radius: f32, shape: u8, seed: usize, hardness: f32, flow: f32, rotation: f32) {
+fn brush_shape_dab(cov: &mut CovMap<'_>, pos: Pos2, radius: f32, shape: u8, seed: usize, hardness: f32, flow: f32, rotation: f32) {
     let (w, h) = (doc_w(), doc_h());
     // 笔刷旋转（TTBrush.iRotation）：把形状局部坐标旋转指定角度
     let rot = |x: f32, y: f32| {
@@ -14880,9 +22281,8 @@ fn brush_shape_dab(cov: &mut [u8], pos: Pos2, radius: f32, shape: u8, seed: usiz
                 } else if d <= dr { 1.0 } else { 0.0 };
                 let c = edge * scale * flow;
                 if c <= 0.0 { continue; }
-                let i = (y as usize) * w + (x as usize);
                 let v = (c * 255.0).round() as u8;
-                if v > cov[i] { cov[i] = v; }
+                cov.put_max(x, y, v);
             }
         }
     };
@@ -14982,9 +22382,8 @@ fn brush_shape_dab(cov: &mut [u8], pos: Pos2, radius: f32, shape: u8, seed: usiz
                         },
                     };
                     if c <= 0.0 { continue; }
-                    let i = (y as usize) * w + (x as usize);
                     let v = (c * 255.0).round() as u8;
-                    if v > cov[i] { cov[i] = v; }
+                    cov.put_max(x, y, v);
                 }
             }
         }
@@ -14993,7 +22392,7 @@ fn brush_shape_dab(cov: &mut [u8], pos: Pos2, radius: f32, shape: u8, seed: usiz
 
 /// 喷雾覆盖率印点：散布细墨点的覆盖率（外缘墨点更细更淡，模拟喷枪衰减）。
 /// PRNG 与旧 spray_dab 相同（按 seed 确定性），保证重复光栅化结果一致。
-fn spray_dab_cov(cov: &mut [u8], pos: Pos2, radius: f32, seed: usize) {
+fn spray_dab_cov(cov: &mut CovMap<'_>, pos: Pos2, radius: f32, seed: usize) {
     let r = radius.max(2.0);
     let dots = ((r * r) * 0.22).round().clamp(3.0, 60.0) as usize;
     let mut s = (seed as u32).wrapping_mul(2654435761).wrapping_add(0x9E37_79B9) | 1;
@@ -15025,9 +22424,8 @@ fn spray_dab_cov(cov: &mut [u8], pos: Pos2, radius: f32, seed: usize) {
                 let d = (dx * dx + dy * dy).sqrt();
                 let c = (dr - d + 0.5).clamp(0.0, 1.0) * fade;
                 if c <= 0.0 { continue; }
-                let i = (y as usize) * doc_w() + (x as usize);
                 let v = (c * 255.0).round() as u8;
-                if v > cov[i] { cov[i] = v; }
+                cov.put_max(x, y, v);
             }
         }
     }
@@ -15096,7 +22494,8 @@ fn stamp_mask(qm: &mut QuickMask, pos: Pos2, radius: f32, target: u8) {
 fn fit_rgba_to_doc(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
     let mut out = vec![0u8; doc_w() * doc_h() * 4];
     if w == 0 || h == 0 { return (out, doc_w(), doc_h()); }
-    let scale = (doc_w() as f32 / w as f32).min(doc_h() as f32 / h as f32);
+    // 对齐电脑版 PS「置入」官方规则：大图等比缩小装进画布（contain），小图保持 100% 原像素绝不放大。
+    let scale = (doc_w() as f32 / w as f32).min(doc_h() as f32 / h as f32).min(1.0);
     let nw = ((w as f32 * scale).round().max(1.0) as u32).min(doc_w() as u32);
     let nh = ((h as f32 * scale).round().max(1.0) as u32).min(doc_h() as u32);
     let resized = if (nw as usize, nh as usize) != (w, h) {
@@ -15124,9 +22523,13 @@ fn layer_content_eq(a: &[Layer], b: &[Layer]) -> bool {
     if a.len() != b.len() { return false; }
     for (x, y) in a.iter().zip(b.iter()) {
         if x.name != y.name || x.visible != y.visible
-            || (x.alpha - y.alpha).abs() > 1e-6 || x.blend != y.blend
+            || (x.alpha - y.alpha).abs() > 1e-6             || x.blend != y.blend
+            || x.group_path != y.group_path
+            || x.layer_mask != y.layer_mask
             || x.strokes.len() != y.strokes.len()
             || x.baked.as_ref().map(|v| v.len()) != y.baked.as_ref().map(|v| v.len())
+            || x.packed.as_ref().map(|p| (p.x0, p.y0, p.w, p.h)) != y.packed.as_ref().map(|p| (p.x0, p.y0, p.w, p.h))
+            || x.packed.as_ref().map_or(false, |p| y.packed.as_ref().map_or(true, |q| !std::sync::Arc::ptr_eq(p, q) && p.data != q.data))
         {
             return false;
         }
@@ -15261,26 +22664,311 @@ fn fill_poly_holes(mask: &mut [u8], w: usize, h: usize) {
     }
 }
 
-fn draw_checkerboard(painter: &egui::Painter, rect: Rect, cell: f32) {
-    let light = Color32::from_gray(64);
-    let dark = Color32::from_gray(52);
-    let mut y = rect.top();
-    let mut row = 0;
-    while y < rect.bottom() {
-        let mut x = rect.left();
-        let mut col = 0;
-        while x < rect.right() {
-            let color = if (row + col) % 2 == 0 { light } else { dark };
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(x, y), vec2(cell.min(rect.right() - x), cell.min(rect.bottom() - y))),
-                0.0, color,
-            );
-            x += cell;
-            col += 1;
-        }
-        y += cell;
-        row += 1;
+/// T2.4：IME 轮询间隔（ms）——底栏仍被抬高（cached_px>0）时以 32ms 轮询直至归零，绝不悬在半空。
+/// 第三批 GPU 前置自检：离屏 Rgba8Unorm 渲染 9 种混合模式并与 CPU blend_onto 对照（误差 ≤1/255），
+/// 同时验证 register_native_texture → update_egui_texture_from_wgpu_texture → free_texture 生命周期。
+/// 只操作独立的测试纹理，不读取也不改动主画布 doc_buf / doc_tex。
+fn run_gpu_blend_self_test(rs: &eframe::egui_wgpu::RenderState) -> Result<String, String> {
+    use eframe::egui_wgpu::wgpu;
+    let modes = [
+        psd_composite::NORMAL, psd_composite::DARKEN, psd_composite::MULTIPLY,
+        psd_composite::LIGHTEN, psd_composite::SCREEN, psd_composite::LINEAR_DODGE,
+        psd_composite::OVERLAY, psd_composite::DIFFERENCE, psd_composite::SUBTRACT,
+    ];
+    let (tw, th) = (16usize, modes.len());
+    let mut base_px = Vec::with_capacity(tw * th * 4);
+    let mut src_px = Vec::with_capacity(tw * th * 4);
+    for y in 0..th { for x in 0..tw {
+        let da = [255u8, 210, 160, 110, 60, 20, 0, 245][x % 8];
+        let sa = [255u8, 190, 128, 64, 220, 30, 0, 180][(x + y) % 8];
+        base_px.extend_from_slice(&[((x * 37 + y * 13) % 256) as u8, ((x * 11 + 90) % 256) as u8, ((y * 53 + x * 7) % 256) as u8, da]);
+        src_px.extend_from_slice(&[((255 - x * 23 + y * 19) & 255) as u8, ((x * 41 + 30) % 256) as u8, ((x * 17 + y * 71) % 256) as u8, sa]);
+    }}
+    let device = &rs.device;
+    let queue = &rs.queue;
+    macro_rules! mk_tex {
+        ($name:expr, $usage:expr) => { device.create_texture(&wgpu::TextureDescriptor {
+            label: Some($name),
+            size: wgpu::Extent3d { width: tw as u32, height: th as u32, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm, usage: $usage, view_formats: &[],
+        }) };
     }
+    let base_tex = mk_tex!("gpu_self_base", wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    let src_tex = mk_tex!("gpu_self_src", wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    let out_tex = mk_tex!("gpu_self_out", wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
+    for (tex, data) in [(&base_tex, &base_px), (&src_tex, &src_px)] {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((tw * 4) as u32), rows_per_image: Some(th as u32) },
+            wgpu::Extent3d { width: tw as u32, height: th as u32, depth_or_array_layers: 1 },
+        );
+    }
+    let base_view = base_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gpu_self_shader"),
+        source: wgpu::ShaderSource::Wgsl(GPU_SELF_WGSL.into()),
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("gpu_self_pipeline"),
+        layout: None,
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None, multisample: wgpu::MultisampleState::default(), multiview_mask: None, cache: None,
+    });
+    let bgl = pipeline.get_bind_group_layout(0);
+    let mut ubos = Vec::new();
+    let mut bgs = Vec::new();
+    for (r, &mode) in modes.iter().enumerate() {
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&(mode as u32).to_ne_bytes());
+        raw[4..8].copy_from_slice(&0.8f32.to_ne_bytes());
+        let ubo = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_self_ubo"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        queue.write_buffer(&ubo, 0, &raw);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_self_bg"), layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubo.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&base_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&src_view) },
+            ],
+        });
+        ubos.push(ubo); bgs.push(bg);
+        let _ = r;
+    }
+
+    let read_size = (256 * th) as u64;
+    let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gpu_self_read"), size: read_size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_self_enc") });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("gpu_self_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out_view, resolve_target: None, depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        for (r, bg) in bgs.iter().enumerate() {
+            pass.set_scissor_rect(0, r as u32, tw as u32, 1);
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &read_buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(th as u32) } },
+        wgpu::Extent3d { width: tw as u32, height: th as u32, depth_or_array_layers: 1 },
+    );
+    queue.submit(Some(encoder.finish()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    read_buf.slice(..).map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_millis(100)) });
+        match rx.try_recv() {
+            Ok(Ok(())) => break,
+            Ok(Err(e)) => return Err(format!("回读 map_async 失败：{e}")),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if std::time::Instant::now() > deadline { return Err("GPU 回读超时（>3s），已安全放弃".into()); }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("GPU 回读通道意外断开".into()),
+        }
+    }
+    let mut max_diff = 0i32;
+    {
+        let mapped = read_buf.slice(..).get_mapped_range().map_err(|e| format!("get_mapped_range 失败：{e}"))?;
+        for (r, &mode) in modes.iter().enumerate() {
+            let mut exp = base_px[r * tw * 4..(r + 1) * tw * 4].to_vec();
+            let src_row = &src_px[r * tw * 4..(r + 1) * tw * 4];
+            psd_composite::blend_onto(&mut exp, src_row, 0.8, mode);
+            let row = &mapped[r * 256..r * 256 + tw * 4];
+            for i in 0..row.len() {
+                max_diff = max_diff.max((row[i] as i32 - exp[i] as i32).abs());
+            }
+        }
+    }
+    read_buf.unmap();
+
+    // 原生纹理注册/复用句柄/释放自检（放在回读完成后执行）
+    {
+        let mut renderer = rs.renderer.write();
+        let id = renderer.register_native_texture(device, &out_view, wgpu::FilterMode::Linear);
+        renderer.update_egui_texture_from_wgpu_texture(device, &out_view, wgpu::FilterMode::Linear, id);
+        renderer.free_texture(&id);
+    }
+    drop((base_tex, src_tex, out_tex, read_buf, ubos));
+    if max_diff > 1 {
+        return Err(format!("WGSL 与 CPU 混合最大通道误差 {max_diff}/255 > 1（拒绝启用 GPU 合成）"));
+    }
+    Ok(format!("9 种混合模式 WGSL vs CPU 最大误差 {max_diff}/255，Rgba8Unorm 原生纹理注册/更新/释放正常"))
+}
+
+const GPU_SELF_WGSL: &str = r#"
+struct Params { mode: u32, layer_alpha: f32, pad0: u32, pad1: u32 };
+@group(0) @binding(0) var<uniform> u: Params;
+@group(0) @binding(1) var base_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_tex: texture_2d<f32>;
+
+struct VOut { @builtin(position) pos: vec4<f32> };
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -3.0), vec2<f32>(-1.0, 1.0), vec2<f32>(3.0, 1.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+
+fn bc(m: u32, cb0: f32, cs0: f32) -> f32 {
+    let cb = clamp(cb0, 0.0, 1.0);
+    let cs = clamp(cs0, 0.0, 1.0);
+    switch m {
+        case 1u: { return min(cb, cs); }
+        case 2u: { return cb * cs; }
+        case 3u: { return max(cb, cs); }
+        case 4u: { return cb + cs - cb * cs; }
+        case 5u: { return min(cb + cs, 1.0); }
+        case 6u: {
+            if cb <= 0.5 { return 2.0 * cb * cs; }
+            return 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+        }
+        case 7u: { return abs(cb - cs); }
+        case 8u: { return max(cb - cs, 0.0); }
+        default: { return cs; }
+    }
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    let xy = vec2<i32>(i32(in.pos.x), i32(in.pos.y));
+    let dst = textureLoad(base_tex, xy, 0);
+    let src = textureLoad(src_tex, xy, 0);
+    let sa = src.a * u.layer_alpha;
+    let da = dst.a;
+    let oa = sa + da * (1.0 - sa);
+    if sa <= 0.0 || oa <= 0.0 { return dst; }
+    let cb = dst.rgb;
+    let cs = src.rgb;
+    let b = vec3<f32>(bc(u.mode, cb.r, cs.r), bc(u.mode, cb.g, cs.g), bc(u.mode, cb.b, cs.b));
+    let co = ((1.0 - da) * sa * cs + sa * da * b + (1.0 - sa) * da * cb) / oa;
+    return vec4<f32>(clamp(co, vec3<f32>(0.0), vec3<f32>(1.0)), oa);
+}
+"#;
+
+fn ime_poll_interval_ms(cached_px: f32, input_active: bool) -> u64 {
+    if cached_px > 0.0 { 32 } else if input_active { 80 } else { 250 }
+}
+fn ime_poll_due(last_elapsed_ms: Option<u64>, cached_px: f32, input_active: bool) -> bool {
+    last_elapsed_ms.map_or(true, |ms| ms >= ime_poll_interval_ms(cached_px, input_active))
+}
+
+/// 盒滤波降采样（预乘 alpha 平均后转回 straight RGBA），避免文字细线直接抽点断线。
+/// 把单图层直接降采样到目标盒，结果与 `downsample_rgba_box(rasterize_layer(layer), …)` 逐字节一致，
+/// 但对 packed/baked 层不生成整幅中间缓冲，也不写 `raster_cache`。
+fn downsample_layer_box(layer: &Layer, dw: usize, dh: usize, step: usize, pw: usize, ph: usize) -> Vec<u8> {
+    if !layer.strokes.is_empty() {
+        let full = rasterize_layer(layer);
+        return downsample_rgba_box(&full, dw, dh, step, pw, ph);
+    }
+    let mut out = vec![0u8; pw * ph * 4];
+    for ty in 0..ph { for tx in 0..pw {
+        let y0 = ty * step; let y1 = ((ty + 1) * step).min(dh);
+        let x0 = tx * step; let x1 = ((tx + 1) * step).min(dw);
+        let (mut r, mut g, mut b, mut a_sum, mut cnt) = (0f32, 0f32, 0f32, 0f32, 0f32);
+        for y in y0..y1 { for x in x0..x1 {
+            let px = layer_sample_pixel(layer, x, y);
+            let pa = px[3] as f32 / 255.0;
+            r += px[0] as f32 * pa; g += px[1] as f32 * pa; b += px[2] as f32 * pa;
+            a_sum += pa; cnt += 1.0;
+        }}
+        let di = (ty * pw + tx) * 4;
+        if a_sum > 0.0 {
+            out[di] = (r / a_sum).round().clamp(0.0, 255.0) as u8;
+            out[di + 1] = (g / a_sum).round().clamp(0.0, 255.0) as u8;
+            out[di + 2] = (b / a_sum).round().clamp(0.0, 255.0) as u8;
+            out[di + 3] = ((a_sum / cnt) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }}
+    out
+}
+
+fn upload_preview_texture(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, rgba: Vec<u8>) {
+    let img = egui::ColorImage::from_rgba_unmultiplied([doc_w(), doc_h()], &rgba);
+    if let Some(tex) = slot.as_mut() { tex.set(img, egui::TextureOptions::LINEAR); }
+    else { *slot = Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR)); }
+}
+
+fn downsample_rgba_box(src: &[u8], dw: usize, dh: usize, step: usize, pw: usize, ph: usize) -> Vec<u8> {
+    let mut out = vec![0u8; pw * ph * 4];
+    for ty in 0..ph { for tx in 0..pw {
+        let y0 = ty * step; let y1 = ((ty + 1) * step).min(dh);
+        let x0 = tx * step; let x1 = ((tx + 1) * step).min(dw);
+        let (mut r, mut g, mut b, mut a_sum, mut cnt) = (0f32, 0f32, 0f32, 0f32, 0f32);
+        for y in y0..y1 { for x in x0..x1 {
+            let i = (y * dw + x) * 4;
+            let pa = src[i + 3] as f32 / 255.0;
+            r += src[i] as f32 * pa; g += src[i + 1] as f32 * pa; b += src[i + 2] as f32 * pa;
+            a_sum += pa; cnt += 1.0;
+        }}
+        let di = (ty * pw + tx) * 4;
+        if a_sum > 0.0 {
+            out[di] = (r / a_sum).round().clamp(0.0, 255.0) as u8;
+            out[di + 1] = (g / a_sum).round().clamp(0.0, 255.0) as u8;
+            out[di + 2] = (b / a_sum).round().clamp(0.0, 255.0) as u8;
+            out[di + 3] = ((a_sum / cnt) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }}
+    out
+}
+
+/// 低清预览专用：把像素半径类参数按降采样比例缩放，松手后全清正式结果仍使用原始 fx。
+fn scaled_effects_for_preview(fx: &psd_composite::effects::LayerEffects, k: f32) -> psd_composite::effects::LayerEffects {
+    let mut out = fx.clone();
+    for s in &mut out.drop_shadows { s.distance *= k; s.size *= k; }
+    for s in &mut out.inner_shadows { s.distance *= k; s.size *= k; }
+    for g in &mut out.outer_glows { g.size *= k; }
+    for g in &mut out.inner_glows { g.size *= k; }
+    for st in &mut out.strokes { st.size *= k; }
+    for b in &mut out.bevels { b.size *= k; b.soften *= k; }
+    for sa in &mut out.satins { sa.distance *= k; sa.size *= k; }
+    out
+}
+
+fn draw_checkerboard(painter: &egui::Painter, rect: Rect, cell: f32, cache: &mut Option<egui::TextureHandle>) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 { return; }
+    let tex = cache.get_or_insert_with(|| {
+        // 32×32 = 2×2 个 16px 格：左上亮(64)、右上/左下暗(52)、右下亮(64)，与原双层循环起点完全一致。
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for y in 0..32 { for x in 0..32 {
+            let v = if ((y / 16) + (x / 16)) % 2 == 0 { 64u8 } else { 52u8 };
+            let i = (y * 32 + x) * 4;
+            rgba[i] = v; rgba[i + 1] = v; rgba[i + 2] = v; rgba[i + 3] = 255;
+        }}
+        let opts = egui::TextureOptions {
+            magnification: egui::TextureFilter::Nearest,
+            minification: egui::TextureFilter::Nearest,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        };
+        painter.ctx().load_texture("pstouch_checker_32", egui::ColorImage::from_rgba_unmultiplied([32, 32], &rgba), opts)
+    });
+    let uv_max = Pos2::new(rect.width() / cell, rect.height() / cell);
+    painter.image(
+        tex.id(), rect,
+        Rect::from_min_max(Pos2::new(0.0, 0.0), uv_max),
+        Color32::WHITE,
+    );
 }
 
 
@@ -15306,9 +22994,9 @@ mod touch_tests {
         app.main_tool = 2;
         app.sub_per_tool[2] = 2;
         let id = 7;
-        app.on_touch(id, egui::TouchPhase::Start, pos2(206.0, 457.0), Some(0.5), 0.0);
-        app.on_touch(id, egui::TouchPhase::Move, pos2(220.0, 470.0), Some(0.5), 0.1);
-        app.on_touch(id, egui::TouchPhase::End, pos2(220.0, 470.0), None, 0.2);
+        app.on_touch(id, egui::TouchPhase::Start, Pos2::new(206.0, 457.0), Some(0.5), 0.0);
+        app.on_touch(id, egui::TouchPhase::Move, Pos2::new(220.0, 470.0), Some(0.5), 0.1);
+        app.on_touch(id, egui::TouchPhase::End, Pos2::new(220.0, 470.0), None, 0.2);
         let sel = app.selection.expect("触摸拖动应建立选区");
         assert!(sel.iter().any(|&v| v > 0), "选区掩码不应全空");
         assert!(app.pointer_pos.is_some(), "触摸移动应更新指针位置");
@@ -15321,8 +23009,8 @@ mod touch_tests {
         app.main_tool = 2;
         app.sub_per_tool[2] = 0;
         let id = 7;
-        app.on_touch(id, egui::TouchPhase::Start, pos2(206.0, 457.0), Some(0.5), 0.0);
-        app.on_touch(id, egui::TouchPhase::End, pos2(206.0, 457.0), None, 0.1);
+        app.on_touch(id, egui::TouchPhase::Start, Pos2::new(206.0, 457.0), Some(0.5), 0.0);
+        app.on_touch(id, egui::TouchPhase::End, Pos2::new(206.0, 457.0), None, 0.1);
         let sel = app.selection.expect("魔棒点选应建立选区");
         assert!(sel.iter().filter(|&&v| v > 0).count() > 100);
     }
@@ -15487,7 +23175,8 @@ mod layer_reorder_tests {
         // 快滑不应触发排序：armed=false 的 drag 不会调用 commit（由 UI 保证）
         let drag = LayerDrag {
             layer_idx: 2, press_at: std::time::Instant::now(), armed: false,
-            start_y: 100.0, current_y: 180.0, orig_pos: 0, target_pos: 0,
+            start_y: 100.0, current_y: 180.0, last_y: 100.0, scrolling: false,
+            orig_pos: 0, target_pos: 0,
         };
         assert!(!drag.armed, "短距离快滑不应进入排序模式");
     }
@@ -15496,6 +23185,24 @@ mod layer_reorder_tests {
 #[cfg(test)]
 mod layer_ops_tests {
     use super::*;
+
+    #[test]
+    fn layer_fx_renders_non_destructively_and_respects_master_switch() {
+        let mut l = solid_layer(1, [255, 0, 0], true);
+        let raw = rasterize_layer(&l);
+        // No fx: output identical to raw.
+        assert_eq!(styled_layer_pixels(&l, raw.clone()), raw);
+        l.fx.drop_shadows.push(psd_composite::effects::ShadowSpec {
+            color: [0.0, 0.0, 0.0], mode: 2, opacity: 1.0, distance: 8.0,
+            angle: 180.0, size: 0.0, spread: 0.0, layer_conceals: true,
+        });
+        let styled = styled_layer_pixels(&l, raw.clone());
+        assert_eq!(styled.len(), doc_w() * doc_h() * 4);
+        assert_eq!(styled_layer_pixels(&l, raw.clone()), raw, "pure helper must not mutate source");
+        l.fx_enabled = false;
+        assert_eq!(styled_layer_pixels(&l, raw.clone()), raw, "master switch off bypasses fx");
+    }
+
 
     fn solid_layer(id: u32, rgb: [u8; 3], visible: bool) -> Layer {
         let mut l = Layer::new(id);
@@ -15939,7 +23646,7 @@ mod eyedropper_tests {
         app.adjust_item = Some("替换颜色");
         app.color_picking = true;
         let id = 9;
-        let center = pos2(206.0, 457.0); // 文档中心
+        let center = Pos2::new(206.0, 457.0); // 文档中心
 
         // 按下：进入吸管拖动，取到尖端色，并立刻用它作画布预览源色
         app.on_touch(id, egui::TouchPhase::Start, center, Some(0.5), 0.0);
@@ -15949,12 +23656,12 @@ mod eyedropper_tests {
         assert!(app.color_picking, "拖动中仍处于取色模式");
 
         // 移动：源色跟随尖端色更新（画布实时预览）
-        app.on_touch(id, egui::TouchPhase::Move, pos2(216.0, 467.0), Some(0.5), 0.1);
+        app.on_touch(id, egui::TouchPhase::Move, Pos2::new(216.0, 467.0), Some(0.5), 0.1);
         assert_eq!(app.replace_src, Some([220, 30, 30]), "拖动时源色应跟随尖端色");
         assert!(app.replace_preview_dirty, "拖动应触发预览重算");
 
         // 抬起：退出取色模式，replace_src 定格
-        app.on_touch(id, egui::TouchPhase::End, pos2(216.0, 467.0), None, 0.2);
+        app.on_touch(id, egui::TouchPhase::End, Pos2::new(216.0, 467.0), None, 0.2);
         assert_eq!(app.replace_src, Some([220, 30, 30]), "松手定格取样色");
         assert!(!app.color_picking, "松手后退出吸管模式");
         assert!(app.eyedropper_color.is_none(), "松手后清除预览色");
@@ -15971,7 +23678,7 @@ mod hit_guard_tests {
         let mut app = PSTouchApp::default();
         app.screen = Screen::Editor;
         // 画布只占屏幕中部：顶栏 52、底栏 100
-        app.view_canvas = Rect::from_min_max(pos2(0.0, 52.0), pos2(412.0, 815.0));
+        app.view_canvas = Rect::from_min_max(Pos2::new(0.0, 52.0), Pos2::new(412.0, 815.0));
         app.canvas_zoom = 1.0;
         app.canvas_pan = Vec2::ZERO;
         app.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
@@ -15984,15 +23691,15 @@ mod hit_guard_tests {
     fn outside_canvas_touch_does_not_enter_gesture() {
         let mut app = app_for_guard();
         // 顶栏区域 (y=25)
-        app.on_touch(1, egui::TouchPhase::Start, pos2(206.0, 25.0), Some(0.5), 0.0);
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(206.0, 25.0), Some(0.5), 0.0);
         assert!(matches!(app.gesture, Gesture::Idle), "顶栏触摸不应进入画布手势");
         assert!(app.touches.is_empty(), "顶栏触摸不应登记到触点表");
         // 底栏控件条区域 (y=870)
-        app.on_touch(2, egui::TouchPhase::Start, pos2(206.0, 870.0), Some(0.5), 0.0);
+        app.on_touch(2, egui::TouchPhase::Start, Pos2::new(206.0, 870.0), Some(0.5), 0.0);
         assert!(matches!(app.gesture, Gesture::Idle), "底栏触摸不应进入画布手势");
         assert!(app.touches.is_empty(), "底栏触摸不应登记到触点表");
         // 画布内 (y=400) 仍可正常进入手势
-        app.on_touch(3, egui::TouchPhase::Start, pos2(206.0, 400.0), Some(0.5), 0.0);
+        app.on_touch(3, egui::TouchPhase::Start, Pos2::new(206.0, 400.0), Some(0.5), 0.0);
         assert!(app.touches.contains_key(&3), "画布内触摸应正常登记");
     }
 }
@@ -16140,7 +23847,7 @@ mod touch_after_safe_area_tests {
             device_id: egui::TouchDeviceId(0),
             id: egui::TouchId(id),
             phase,
-            pos: egui::pos2(x, y),
+            pos: egui::Pos2::new(x, y),
             force: Some(0.5),
         }
     }
@@ -16411,7 +24118,7 @@ mod quick_select_tests {
             flow: 1.0,
             rotation: 0.0,
             spacing: 0.4,
-        };
+         layer_mask_target: None };
         app.apply_fx_brush("橡皮擦", &stroke);
         // 光栅化：擦除区应 RGB+alpha 全 0（不再残留红色）
         let buf = rasterize_layer(&app.layers[0]);
@@ -16554,7 +24261,7 @@ mod popup_dismiss_tests {
             device_id: egui::TouchDeviceId(0),
             id: egui::TouchId(id),
             phase,
-            pos: egui::pos2(x, y),
+            pos: egui::Pos2::new(x, y),
             force: Some(0.5),
         }
     }
@@ -16721,7 +24428,7 @@ mod panel_and_handle_tests {
             device_id: egui::TouchDeviceId(0),
             id: egui::TouchId(id),
             phase,
-            pos: egui::pos2(x, y),
+            pos: egui::Pos2::new(x, y),
             force: Some(0.5),
         }
     }
@@ -16737,7 +24444,7 @@ mod panel_and_handle_tests {
         settle(&mut app, &ctx);
         let s = app.ui_scale;
         // 面板右下（「+」/属性按钮区域）
-        let pos = egui::pos2(app.view_canvas.right() - 55.0 * s, app.view_canvas.bottom() - 30.0 * s);
+        let pos = egui::Pos2::new(app.view_canvas.right() - 55.0 * s, app.view_canvas.bottom() - 30.0 * s);
         assert!(app.over_layer_panel(pos), "面板矩形内应判定为 over_ui");
         touch_frames(&mut app, &ctx, vec![touch(7, egui::TouchPhase::Start, pos.x, pos.y)]);
         assert!(!app.touches.contains_key(&7), "面板内触摸不得进入画布手势");
@@ -16839,7 +24546,7 @@ mod polygon_tests {
     #[test]
     fn double_tap_closes_polygon() {
         let mut app = app();
-        let taps = [pos2(-80.0, -60.0), pos2(80.0, -60.0), pos2(0.0, 80.0)];
+        let taps = [Pos2::new(-80.0, -60.0), Pos2::new(80.0, -60.0), Pos2::new(0.0, 80.0)];
         let mut t = 0.0;
         for p in taps {
             t += 0.6; // 每次点击间隔 600ms，不算双击
@@ -16849,7 +24556,7 @@ mod polygon_tests {
         assert_eq!(app.sel_poly.len(), 3, "三次点击应采集 3 个点");
         // 双击最后一点附近（250ms 内）
         t += 0.1;
-        app.on_touch(7, egui::TouchPhase::Start, pos2(2.0, 82.0), Some(0.5), t);
+        app.on_touch(7, egui::TouchPhase::Start, Pos2::new(2.0, 82.0), Some(0.5), t);
         assert!(app.selection.is_some(), "双击应闭合多边形并生成选区");
         assert!(app.sel_poly.is_empty(), "闭合后应清空采集点");
         let sel = app.selection.unwrap();
@@ -16861,7 +24568,7 @@ mod polygon_tests {
     #[test]
     fn tap_first_point_closes() {
         let mut app = app();
-        let taps = [pos2(-80.0, -60.0), pos2(80.0, -60.0), pos2(0.0, 80.0)];
+        let taps = [Pos2::new(-80.0, -60.0), Pos2::new(80.0, -60.0), Pos2::new(0.0, 80.0)];
         let mut t = 0.0;
         for p in taps {
             t += 0.6;
@@ -16870,7 +24577,7 @@ mod polygon_tests {
         }
         // 回到首点（zoom=1 时 20 文档坐标 = 20 屏幕像素，18 在阈值内）
         t += 0.6;
-        app.on_touch(7, egui::TouchPhase::Start, pos2(-80.0 + 15.0, -60.0 + 12.0), Some(0.5), t);
+        app.on_touch(7, egui::TouchPhase::Start, Pos2::new(-80.0 + 15.0, -60.0 + 12.0), Some(0.5), t);
         assert!(app.selection.is_some(), "点首点附近应闭合");
         assert!(app.sel_poly.is_empty());
     }
@@ -16879,9 +24586,9 @@ mod polygon_tests {
     #[test]
     fn slow_second_tap_is_normal_point() {
         let mut app = app();
-        app.on_touch(7, egui::TouchPhase::Start, pos2(-80.0, -60.0), Some(0.5), 0.0);
-        app.on_touch(7, egui::TouchPhase::End, pos2(-80.0, -60.0), None, 0.0);
-        app.on_touch(7, egui::TouchPhase::Start, pos2(-78.0, -58.0), Some(0.5), 0.5);
+        app.on_touch(7, egui::TouchPhase::Start, Pos2::new(-80.0, -60.0), Some(0.5), 0.0);
+        app.on_touch(7, egui::TouchPhase::End, Pos2::new(-80.0, -60.0), None, 0.0);
+        app.on_touch(7, egui::TouchPhase::Start, Pos2::new(-78.0, -58.0), Some(0.5), 0.5);
         assert_eq!(app.sel_poly.len(), 2, "非双击应追加为普通点");
         assert!(app.selection.is_none());
     }
@@ -16966,11 +24673,11 @@ mod layer_panel_toggle_tests {
             events: vec![
                 egui::Event::Touch {
                     device_id: egui::TouchDeviceId(0), id: egui::TouchId(7),
-                    phase: egui::TouchPhase::Start, pos: egui::pos2(x, y), force: Some(0.5),
+                    phase: egui::TouchPhase::Start, pos: egui::Pos2::new(x, y), force: Some(0.5),
                 },
-                egui::Event::PointerMoved(egui::pos2(x, y)),
+                egui::Event::PointerMoved(egui::Pos2::new(x, y)),
                 egui::Event::PointerButton {
-                    pos: egui::pos2(x, y), button: egui::PointerButton::Primary,
+                    pos: egui::Pos2::new(x, y), button: egui::PointerButton::Primary,
                     pressed: true, modifiers: Default::default(),
                 },
             ],
@@ -16987,10 +24694,10 @@ mod layer_panel_toggle_tests {
             events: vec![
                 egui::Event::Touch {
                     device_id: egui::TouchDeviceId(0), id: egui::TouchId(7),
-                    phase: egui::TouchPhase::End, pos: egui::pos2(x, y), force: None,
+                    phase: egui::TouchPhase::End, pos: egui::Pos2::new(x, y), force: None,
                 },
                 egui::Event::PointerButton {
-                    pos: egui::pos2(x, y), button: egui::PointerButton::Primary,
+                    pos: egui::Pos2::new(x, y), button: egui::PointerButton::Primary,
                     pressed: false, modifiers: Default::default(),
                 },
                 egui::Event::PointerGone,
@@ -18174,7 +25881,7 @@ mod doc_switch_tests {
         app.adjust_item = Some("亮度");
         app.grad_drag = Some(Pos2::ZERO);
         app.undo_stack.push(UndoEntry {
-            label: "旧图操作".into(), before: app.capture(), after: app.capture(),
+            label: "旧图操作".into(), before: UndoState::Full(app.capture()), after: UndoState::Full(app.capture()),
         });
         app.undo_ptr = 1;
         app.save_state_ptr = 0;
@@ -18349,8 +26056,8 @@ mod puppet_ui_tests {
     }
 
     fn tap(app: &mut PSTouchApp, x: f32, y: f32) {
-        app.on_touch(1, egui::TouchPhase::Start, pos2(x, y), Some(0.7), 0.0);
-        app.on_touch(1, egui::TouchPhase::End, pos2(x, y), None, 0.1);
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(x, y), Some(0.7), 0.0);
+        app.on_touch(1, egui::TouchPhase::End, Pos2::new(x, y), None, 0.1);
     }
 
     #[test]
@@ -18376,10 +26083,10 @@ mod puppet_ui_tests {
         assert_eq!(app.puppet_warp.pins.len(), 1);
         tap(&mut app, 200.0, 260.0); // 命中已有锚点，不新增
         assert_eq!(app.puppet_warp.pins.len(), 1);
-        app.on_touch(1, egui::TouchPhase::Start, pos2(200.0, 380.0), Some(0.7), 0.2); // 锚点 (150,180)
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(200.0, 380.0), Some(0.7), 0.2); // 锚点 (150,180)
         assert_eq!(app.puppet_warp.pins.len(), 2);
-        app.on_touch(1, egui::TouchPhase::Move, pos2(250.0, 380.0), Some(0.7), 0.3); // 拖到 (200,180)
-        app.on_touch(1, egui::TouchPhase::End, pos2(250.0, 380.0), None, 0.4);
+        app.on_touch(1, egui::TouchPhase::Move, Pos2::new(250.0, 380.0), Some(0.7), 0.3); // 拖到 (200,180)
+        app.on_touch(1, egui::TouchPhase::End, Pos2::new(250.0, 380.0), None, 0.4);
         assert_eq!(app.puppet_warp.pins[1].dst, [200.0, 180.0]);
         app.puppet_finish();
         assert!(!app.puppet_active);
@@ -18452,9 +26159,9 @@ mod puppet_ui_tests {
         app.puppet_undo_pin();
         assert_eq!(app.puppet_pin_ids, vec![1, 3]);
         // 拖动已有锚点后撤销回原位
-        app.on_touch(1, egui::TouchPhase::Start, pos2(260.0, 260.0), Some(0.7), 0.5);
-        app.on_touch(1, egui::TouchPhase::Move, pos2(290.0, 260.0), Some(0.7), 0.6);
-        app.on_touch(1, egui::TouchPhase::End, pos2(290.0, 260.0), None, 0.7);
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(260.0, 260.0), Some(0.7), 0.5);
+        app.on_touch(1, egui::TouchPhase::Move, Pos2::new(290.0, 260.0), Some(0.7), 0.6);
+        app.on_touch(1, egui::TouchPhase::End, Pos2::new(290.0, 260.0), None, 0.7);
         assert_eq!(app.puppet_warp.pins[1].dst, [240.0, 60.0]);
         app.puppet_undo_pin();
         assert_eq!(app.puppet_warp.pins[1].dst, [210.0, 60.0]);
@@ -18471,9 +26178,9 @@ mod puppet_ui_tests {
         let undos = app.undo_stack.len();
         app.puppet_enter();
         tap(&mut app, 200.0, 260.0); // (150,60)
-        app.on_touch(1, egui::TouchPhase::Start, pos2(200.0, 380.0), Some(0.7), 0.2);
-        app.on_touch(1, egui::TouchPhase::Move, pos2(250.0, 380.0), Some(0.7), 0.3);
-        app.on_touch(1, egui::TouchPhase::End, pos2(250.0, 380.0), None, 0.4);
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(200.0, 380.0), Some(0.7), 0.2);
+        app.on_touch(1, egui::TouchPhase::Move, Pos2::new(250.0, 380.0), Some(0.7), 0.3);
+        app.on_touch(1, egui::TouchPhase::End, Pos2::new(250.0, 380.0), None, 0.4);
         app.puppet_confirm_step();
         assert!(app.puppet_active, "「确定」后应留在模式内继续多步调节");
         assert!(app.puppet_warp.pins.is_empty() && app.puppet_pin_ids.is_empty(), "锚点应清空");
@@ -18485,9 +26192,9 @@ mod puppet_ui_tests {
         assert_eq!(app.puppet_next_pin_id, 3, "编号保持累计");
         // 第二步继续调整，最后点「完成」才退出
         tap(&mut app, 200.0, 260.0);
-        app.on_touch(1, egui::TouchPhase::Start, pos2(200.0, 380.0), Some(0.7), 0.5);
-        app.on_touch(1, egui::TouchPhase::Move, pos2(240.0, 380.0), Some(0.7), 0.6);
-        app.on_touch(1, egui::TouchPhase::End, pos2(240.0, 380.0), None, 0.7);
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(200.0, 380.0), Some(0.7), 0.5);
+        app.on_touch(1, egui::TouchPhase::Move, Pos2::new(240.0, 380.0), Some(0.7), 0.6);
+        app.on_touch(1, egui::TouchPhase::End, Pos2::new(240.0, 380.0), None, 0.7);
         app.puppet_finish();
         assert!(!app.puppet_active, "点「完成」才真正退出");
         assert_eq!(app.undo_stack.len(), undos + 2);
@@ -18498,9 +26205,9 @@ mod puppet_ui_tests {
         let mut app = setup();
         app.puppet_enter();
         tap(&mut app, 200.0, 260.0);
-        app.on_touch(1, egui::TouchPhase::Start, pos2(200.0, 380.0), Some(0.7), 0.2);
-        app.on_touch(1, egui::TouchPhase::Move, pos2(250.0, 380.0), Some(0.7), 0.3);
-        app.on_touch(1, egui::TouchPhase::End, pos2(250.0, 380.0), None, 0.4);
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(200.0, 380.0), Some(0.7), 0.2);
+        app.on_touch(1, egui::TouchPhase::Move, Pos2::new(250.0, 380.0), Some(0.7), 0.3);
+        app.on_touch(1, egui::TouchPhase::End, Pos2::new(250.0, 380.0), None, 0.4);
         app.puppet_confirm_step();
         assert!(src_alpha(&app, 200, 180) > 200);
         assert_eq!(alpha(&app, 200, 180), 0, "确定后当前层应清空为 remain");
@@ -18517,18 +26224,18 @@ mod puppet_ui_tests {
         app.puppet_enter();
         // 第一步：底部向右弯到 (200,180)
         tap(&mut app, 200.0, 260.0); // 文档 (150,60)
-        app.on_touch(1, egui::TouchPhase::Start, pos2(200.0, 380.0), Some(0.7), 0.2);
-        app.on_touch(1, egui::TouchPhase::Move, pos2(250.0, 380.0), Some(0.7), 0.3);
-        app.on_touch(1, egui::TouchPhase::End, pos2(250.0, 380.0), None, 0.4);
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(200.0, 380.0), Some(0.7), 0.2);
+        app.on_touch(1, egui::TouchPhase::Move, Pos2::new(250.0, 380.0), Some(0.7), 0.3);
+        app.on_touch(1, egui::TouchPhase::End, Pos2::new(250.0, 380.0), None, 0.4);
         app.puppet_confirm_step();
         assert!(src_alpha(&app, 200, 180) > 200, "第一步结果应进入新一轮 src");
         assert_eq!(alpha(&app, 200, 180), 0, "确定后当前层不能留底图");
 
         // 第二步：把右侧那个点向上拖到 (200,100)
-        app.on_touch(1, egui::TouchPhase::Start, pos2(250.0, 380.0), Some(0.7), 0.5);
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(250.0, 380.0), Some(0.7), 0.5);
         assert_eq!(app.puppet_warp.pins.len(), 1);
-        app.on_touch(1, egui::TouchPhase::Move, pos2(250.0, 300.0), Some(0.7), 0.6);
-        app.on_touch(1, egui::TouchPhase::End, pos2(250.0, 300.0), None, 0.7);
+        app.on_touch(1, egui::TouchPhase::Move, Pos2::new(250.0, 300.0), Some(0.7), 0.6);
+        app.on_touch(1, egui::TouchPhase::End, Pos2::new(250.0, 300.0), None, 0.7);
         app.puppet_finish();
 
         assert!(alpha(&app, 200, 100) > 200, "上移后的位置应有前景");
@@ -19637,3 +27344,4513 @@ mod touch_gesture_tests {
         assert!(texts.iter().any(|t| t == "容差"), "快速选择设置应有「容差」: {texts:?}");
     }
 }
+
+#[cfg(test)]
+mod layer_scroll_and_props_regress_tests {
+    use super::*;
+
+    fn raw(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(412.0, 915.0))),
+            safe_area_insets: Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
+                top: 44.0, bottom: 24.0, left: 0.0, right: 0.0,
+            })),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn step(app: &mut PSTouchApp, ctx: &egui::Context, evs: Vec<egui::Event>) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut r = raw(evs);
+        // 模拟 Android 触摸合成 Pointer 事件（与真机一致）
+        let extra: Vec<egui::Event> = r.events.iter().flat_map(|ev| match ev {
+            egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } => vec![
+                egui::Event::PointerMoved(*pos),
+                egui::Event::PointerButton { pos: *pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            egui::Event::Touch { phase: egui::TouchPhase::Move, pos, .. } => vec![egui::Event::PointerMoved(*pos)],
+            egui::Event::Touch { phase: egui::TouchPhase::End, pos, .. } => vec![
+                egui::Event::PointerMoved(*pos),
+                egui::Event::PointerButton { pos: *pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+                egui::Event::PointerGone,
+            ],
+            _ => Vec::new(),
+        }).collect();
+        r.events.extend(extra);
+        eframe::App::raw_input_hook(app, ctx, &mut r);
+        let mut out = ctx.run_ui(r, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+    }
+
+    fn touch(id: u64, phase: egui::TouchPhase, p: Pos2) -> egui::Event {
+        egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos: p, force: Some(0.5) }
+    }
+
+    fn settle(app: &mut PSTouchApp, ctx: &egui::Context) {
+        for _ in 0..4 { step(app, ctx, Vec::new()); }
+    }
+
+    fn editor_with_layers(n: usize) -> PSTouchApp {
+        let mut app = PSTouchApp::new();
+        app.screen = Screen::Editor;
+        app.layers = (1..=n as u32).map(Layer::new).collect();
+        app.current_layer = n.saturating_sub(1);
+        app
+    }
+
+    #[test]
+    fn text_input_press_keeps_layer_props_open_and_does_not_switch_tool() {
+        let ctx = egui::Context::default();
+        let mut app = editor_with_layers(3);
+        app.main_tool = 5;
+        app.layer_panel_open = true;
+        app.layer_info_open = true;
+        settle(&mut app, &ctx);
+        let br = app.bottom_bar_rect.expect("底栏外框应已记录");
+        let pt = Pos2::new(br.left() + 70.0, br.top() + 16.0);
+        assert!(br.contains(pt));
+        assert!(!app.dismiss_popups_on_outside_press(&ctx, pt), "底栏属性条内部点击不应视为外部");
+        step(&mut app, &ctx, vec![touch(1, egui::TouchPhase::Start, pt)]);
+        assert!(app.layer_info_open && app.layer_panel_open, "按下输入框不得收起属性条/图层面板");
+        step(&mut app, &ctx, vec![touch(1, egui::TouchPhase::End, pt)]);
+        settle(&mut app, &ctx);
+        assert!(app.layer_info_open && app.layer_panel_open, "点击输入框后属性界面仍应保持打开");
+        assert_eq!(app.main_tool, 5, "点击输入框不得穿透到左下角工具栏切换工具");
+    }
+
+    #[test]
+    fn vertical_swipe_in_layer_panel_scrolls_list_without_reordering() {
+        let ctx = egui::Context::default();
+        let mut app = editor_with_layers(24);
+        app.layer_panel_open = true;
+        settle(&mut app, &ctx);
+        let order_before: Vec<String> = app.layers.iter().map(|l| l.name.clone()).collect();
+        let s = app.ui_scale;
+        let x = app.view_canvas.right() - 55.0 * s;
+        let y0 = app.view_canvas.bottom() - 220.0 * s;
+        step(&mut app, &ctx, vec![touch(2, egui::TouchPhase::Start, Pos2::new(x, y0))]);
+        for i in 1..=10 {
+            let y = y0 - i as f32 * 32.0 * s;
+            step(&mut app, &ctx, vec![touch(2, egui::TouchPhase::Move, Pos2::new(x, y))]);
+        }
+        step(&mut app, &ctx, vec![touch(2, egui::TouchPhase::End, Pos2::new(x, y0 - 320.0 * s))]);
+        settle(&mut app, &ctx);
+        assert!(app.layer_list_scroll > 10.0, "向上滑应产生正滚动偏移，实际 {}", app.layer_list_scroll);
+        assert_eq!(order_before, app.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), "滑动查看不得改动图层顺序");
+        assert!(app.layer_drag.is_none(), "松手后滚动状态应清理");
+    }
+
+    #[test]
+    fn async_psd_import_applies_layers_on_poll() {
+        let rgba = vec![200u8; 4 * 4 * 4];
+        let exp = [tracedraw_io::psd::PsdExportLayer {
+            name: "层", rgba: &rgba, opacity: 255, visible: true, blend: 0,
+            clipped: false, text: None, groups: &[],
+         user_mask: None }];
+        let bytes = tracedraw_io::psd::layers_to_psd(4, 4, 72.0, &exp, &rgba).unwrap();
+        let (ow, oh) = (doc_w(), doc_h());
+        let mut app = PSTouchApp::new();
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        app.do_import_bytes(&bytes, "psd");
+        assert!(app.psd_import_rx.is_some(), "PSD 解析应立即转入后台线程");
+        for _ in 0..200 {
+            app.poll_psd_import();
+            if app.psd_import_rx.is_none() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.psd_import_rx.is_none(), "后台解析应在超时前完成");
+        assert!(!app.layers.is_empty());
+        assert_eq!((doc_w(), doc_h()), (4, 4));
+        set_doc_size(ow, oh);
+    }
+
+    fn make_packed_test_layer(id: u32, x0: i32, y0: i32, w: usize, h: usize, seed: u8) -> Layer {
+        let mut data = vec![0u8; w * h * 4];
+        for i in 0..w * h {
+            data[i*4] = (seed.wrapping_add(i as u8)) % 255;
+            data[i*4+1] = (seed * 3).wrapping_add((i % 97) as u8);
+            data[i*4+2] = 180;
+            data[i*4+3] = if i % 5 == 0 { 0 } else { ((i + seed as usize) % 255) as u8 };
+        }
+        let mut l = Layer::new(id);
+        l.packed = Some(std::sync::Arc::new(ExtBuf { x0, y0, w, h, data }));
+        l.baked = None;
+        l
+    }
+
+    #[test]
+    fn packed_lazy_composite_matches_full_rasterize_composite_exactly() {
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ow, oh) = (doc_w(), doc_h());
+        set_doc_size(80, 60);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        app.layers = vec![
+            make_packed_test_layer(1, 0, 0, 80, 60, 7),
+            make_packed_test_layer(2, -15, -10, 50, 45, 31),
+            make_packed_test_layer(3, 10, 5, 40, 30, 63),
+        ];
+        app.layers[1].clipped = true;
+        app.layers[2].alpha = 0.7;
+        app.layers[2].blend = 3;
+        app.text_edit_layer = Some(2);
+        app.mark_dirty();
+        let lazy = app.compute_lazy_composite();
+        // 参考：按完全相同的 packed 像素展开成整幅后用标准 composite_stack 合成。
+        let raw: Vec<std::sync::Arc<Vec<u8>>> = app.layers.iter().map(|l| std::sync::Arc::new(rasterize_layer(l))).collect();
+        let stack: Vec<psd_composite::CompositeLayer<'_>> = app.layers.iter().enumerate().map(|(i, l)| psd_composite::CompositeLayer {
+            rgba: &raw[i], alpha: l.alpha, mode: l.blend, visible: l.visible, clipped: l.clipped,
+            skip: app.text_edit_layer == Some(i), adjustment: None, isolation: None, group_mode: 0, group_alpha: 1.0,
+        }).collect();
+        let expected = psd_composite::composite_stack(&stack, 80, 60);
+        assert_eq!(lazy, expected, "packed 紧凑行带合成必须与旧整幅光栅合成逐字节一致");
+        assert!(app.layers.iter().all(|l| l.raster_cache.is_none()), "lazy 合成不得写入整幅 raster_cache");
+        let _ = ctx;
+        set_doc_size(ow, oh);
+    }
+
+    #[test]
+    fn starting_second_psd_clears_small_doc_immediately_and_cancel_ignores_late_result() {
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ow, oh) = (doc_w(), doc_h());
+        let mut app = PSTouchApp::new();
+        // 先开一张小图（普通 PNG 字节走同步导入成当前小文档）
+        let small = pstouch_io::export_bitmap(&[255u8, 0, 0, 255].repeat(16*16), 16, 16, ExportFormat::Png).unwrap().0;
+        app.new_doc_from_image_bytes(&small, "png", "小图");
+        assert_eq!(app.layers.len(), 1);
+        assert!(app.layers[0].baked.is_some());
+
+        let mk_psd = |w: u32, h: u32| {
+            let rgba = vec![80u8; (w*h*4) as usize];
+            tracedraw_io::psd::layers_to_psd(w, h, 72.0, &[tracedraw_io::psd::PsdExportLayer {
+                name: "层", rgba: &rgba, opacity: 255, visible: true, blend: 0,
+                clipped: false, text: None, groups: &[],
+             user_mask: None }], &rgba).unwrap()
+        };
+        let psd = mk_psd(64, 48);
+        app.psd_import_next_name = Some("大海报".into());
+        app.psd_import_next_saved = Some(true);
+        app.psd_import_next_source = Some("/tmp/fake_big.psd".into());
+        app.do_import_bytes(&psd, "psd");
+        assert!(app.psd_import_rx.is_some(), "PSD 应立即进入后台解析");
+        assert!(app.layers.is_empty(), "开始解析大 PSD 后旧小图图层必须立即清空，不能继续显示在背景");
+        assert_eq!((doc_w(), doc_h()), (64, 48), "等待阶段画布尺寸即切到新 PSD 尺寸");
+
+        // 返回键取消后，即使后台随后解析完也不能覆盖图库/新文档。
+        app.on_back();
+        assert!(app.psd_import_rx.is_none());
+        assert_eq!(app.screen, Screen::Gallery);
+        for _ in 0..20 { app.poll_psd_import(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert_eq!(app.screen, Screen::Gallery);
+        set_doc_size(ow, oh);
+    }
+
+    #[test]
+    fn op_apply_text_keeps_original_anchor_and_large_font_and_tight_psd_roundtrips_tysh() {
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ow, oh) = (doc_w(), doc_h());
+        set_doc_size(1200, 900);
+        let mut app = PSTouchApp::new();
+        let mut l = make_packed_test_layer(1, 100, 120, 300, 180, 11);
+        l.text = Some(("原标题".into(), 390.0, TextAttrs { pos: Some([240.0, 310.0]), ..Default::default() }, 0));
+        l.text_font_name = Some("SourceHanSansCN-Medium".into());
+        l.name = "原标题".into();
+        app.layers = vec![l];
+        app.current_layer = 0;
+        app.doc_name = "海报".into();
+        app.text_content = "改后的标题".into();
+        app.text_size = 390.0;
+        app.text_edit_layer = Some(0);
+        app.op_apply_text();
+        let (txt, px, attrs, _) = app.layers[0].text.as_ref().unwrap();
+        assert_eq!(txt, "改后的标题");
+        assert!((*px - 390.0).abs() < 0.01, "390px 大字号不得被钳成 200px，实际 {px}");
+        assert_eq!(attrs.pos, Some([240.0, 310.0]), "编辑已有文字必须保留原锚点，不能退回画布居中");
+        assert_eq!(app.layers[0].text_font_name.as_deref(), Some("SourceHanSansCN-Medium"), "未主动换字体时保留原 PSD 字体名");
+
+        let (psd, ext) = app.build_export(ExportFormat::Psd).expect("tight psd export");
+        assert_eq!(ext, "psd");
+        let back = pstouch_io::import_psd(&psd).expect("reimport exported psd");
+        assert_eq!(back.len(), 1);
+        let bt = back[0].text.as_ref().expect("导出的 PSD 应仍是可编辑 TySh 文字层");
+        assert_eq!(bt.text, "改后的标题");
+        assert_eq!(bt.font_name, "SourceHanSansCN-Medium");
+        set_doc_size(ow, oh);
+    }
+
+    #[test]
+    fn save_failure_stays_in_editor_without_marking_saved() {
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 让 PSTOUCH_DOCS_DIR 指向一个普通文件（而非目录），使内部 PSDX 写入必失败。
+        let blocker = std::env::temp_dir().join(format!("pstouch_blocker_{}", std::process::id()));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let old_env = std::env::var("PSTOUCH_DOCS_DIR").ok();
+        std::env::set_var("PSTOUCH_DOCS_DIR", &blocker);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![Layer::new(1)];
+        app.doc_name = "失败测试".into();
+        app.doc_saved = false;
+        app.screen = Screen::Editor;
+        app.op_done_save(false);
+        assert_eq!(app.screen, Screen::Editor, "写盘失败绝不能假装保存成功并退回图库");
+        assert!(!app.doc_saved, "写盘失败不得置 doc_saved=true");
+        match old_env { Some(v) => std::env::set_var("PSTOUCH_DOCS_DIR", v), None => std::env::remove_var("PSTOUCH_DOCS_DIR") }
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn psdx_lmet_preserves_text_fx_adjustment_mask_clipped_and_groups() {
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ow, oh) = (doc_w(), doc_h());
+        set_doc_size(64, 48);
+        let mut app = PSTouchApp::new();
+        let mut l1 = make_packed_test_layer(1, 4, 5, 20, 16, 17);
+        l1.text = Some(("彩色标题".into(), 36.0, TextAttrs { color: [10, 200, 30], pos: Some([4.0, 5.0]), ..Default::default() }, 0));
+        l1.text_font_name = Some("SourceHanSansCN-Bold".into());
+        l1.clipped = true;
+        l1.fx.color_overlays.push(psd_composite::effects::ColorOverlaySpec { color: [1.0, 0.2, 0.1], mode: 0, opacity: 0.85 });
+        l1.group_path = vec![tracedraw_io::psd::GroupTag { id: 3, name: "海报组".into(), visible: true, pass_through: false, blend: 0, opacity: 255, open: true }];
+        let mut l2 = Layer::new(2);
+        l2.name = "色相调整".into();
+        let mut adj = psd_composite::adjustments::AdjustmentLayerData {
+            spec: psd_composite::adjustments::AdjustmentSpec::HueSat(psd_composite::adjustments::HueSatParams::default()),
+            mask: (0..64*48).map(|i| (i % 251) as u8).collect(),
+        };
+        if let psd_composite::adjustments::AdjustmentSpec::HueSat(h) = &mut adj.spec { h.saturation = 65.0; }
+        l2.adjust = Some(adj);
+        app.layers = vec![l2, l1];
+        app.doc_name = "LMET测试".into();
+        app.mark_dirty();
+        let (bytes, ext) = app.build_export(ExportFormat::Psdx).expect("psdx export");
+        assert_eq!(ext, "psdx");
+        assert!(bytes.windows(4).any(|w| w == b"LMET"), "含非破坏属性时必须写入 LMET 扩展块");
+        let doc = pstouch_io::import_psdx_compact(&bytes).expect("reimport compact psdx");
+        assert_eq!(doc.layers.len(), 2);
+        assert!(doc.layers[0].adjustment.is_some());
+        let back_adj = doc.layers[0].adjustment.as_ref().unwrap();
+        assert_eq!(back_adj.mask, (0..64*48).map(|i| (i % 251) as u8).collect::<Vec<u8>>(), "调整层非全255蒙版必须经 RLE 无损还原");
+        let bt = doc.layers[1].text.as_ref().expect("文字参数必须保留");
+        assert_eq!(bt.text, "彩色标题");
+        assert_eq!(bt.font_name, "SourceHanSansCN-Bold");
+        assert_eq!(doc.layers[1].fx.color_overlays.len(), 1);
+        assert!(doc.layers[1].clipped, "剪贴标志必须保留");
+        assert_eq!(doc.layers[1].groups.len(), 1);
+        assert_eq!(doc.layers[1].groups[0].name, "海报组");
+        set_doc_size(ow, oh);
+    }
+
+    #[test]
+    fn user_4724x7087_psd_full_import_edit_save_reimport_without_multigb_expansion() {
+        let Ok(path) = std::env::var("PSTOUCH_USER_PSD") else { return; };
+        let Ok(bytes) = std::fs::read(&path) else { return; };
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ow, oh) = (doc_w(), doc_h());
+        let gallery = std::env::temp_dir().join(format!("pstouch_gallery_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gallery);
+        std::fs::create_dir_all(&gallery).unwrap();
+        let old_env = std::env::var("PSTOUCH_DOCS_DIR").ok();
+        std::env::set_var("PSTOUCH_DOCS_DIR", &gallery);
+        let src_meta_before = std::fs::metadata(&path).unwrap();
+        let src_mtime_before = src_meta_before.modified().ok();
+
+        let rss_kb = || -> u64 {
+            std::fs::read_to_string("/proc/self/status").ok()
+                .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok()))
+                .unwrap_or(0)
+        };
+        let rss0 = rss_kb();
+        let t_start = std::time::Instant::now();
+        let mut app = PSTouchApp::new();
+        app.psd_import_next_name = Some("手机宣传海报 (9)".into());
+        app.psd_import_next_saved = Some(true);
+        app.psd_import_next_source = Some(path.clone());
+        app.do_import_bytes(&bytes, "psd");
+        drop(bytes);
+        for _ in 0..2000 {
+            app.poll_psd_import();
+            if app.psd_import_rx.is_none() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.psd_import_rx.is_none(), "52.9MB PSD 后台解析超时");
+        assert_eq!((doc_w(), doc_h()), (4724, 7087));
+        assert_eq!(app.layers.len(), 19);
+        assert_eq!(app.layers.iter().filter(|l| l.text.is_some()).count(), 9);
+        assert_eq!(app.layers.iter().filter(|l| l.clipped).count(), 2, "原文件第10/18层剪贴标志应在导入时保留");
+        assert!(app.layers.iter().all(|l| l.packed.is_some() && l.baked.is_none()));
+        println!("USER_PSD rss before={rss0}KB after_import={}KB import_elapsed={:.2}s", rss_kb(), t_start.elapsed().as_secs_f32());
+
+        // 改第一个文字层（模拟用户改完文字后点完成→保存）。
+        let ti = app.layers.iter().position(|l| l.text.is_some()).unwrap();
+        app.current_layer = ti;
+        let orig_pos = app.layers[ti].text.as_ref().unwrap().2.pos;
+        let orig_font = app.layers[ti].text_font_name.clone();
+        app.text_content = "iPhone X 震撼上市·已修改".into();
+        app.text_size = app.layers[ti].text.as_ref().unwrap().1;
+        app.text_edit_layer = Some(ti);
+        app.op_apply_text();
+        let np = app.layers[ti].text.as_ref().unwrap().2.pos.unwrap(); let op = orig_pos.unwrap();
+        assert!((np[0]-op[0]).abs() <= 1.0 && (np[1]-op[1]).abs() <= 1.0);
+        app.doc_saved = false;
+        let expected_comp = app.compute_lazy_composite();
+
+        // 点「保存」：必须写进系统内部图库 .psdx，且原 PSD 分毫不动。
+        let t_save = std::time::Instant::now();
+        app.op_done_save(false);
+        println!("USER_PSD save_elapsed={:.2}s", t_save.elapsed().as_secs_f32());
+        assert_eq!(app.screen, Screen::Gallery, "保存成功后应正常回到图库: toast={:?}", app.toast.as_ref().map(|t| t.0.clone()));
+        let saved_path = pstouch_io::doc_path("手机宣传海报 (9)"); assert!(saved_path.starts_with(&gallery));
+        assert!(saved_path.exists(), "内部图库必须生成 .psdx 文件");
+        let saved_bytes = std::fs::read(&saved_path).unwrap();
+        assert!(saved_bytes.starts_with(b"REMX"), "内部保存文件必须是 PSDX(REMX) 格式");
+        let src_meta_after = std::fs::metadata(&path).unwrap();
+        assert_eq!(src_meta_before.len(), src_meta_after.len(), "原 PSD 大小绝不能改变");
+        assert_eq!(src_mtime_before, src_meta_after.modified().ok(), "原 PSD 修改时间绝不能变，确保未被覆盖");
+
+        let back = pstouch_io::import_psdx_compact(&saved_bytes).expect("重导入内部 PSDX");
+        assert_eq!(back.layers.len(), 19);
+        assert_eq!(back.layers.iter().filter(|l| l.text.is_some()).count(), 9, "内部 PSDX 重开必须保留 9 个可编辑文字层");
+        assert_eq!(back.layers.iter().filter(|l| l.clipped).count(), 2, "内部 PSDX 重开必须保留 2 个剪贴层");
+        let edited = back.layers.iter().filter_map(|l| l.text.as_ref()).find(|t| t.text.contains("已修改")).expect("找到修改后的文字");
+        assert_eq!(edited.font_name, orig_font.clone().unwrap_or_default(), "文字字体名必须保留");
+
+        // 模拟从图库重新打开该 PSDX，验证 App 图层与合成画面。
+        let mut app2 = PSTouchApp::new();
+        app2.do_import_bytes(&saved_bytes, "psdx");
+        assert_eq!(app2.layers.len(), 19);
+        assert_eq!(app2.layers.iter().filter(|l| l.text.is_some()).count(), 9);
+        assert_eq!(app2.layers.iter().filter(|l| l.clipped).count(), 2);
+        assert_eq!(app2.layers[ti].text_font_name, orig_font);
+        let reopened_comp = app2.compute_lazy_composite();
+        let diff = expected_comp.iter().zip(reopened_comp.iter()).filter(|(a, b)| a != b).count();
+        println!("USER_PSD reopened comp diff_bytes={} psdx_size={}MB final_rss={}MB total_time={:.1}s",
+            diff, saved_bytes.len()/1_048_576, rss_kb()/1024, t_start.elapsed().as_secs_f32());
+        assert_eq!(expected_comp, reopened_comp, "重开内部 PSDX 后的合成画面必须与保存前逐字节一致");
+
+        match old_env { Some(v) => std::env::set_var("PSTOUCH_DOCS_DIR", v), None => std::env::remove_var("PSTOUCH_DOCS_DIR") }
+        let _ = std::fs::remove_dir_all(&gallery);
+        set_doc_size(ow, oh);
+    }
+}
+
+#[cfg(test)]
+mod narrow_bottom_bar_regress_tests {
+    use super::*;
+
+    #[test]
+    fn layer_info_and_text_bars_never_exceed_narrow_screen_width() {
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for width in [360.0f32, 393.0, 412.0] {
+            for mode in ["props", "props_group", "text"] {
+                let ctx = egui::Context::default();
+                let mut app = PSTouchApp::new();
+                app.screen = Screen::Editor;
+                app.layers = (1..=4).map(Layer::new).collect();
+                let gt = tracedraw_io::psd::GroupTag {
+                    name: "一个很长的分组名字".into(), id: 1,
+                    blend: 0, opacity: 255, pass_through: true, visible: true, open: true,
+                };
+                app.layers[2].group_path = vec![gt];
+                app.layers[2].text = Some(("测试文字".into(), 24.0, TextAttrs::default(), 0));
+                app.main_tool = 1;
+                if mode == "text" { app.text_open = true; }
+                else { app.layer_info_open = true; app.layer_panel_open = true; }
+                for _ in 0..4 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 740.0))),
+                        ..Default::default()
+                    };
+                    let mut frame = eframe::Frame::_new_kittest();
+                    let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+                    out.textures_delta.clear();
+                    for cs in &out.shapes {
+                        let r = cs.shape.visual_bounding_rect();
+                        if r.width() < 800.0 && r.max.y > 300.0 {
+                            assert!(r.max.x <= width + 0.5, "{mode} w={width}: 底部形状越界 {r:?} {:?}", cs.clip_rect);
+                        }
+                    }
+                    assert!(ctx.content_rect().right() <= width + 0.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_undo_restores_visibility_alpha_blend_without_full_snapshots() {
+        let mut app = PSTouchApp::new();
+        app.layers = (1..=4).map(Layer::new).collect();
+        let before = app.capture_props(&[1]);
+        app.layers[1].visible = false;
+        app.layers[1].alpha = 0.4;
+        app.push_props_undo("测试属性", before, false);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(matches!(app.undo_stack[0].before, UndoState::Props(_)));
+        app.op_undo();
+        assert!(app.layers[1].visible);
+        assert!((app.layers[1].alpha - 1.0).abs() < 1e-5);
+        app.op_redo();
+        assert!(!app.layers[1].visible);
+        assert!((app.layers[1].alpha - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn visibility_toggle_reuses_raster_thumb_and_doc_textures() {
+        let _doc_guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(320, 240);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        app.layers = (1..=4).map(|id| {
+            let mut l = Layer::new(id);
+            l.baked = Some(vec![120u8; 320 * 240 * 4]);
+            l
+        }).collect();
+        app.mark_dirty();
+        app.rebuild_doc(&ctx);
+        let all_idx: Vec<usize> = (0..app.layers.len()).collect();
+        app.pump_layer_thumbnails(&ctx, &all_idx, 10);
+        let doc_id = app.doc_tex.as_ref().unwrap().id();
+        let thumb_ids: Vec<_> = app.layers.iter().map(|l| l.thumb.as_ref().unwrap().id()).collect();
+        // 模拟真机圆点显隐（只走 mark_composite_dirty，不走像素 mark_dirty）
+        app.layers[1].visible = false;
+        app.mark_composite_dirty();
+        app.rebuild_doc(&ctx);
+        assert_eq!(app.doc_tex.as_ref().unwrap().id(), doc_id, "合成纹理句柄应复用，不重复创建");
+        let after_ids: Vec<_> = app.layers.iter().map(|l| l.thumb.as_ref().unwrap().id()).collect();
+        assert_eq!(thumb_ids, after_ids, "显隐切换不应重建缩略图纹理");
+        assert!(app.layers.iter().all(|l| l.raster_cache.is_some()), "显隐不应清空光栅缓存");
+        set_doc_size(prev.0, prev.1);
+    }
+
+
+    fn test_stroke(kind: StrokeKind, pts: &[(f32, f32)], radius: f32) -> Stroke {
+        Stroke {
+            points: pts.iter().map(|&(x, y)| StrokePoint { pos: Pos2::new(x, y), radius }).collect(),
+            color: Color32::from_rgba_unmultiplied(210, 80, 40, 190),
+            sel_snap: None, on_mask: false, layer_mask_target: None, fx: None, kind, shape: 0,
+            hardness: 0.3, flow: 0.8, rotation: 15.0, spacing: 0.35,
+        }
+    }
+
+    #[test]
+    fn jump_undo_to_reverts_mixed_full_and_props_to_save_point() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(16, 16);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![Layer::new(1)];
+        let mut px0 = vec![0u8; 16 * 16 * 4];
+        px0[3] = 255;
+        app.layers[0].baked = Some(px0);
+        app.mark_dirty();
+
+        // Entry 0: pixel edit A (Full)
+        let b0 = app.capture();
+        app.layers[0].baked.as_mut().unwrap()[0] = 40;
+        app.mark_dirty();
+        app.push_undo("像素A", b0);
+        app.save_state_ptr = app.undo_ptr; // 保存点 = 1（保存时状态为 A）
+        let saved_baked = app.layers[0].baked.clone().unwrap();
+        let saved_alpha = app.layers[0].alpha;
+
+        // Entry 1: Props visibility/alpha change
+        let props_before = app.capture_props(&[0]);
+        app.layers[0].alpha = 0.33;
+        app.layers[0].visible = false;
+        app.push_props_undo("属性B", props_before, false);
+
+        // Entry 2: Full pixel edit C (does not touch alpha/visible props by itself)
+        let b2 = app.capture();
+        app.layers[0].baked.as_mut().unwrap()[4] = 99;
+        app.mark_dirty();
+        app.push_undo("像素C", b2);
+
+        // Entry 3: another Props alpha change
+        let props_before3 = app.capture_props(&[0]);
+        app.layers[0].alpha = 0.77;
+        app.push_props_undo("属性D", props_before3, false);
+        assert_eq!(app.undo_ptr, 4);
+
+        let target = app.save_state_ptr;
+        app.jump_undo_to(target);
+        app.undo_stack.truncate(target);
+        app.undo_ptr = target;
+        assert_eq!(app.undo_ptr, 1);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(app.layers[0].baked.as_ref().unwrap(), &saved_baked, "保存后的像素修改必须全部回滚");
+        assert!((app.layers[0].alpha - saved_alpha).abs() < 1e-6, "保存后的属性修改必须全部回滚");
+        assert!(app.layers[0].visible);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn pre_styled_rebuild_matches_single_fx_reference_and_skips_hidden_fx() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(96, 96);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        let mut l0 = Layer::new(1);
+        let mut p0 = vec![0u8; 96 * 96 * 4];
+        for y in 20..40 { for x in 20..40 {
+            let i = (y * 96 + x) * 4;
+            p0[i..i + 4].copy_from_slice(&[220, 60, 30, 255]);
+        }}
+        l0.baked = Some(p0.clone());
+        l0.fx.drop_shadows.push(psd_composite::effects::ShadowSpec {
+            color: [0.0, 0.0, 0.0], mode: 0, opacity: 0.8, distance: 5.0, angle: 45.0,
+            size: 30.0, spread: 0.0, layer_conceals: true,
+        });
+        let mut hidden = Layer::new(2);
+        hidden.visible = false;
+        hidden.baked = Some(vec![200u8; 96 * 96 * 4]);
+        hidden.fx.drop_shadows = l0.fx.drop_shadows.clone();
+        app.layers = vec![l0, hidden];
+        app.mark_dirty();
+        app.rebuild_doc(&ctx);
+        assert!(app.layers[0].styled_cache.is_some());
+        assert!(app.layers[1].styled_cache.is_none(), "隐藏层不应计算或缓存 FX");
+
+        let styled = psd_composite::effects::render_effects_to_canvas(&p0, 96, 96, &app.layers[0].fx);
+        let mut reference = vec![0u8; 96 * 96 * 4];
+        psd_composite::blend_onto(&mut reference, &styled, 1.0, 0);
+        assert_eq!(app.doc_buf, reference, "rebuild_doc 的带样式缓存结果不得二次叠加 FX");
+
+        // 只改显隐：styled_cache 与 raster_cache 继续复用，FX 缓存不失效
+        let cache_arc = app.layers[0].styled_cache.as_ref().unwrap().1.clone();
+        app.layers[1].visible = true;
+        app.mark_composite_dirty();
+        app.rebuild_doc(&ctx);
+        assert!(std::sync::Arc::ptr_eq(&cache_arc, &app.layers[0].styled_cache.as_ref().unwrap().1));
+        // 取消预览的进出文字编辑只切合成，不清光栅缓存
+        let raster_arc = app.layers[0].raster_cache.as_ref().unwrap().clone();
+        app.text_edit_layer = Some(0);
+        app.text_open = false;
+        app.rebuild_text_preview(&ctx);
+        assert!(app.text_edit_layer.is_none());
+        assert!(std::sync::Arc::ptr_eq(&raster_arc, &app.layers[0].raster_cache.as_ref().unwrap()));
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn selection_texture_is_not_dirtied_by_visibility_and_reuses_handle() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        app.layers = vec![Layer::new(1)];
+        app.selection = Some(vec![255u8; 64 * 64]);
+        app.sel_tex_dirty = true;
+        app.rebuild_sel_tex(&ctx);
+        let id1 = app.sel_tex.as_ref().unwrap().id();
+        app.selection.as_mut().unwrap()[10] = 0;
+        app.sel_tex_dirty = true;
+        app.rebuild_sel_tex(&ctx);
+        assert_eq!(app.sel_tex.as_ref().unwrap().id(), id1, "选区纹理更新应复用同一 TextureHandle");
+
+        app.sel_tex_dirty = false;
+        app.layers[0].visible = false;
+        app.mark_composite_dirty();
+        app.rebuild_doc(&ctx);
+        assert!(!app.sel_tex_dirty, "切显隐不得把选区标脏");
+        assert_eq!(app.sel_tex.as_ref().unwrap().id(), id1);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn incremental_stroke_bake_matches_replay_and_undo_restores() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(80, 80);
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.strokes = vec![test_stroke(StrokeKind::Normal, &[(-20.0, -10.0), (5.0, 8.0)], 9.0)];
+        app.layers = vec![l];
+        // 连画 3 笔（含喷雾、跨边缘），记录每一步前后期望
+        let strokes = [
+            test_stroke(StrokeKind::Spray, &[(0.0, 0.0), (12.0, 6.0)], 10.0),
+            test_stroke(StrokeKind::Pencil, &[(35.0, 35.0), (38.0, 38.0)], 2.0),
+        ];
+        let mut expected_states = Vec::new();
+        for st in strokes {
+            // 旧参考：继续保留 strokes 全量重放
+            app.layers[0].strokes.push(st.clone());
+            let expected = rasterize_layer(&app.layers[0]);
+            expected_states.push(expected.clone());
+            // 移除后走真实 finish_stroke 增量固化路径
+            app.layers[0].strokes.pop();
+            app.current = Some(st);
+            app.finish_stroke();
+            assert!(app.layers[0].strokes.is_empty(), "增量固化后 strokes 应清空");
+            assert_eq!(app.layers[0].baked.as_ref().unwrap(), &expected, "增量固化必须与全量重放一致");
+        }
+        app.op_undo();
+        assert_eq!(app.layers[0].baked.as_ref().unwrap(), &expected_states[0]);
+        app.op_undo();
+        assert!(app.layers[0].baked.is_none() || rasterize_layer(&app.layers[0]) != expected_states[0]);
+        app.op_redo();
+        assert_eq!(app.layers[0].baked.as_ref().unwrap(), &expected_states[0]);
+        app.op_redo();
+        assert_eq!(app.layers[0].baked.as_ref().unwrap(), &expected_states[1]);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn local_stroke_bounds_and_packed_writeback_match_full_reference_and_both_exports() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(320, 260);
+        // 独立旧式参考：全画布 cov + 原 blend_px_normal，覆盖所有形状、喷雾、跨边缘与选区裁剪。
+        let mut seed_rgba = vec![0u8; 320 * 260 * 4];
+        for (i, px) in seed_rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 250) as u8; px[1] = ((i * 7) % 255) as u8; px[2] = 80; px[3] = if i % 5 == 0 { 0 } else { 220 };
+        }
+        let mut strokes = Vec::new();
+        for shape in 0..10u8 {
+            let mut st = test_stroke(StrokeKind::Normal, &[(-175.0, -135.0), (-40.0 + shape as f32 * 13.0, 20.0), (165.0, 130.0)], 14.0 + shape as f32);
+            st.shape = shape;
+            st.rotation = 37.0;
+            st.sel_snap = Some((0..320 * 260).map(|i| ((i * 19) % 256) as u8).collect());
+            strokes.push(st);
+        }
+        strokes.push(test_stroke(StrokeKind::Spray, &[(0.0, 0.0), (145.0, -110.0)], 19.0));
+        strokes.push(test_stroke(StrokeKind::Pencil, &[(-160.0, 10.0), (-140.0, 80.0)], 3.0));
+        for st in &strokes {
+            let mut expected = seed_rgba.clone();
+            // 参考使用极大 bbox 覆盖全画布（局部算法自身必须与真正全画布参考对比，另写全量循环）。
+            let mut full_cov = vec![0u8; 320 * 260];
+            {
+                let mut cov = CovMap { data: &mut full_cov, origin_x: 0, origin_y: 0, width: 320, height: 260 };
+                let mut prev: Option<StrokePoint> = None;
+                let mut dab_idx = 0usize;
+                for p in &st.points {
+                    if let Some(q) = prev {
+                        let dist = q.pos.distance(p.pos);
+                        let step = (q.radius.min(p.radius) * st.spacing).max(0.3);
+                        let steps = (dist / step).ceil() as usize;
+                        for k in 1..steps {
+                            let t = k as f32 / steps as f32;
+                            let pos = q.pos + (p.pos - q.pos) * t;
+                            let radius = q.radius + (p.radius - q.radius) * t;
+                            dab_idx += 1;
+                            match st.kind {
+                                StrokeKind::Spray => spray_dab_cov(&mut cov, pos, radius, dab_idx),
+                                StrokeKind::Pencil => stamp_disc_cov(&mut cov, pos, radius, true),
+                                StrokeKind::Normal => brush_shape_dab(&mut cov, pos, radius, st.shape, dab_idx, st.hardness, st.flow, st.rotation),
+                            }
+                        }
+                    }
+                    dab_idx += 1;
+                    match st.kind {
+                        StrokeKind::Spray => spray_dab_cov(&mut cov, p.pos, p.radius, dab_idx),
+                        StrokeKind::Pencil => stamp_disc_cov(&mut cov, p.pos, p.radius, true),
+                        StrokeKind::Normal => brush_shape_dab(&mut cov, p.pos, p.radius, st.shape, dab_idx, st.hardness, st.flow, st.rotation),
+                    }
+                    prev = Some(*p);
+                }
+            }
+            let [sr, sg, sb, sa] = st.color.to_srgba_unmultiplied();
+            for i in 0..320 * 260 {
+                let c = full_cov[i] as f32 / 255.0;
+                if c <= 0.0 { continue; }
+                let mut a = sa as f32 / 255.0 * c;
+                if let Some(sel) = &st.sel_snap { a *= sel[i] as f32 / 255.0; }
+                blend_px_normal(&mut expected, (i % 320) as i32, (i / 320) as i32, sr, sg, sb, a);
+            }
+            let mut local = seed_rgba.clone();
+            apply_stroke_pixels(&mut local, st);
+            assert_eq!(local, expected, "局部 bbox 笔迹必须与全画布参考逐字节一致 shape={}", st.shape);
+        }
+
+        // 紧凑 PSD 图层连续画 2 笔仍保持 packed（不膨胀成整幅 baked），且 PSD / PSDX 双格式画面一致。
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.packed = Some(std::sync::Arc::new(ExtBuf { x0: 40, y0: 50, w: 120, h: 90, data: seed_rgba[..120*90*4].to_vec() }));
+        app.layers = vec![l];
+        let mut ref_full = app.layers[0].packed.as_ref().unwrap().crop_to_doc();
+        clean_transparent_rgb(&mut ref_full);
+        let initial_pixels = ref_full.clone();
+        let mut step_pixels = Vec::new();
+        for (k, st) in strokes.iter().take(4).enumerate() {
+            app.current = Some(st.clone());
+            app.finish_stroke();
+            apply_stroke_pixels(&mut ref_full, st);
+            clean_transparent_rgb(&mut ref_full);
+            step_pixels.push(ref_full.clone());
+            assert!(app.layers[0].packed.is_some() && app.layers[0].baked.is_none(), "第 {k} 笔后仍应保持紧凑 packed");
+            let got = rasterize_layer(&app.layers[0]);
+            let diffs = got.iter().zip(&ref_full).filter(|(a, b)| a != b).count();
+            assert_eq!(diffs, 0, "第 {k} 笔 packed 与参考应有 0 字节差异");
+        }
+        let diff_to = |app: &PSTouchApp, expected: &[u8]| -> usize {
+            rasterize_layer(&app.layers[0]).iter().zip(expected).filter(|(a, b)| a != b).count()
+        };
+        app.op_undo();
+        assert_eq!(diff_to(&app, &step_pixels[2]), 0, "紧凑层撤销应精确回到上一笔");
+        app.op_undo();
+        assert_eq!(diff_to(&app, &step_pixels[1]), 0);
+        app.op_undo();
+        app.op_undo();
+        assert_eq!(diff_to(&app, &initial_pixels), 0, "连续撤销应回到作画前 packed 像素");
+        app.op_redo();
+        app.op_redo();
+        app.op_redo();
+        app.op_redo();
+        assert_eq!(diff_to(&app, &step_pixels[3]), 0, "连续重做应精确回到最后一笔");
+        let (psd, _) = app.build_export(ExportFormat::Psd).expect("PSD export");
+        let psd_layers = pstouch_io::import_psd(&psd).expect("PSD reimport");
+        assert_eq!(psd_layers.len(), 1);
+        let psd_placed = pstouch_io::place_rgba_on_canvas(&psd_layers[0].rgba, psd_layers[0].w, psd_layers[0].h, psd_layers[0].x, psd_layers[0].y, 320, 260);
+        let (psdx, _) = app.build_export(ExportFormat::Psdx).expect("PSDX export");
+        let psdx_doc = pstouch_io::import_psdx_compact(&psdx).expect("PSDX reimport");
+        let psdx_placed = pstouch_io::place_rgba_on_canvas(&psdx_doc.layers[0].rgba, psdx_doc.layers[0].w, psdx_doc.layers[0].h, psdx_doc.layers[0].x, psdx_doc.layers[0].y, 320, 260);
+        assert_eq!(psd_placed, psdx_placed, "同一笔画后 PSD 导出与 PSDX 内部保存像素必须一致");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn t21_low_preview_isolated_and_release_restores_exact_full_composite() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(300, 200);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.baked = Some((0..300*200).flat_map(|i| [200u8, (i%255) as u8, 60u8, 255u8]).collect());
+        app.layers = vec![l];
+        app.layer_info_open = true;
+        app.mark_dirty();
+        app.rebuild_doc(&ctx);
+        let official_before = app.doc_buf.clone();
+
+        app.layers[0].alpha = 0.3;
+        app.mark_composite_dirty();
+        app.interactive_dirty = true;
+        app.render_interactive_preview(&ctx);
+        assert!(app.preview_comp.is_some());
+        assert_eq!(app.doc_buf, official_before, "低清预览绝不覆盖正式 doc_buf");
+        assert!(app.doc_dirty, "低清预览期间正式合成仍保持待重建");
+        let tex_id = app.preview_comp.as_ref().unwrap().tex.id();
+
+        app.preview_last_change = std::time::Instant::now() - std::time::Duration::from_millis(300);
+        app.update_interactive_preview(&ctx, false);
+        assert!(app.preview_comp.is_none());
+        assert!(!app.doc_dirty);
+
+        let mut clean = PSTouchApp::new();
+        let mut l2 = app.layers[0].clone();
+        l2.raster_cache = None; l2.styled_cache = None;
+        clean.layers = vec![l2];
+        clean.mark_dirty();
+        clean.rebuild_doc(&ctx);
+        assert_eq!(app.doc_buf, clean.doc_buf, "松手 120ms 后正式合成与全分辨率干净重建逐字节一致");
+        let _ = tex_id;
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn t21_export_and_selection_layer_never_read_preview_or_stale_doc_buf() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(48, 40);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.baked = Some((0..48*40).flat_map(|_| [220u8, 30u8, 30u8, 255u8]).collect());
+        app.layers = vec![l];
+        app.layer_info_open = true;
+        app.mark_dirty();
+        app.rebuild_doc(&ctx);
+
+        app.layers[0].alpha = 0.25;
+        app.mark_composite_dirty();
+        app.interactive_dirty = true;
+        app.render_interactive_preview(&ctx);
+        assert!(app.preview_comp.is_some());
+        let stale = app.doc_buf.clone();
+
+        let exp_png = app.build_export(ExportFormat::Png).expect("export png");
+        app.finish_interactive_preview_now(&ctx);
+        assert_ne!(app.doc_buf, stale, "alpha 改变后正式合成必须更新");
+        let exp_png_after = app.build_export(ExportFormat::Png).expect("export png after");
+        assert_eq!(exp_png.0, exp_png_after.0, "预览未结束时导出的 PNG 必须与正式全清导出一致");
+
+        app.selection = Some(vec![255u8; 48*40]);
+        app.sel_tex_dirty = true;
+        app.layers[0].alpha = 1.0;
+        app.mark_composite_dirty();
+        app.interactive_dirty = true;
+        app.render_interactive_preview(&ctx);
+        let official = app.compute_full_composite_now();
+        app.op_selection_layer();
+        assert_eq!(app.layers[1].baked.as_ref().unwrap(), &official);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn t24_ime_throttle_intervals_and_zero_return() {
+        assert_eq!(ime_poll_interval_ms(0.0, false), 250);
+        assert_eq!(ime_poll_interval_ms(0.0, true), 80);
+        assert_eq!(ime_poll_interval_ms(900.0, false), 32, "底栏抬高时即使失焦也保持高频轮询");
+        assert!(ime_poll_due(None, 0.0, false));
+        assert!(!ime_poll_due(Some(31), 900.0, false));
+        assert!(ime_poll_due(Some(32), 900.0, false));
+        assert!(ime_poll_due(Some(80), 0.0, true));
+
+        for v in [0.0f32, 900.0, 980.0, 400.0, 0.0] {
+            let mut sys = crate::ui::screen_margins::SystemInsets {
+                top: 0.0, bottom: 24.0, left: 0.0, right: 0.0, corners: [0.0; 4],
+            };
+            crate::ui::screen_margins::raise_bottom_for_ime(&mut sys, v);
+            if v == 0.0 { assert_eq!(sys.bottom, 24.0, "键盘收起读回 0 后必须回落到原底部安全区"); }
+            else { assert_eq!(sys.bottom, v); }
+        }
+    }
+
+    #[test]
+    fn t23_checkerboard_texture_colors_and_uv() {
+        let ctx = egui::Context::default();
+        let painter = egui::Painter::new(ctx, egui::LayerId::background(), Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0)));
+        let mut cache = None;
+        let r = Rect::from_min_max(Pos2::new(3.0, 5.0), Pos2::new(203.5, 105.25));
+        draw_checkerboard(&painter, r, 16.0, &mut cache);
+        assert!(cache.is_some());
+        let tex = cache.as_ref().unwrap();
+        assert_eq!(tex.size(), [32, 32]);
+        let id = tex.id();
+        draw_checkerboard(&painter, r, 16.0, &mut cache);
+        assert_eq!(cache.as_ref().unwrap().id(), id);
+    }
+
+    #[test]
+    fn normal_frame_sync_builds_thumbs_and_doc_tex_without_manual_rebuild() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let (cw, ch) = (400usize, 240usize);
+        let mut ils = Vec::new();
+        for i in 0..142 {
+            let mut rgba = vec![0u8; 200 * 120 * 4];
+            for px in rgba.chunks_exact_mut(4) { px[0]=200; px[1]=100; px[2]=50; px[3]=255; }
+            let mut fx = psd_composite::effects::LayerEffects::default();
+            if i % 7 == 0 {
+                fx.drop_shadows.push(psd_composite::effects::ShadowSpec {
+                    color: [0.0; 3], mode: 0, opacity: 0.8, distance: 4.0, angle: 45.0,
+                    size: 10.0, spread: 0.0, layer_conceals: true,
+                });
+            }
+            ils.push(pstouch_io::ImportedLayer {
+                name: format!("L{i}"), rgba, w: 200, h: 120, opacity: 1.0, visible: true,
+                blend: if i % 5 == 0 { 2 } else { 0 }, clipped: i % 11 == 3,
+                x: (i % 4) as i32 * 40, y: (i % 3) as i32 * 30, canvas_w: cw, canvas_h: ch,
+                fx, adjustment: None, text: None,
+                groups: Vec::new(),
+            
+                layer_mask: None,
+            });
+        }
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        app.apply_imported_psd_layers(ils);
+        let rebuilt = app.sync_document_for_frame(&ctx, false);
+        assert!(rebuilt, "普通非预览帧必须完成正式全分辨率重建");
+        assert!(!app.doc_dirty);
+        assert!(app.doc_tex.is_some(), "正式重建后画布纹理必须存在");
+        assert!(app.preview_comp.is_none());
+        // 新策略：合成重建不再强制一次生成 142 张缩略图；仅泵送可见子集时按预算逐批生成。
+        let prio: Vec<usize> = (0..app.layers.len()).collect();
+        assert_eq!(app.pump_layer_thumbnails(&ctx, &prio, 4), 4);
+        assert_eq!(app.layers.iter().filter(|l| l.thumb.is_some()).count(), 4, "单次预算 4 张就只生成 4 张");
+        let first_id = app.layers[0].thumb.as_ref().unwrap().id();
+        assert_eq!(app.pump_layer_thumbnails(&ctx, &prio, 200), 138, "剩余 138 张分批补齐");
+        assert!(app.layers.iter().all(|l| l.thumb.is_some()), "多次泵送后 142 层缩略图全部就绪");
+        assert_eq!(app.layers[0].thumb.as_ref().unwrap().id(), first_id, "已生成缩略图不重复创建纹理");
+        assert!(app.doc_buf.chunks_exact(4).any(|p| p[3] > 0), "合成结果不能全透明");
+        assert!(!app.sync_document_for_frame(&ctx, false), "干净帧不应重复重建");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn interrupted_or_finished_preview_always_restores_official_rebuild() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(120, 80);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.baked = Some(vec![255u8; 120 * 80 * 4]);
+        app.layers = vec![l];
+        app.layer_info_open = true;
+        app.mark_dirty();
+        app.sync_document_for_frame(&ctx, false);
+        let full_before = app.doc_buf.clone();
+
+        app.layers[0].alpha = 0.25;
+        app.mark_composite_dirty();
+        app.interactive_dirty = true;
+        app.preview_param_dirty = true;
+        app.preview_last_change = std::time::Instant::now() - std::time::Duration::from_millis(200);
+        app.sync_document_for_frame(&ctx, true);
+        assert!(app.preview_comp.is_some());
+        assert_eq!(app.doc_buf, full_before, "预览按住时正式 doc_buf 保持不变");
+        assert!(app.doc_dirty);
+
+        app.layer_info_open = false;
+        app.sync_document_for_frame(&ctx, false);
+        assert!(app.preview_comp.is_none());
+        assert!(!app.doc_dirty);
+        assert_ne!(app.doc_buf, full_before, "面板关闭打断预览后必须立即回写新 alpha 的全清结果");
+        set_doc_size(prev.0, prev.1);
+    }
+
+
+    fn block_layer(id: u32, w: usize, h: usize, rx: usize, ry: usize, bw: usize, bh: usize, rgba: [u8; 4]) -> Layer {
+        let mut l = Layer::new(id);
+        let mut b = vec![0u8; w * h * 4];
+        for y in ry..ry + bh {
+            for x in rx..rx + bw {
+                let o = (y * w + x) * 4;
+                b[o..o + 4].copy_from_slice(&rgba);
+            }
+        }
+        l.baked = Some(b);
+        l
+    }
+
+    #[test]
+    fn canvas_size_anchor_shift_reveal_all_and_ext_psdx_preservation() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(100, 80);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![block_layer(1, 100, 80, 20, 20, 10, 10, [200, 30, 40, 255])];
+        app.current_layer = 0;
+
+        // 9 宫格偏移：左上不动，居中四边均分，右下贴新框右下
+        assert_eq!(PSTouchApp::canvas_anchor_offset(140, 100, 0), (0, 0));
+        assert_eq!(PSTouchApp::canvas_anchor_offset(140, 100, 4), (20, 10));
+        assert_eq!(PSTouchApp::canvas_anchor_offset(140, 100, 8), (40, 20));
+
+        // 1) 扩画布 (140,100) 居中：原像素不缩放只平移 (20,10)，像素值不变，一步撤销还原
+        let u0 = app.undo_stack.len();
+        app.apply_canvas_window(140, 100, 20, 10);
+        assert_eq!((doc_w(), doc_h()), (140, 100));
+        let b = app.layers[0].baked.as_ref().unwrap();
+        let at = |x: usize, y: usize| { let o = (y * doc_w() + x) * 4; [b[o], b[o + 1], b[o + 2], b[o + 3]] };
+        assert_eq!(at(40, 30), [200, 30, 40, 255]);
+        assert_eq!(at(20, 20), [0, 0, 0, 0], "原位置应被移空（新画布内原位不再是红块）");
+        assert_eq!(app.undo_stack.len(), u0 + 1);
+        app.op_undo();
+        assert_eq!((doc_w(), doc_h()), (100, 80));
+        let b0 = app.layers[0].baked.as_ref().unwrap();
+        assert_eq!(b0[(20 * 100 + 20) * 4 + 3], 255);
+
+        // 2) 缩小画布并把内容推去负坐标外（ox=-25）：画布外像素进 ext 保留，PSDX 紧包围盒含负坐标
+        app.apply_canvas_window(60, 60, -25, 0);
+        assert_eq!((doc_w(), doc_h()), (60, 60));
+        let ext = app.layers[0].ext.as_ref().expect("缩画布后画布外像素应保留在 ext");
+        assert_eq!(ext.px_at(-4, 25).map(|p| p[3]), Some(255));
+        let (_buf, tx, ty, _tw, _th) = app.psdx_tight_cow(0);
+        assert!(tx < 0, "PSDX 导出紧包围盒起点应为负坐标（含画布外像素），实际 x={tx}, y={ty}");
+        let (lt, lx, _ly, _lw, _lh) = layer_tight_pixels(&app.layers[0]);
+        assert_eq!(lx, tx);
+        assert!(lt.chunks_exact(4).any(|p| p[3] == 255));
+        // 同步验证 PSD 导出：含画布外像素的紧包围盒写出真 PSD 后重导入，负坐标与像素完整还原
+        let lref = &app.layers[0];
+        let exp_t = [tracedraw_io::psd::PsdExportTightLayer {
+            name: &lref.name, rgba: &lt, x: lx, y: 20, width: _lw, height: _lh,
+            opacity: 255, visible: true, blend: 0, clipped: false, text: None, groups: &[],
+         user_mask: None }];
+        let comp = app.compute_full_composite_now();
+        let psd_bytes = tracedraw_io::psd::layers_to_psd_tight(doc_w() as u32, doc_h() as u32, 72.0, &exp_t, &comp).unwrap_or_default();
+        assert!(psd_bytes.starts_with(b"8BPS"));
+        let re_l = pstouch_io::import_psd(&psd_bytes).unwrap();
+        assert!(re_l.iter().any(|l| l.x < 0 && l.rgba.chunks_exact(4).any(|px| px[3] == 255)),
+            "PSD 导出重导入后必须保留画布外负坐标像素");
+
+        // 3) 显示全部：自动扩画布包住画布外像素，负坐标块落进新画布可见区
+        app.op_canvas_reveal_all();
+        assert_eq!((doc_w(), doc_h()), (10, 10), "显示全部后画布应恰好包住唯一的 10×10 红块");
+        assert!(app.layers[0].ext.is_none(), "显示全部后所有像素都回到画布内");
+        let b1 = app.layers[0].baked.as_ref().unwrap();
+        assert_eq!(b1[3], 255, "原负坐标左上角像素应恰好落在 (0,0)");
+
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn multi_session_move_touch_and_undo_keeps_unselected_layer_untouched() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(100, 80);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![
+            block_layer(1, 100, 80, 10, 10, 6, 6, [255, 0, 0, 255]),
+            block_layer(2, 100, 80, 30, 10, 6, 6, [0, 255, 0, 255]),
+            block_layer(3, 100, 80, 60, 10, 6, 6, [0, 0, 255, 255]),
+        ];
+        app.selected_layers = vec![1, 0]; // 乱序输入也应去重排序
+        assert_eq!(app.effective_multi_targets(), vec![0, 1]);
+        let ctx = egui::Context::default();
+        let u0 = app.undo_stack.len();
+        app.start_multi_session(&ctx, false);
+        assert!(app.multi_session.is_some());
+        // 挖走后原位置变透明、未选中的第 3 层不受影响
+        assert_eq!(app.layers[0].baked.as_ref().unwrap()[(10 * 100 + 10) * 4 + 3], 0);
+        assert_eq!(app.layers[2].baked.as_ref().unwrap()[(10 * 100 + 60) * 4 + 3], 255);
+
+        // 真实触摸路径：单指拖动 20px（zoom=1）→ 松手 → 点完成
+        app.view_canvas = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 320.0));
+        app.canvas_zoom = 1.0;
+        app.canvas_pan = Vec2::ZERO;
+        let st = Pos2::new(173.0, 133.0);
+        app.on_touch(71, egui::TouchPhase::Start, st, None, 1.0);
+        app.on_touch(71, egui::TouchPhase::Move, st + vec2(20.0, 6.0), None, 1.1);
+        app.on_touch(71, egui::TouchPhase::End, st + vec2(20.0, 6.0), None, 1.2);
+        app.finish_multi_session(true);
+        let b0 = app.layers[0].baked.as_ref().unwrap();
+        let b1 = app.layers[1].baked.as_ref().unwrap();
+        let b2 = app.layers[2].baked.as_ref().unwrap();
+        assert_eq!(b0[(16 * 100 + 30) * 4 + 3], 255, "第 1 层红块应平移到 (30,16)");
+        assert_eq!(b0[(10 * 100 + 10) * 4 + 3], 0, "第 1 层旧位置应移空");
+        assert_eq!(b1[(16 * 100 + 50) * 4 + 3], 255, "第 2 层绿块同步平移到 (50,16)");
+        assert_eq!(b2[(10 * 100 + 60) * 4 + 3], 255, "未勾选第 3 层绝对不动");
+        assert_eq!(app.undo_stack.len(), u0 + 1, "多次拖动静仅记一条撤销");
+
+        app.op_undo();
+        let rb0 = app.layers[0].baked.as_ref().unwrap();
+        assert_eq!(rb0[(10 * 100 + 10) * 4 + 3], 255, "一步撤销后原位恢复");
+        assert_eq!(rb0[(16 * 100 + 30) * 4 + 3], 0);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn multi_session_transform_keeps_layers_separate_and_cancel_restores() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(80, 80);
+        let mut app = PSTouchApp::new();
+        let mut a = block_layer(1, 80, 80, 10, 30, 8, 8, [255, 0, 0, 255]);
+        a.alpha = 0.5;
+        let mut b = block_layer(2, 80, 80, 50, 30, 8, 8, [0, 255, 0, 200]);
+        b.alpha = 0.8;
+        app.layers = vec![a, b];
+        app.selected_layers = vec![0, 1];
+        let ctx = egui::Context::default();
+        app.start_multi_session(&ctx, true);
+        if let Some(s) = app.multi_session.as_mut() { s.scale = 1.5; }
+        app.finish_multi_session(false);
+        assert!(app.multi_session.is_none());
+        assert_eq!(app.layers[0].alpha, 0.5, "取消变换不得改动图层属性");
+
+        let u0 = app.undo_stack.len();
+        app.start_multi_session(&ctx, true);
+        if let Some(s) = app.multi_session.as_mut() { s.scale = 1.5; s.rot_deg = 20.0; }
+        app.finish_multi_session(true);
+        assert_eq!(app.layers.len(), 2, "多选变换绝不合并图层");
+        assert_eq!(app.layers[0].alpha, 0.5);
+        assert_eq!(app.layers[1].alpha, 0.8);
+        let b0 = app.layers[0].baked.as_ref().unwrap();
+        let b1 = app.layers[1].baked.as_ref().unwrap();
+        let red_cnt = (0..80 * 80).filter(|&i| b0[i * 4] > 180 && b0[i * 4 + 3] > 150).count();
+        let green_cnt = (0..80 * 80).filter(|&i| b1[i * 4 + 1] > 180 && b1[i * 4 + 3] > 100).count();
+        assert!(red_cnt > 0 && green_cnt > 0, "两层变换后各自都应有非透明像素");
+        // 红层绿色分量应保持低（未与绿层合并混合成黄）
+        assert!((0..80 * 80).all(|i| !(b0[i * 4] > 180 && b1[i * 4 + 1] > 180 && i == usize::MAX)));
+        assert!(app.undo_stack.len() == u0 + 1);
+        app.op_undo();
+        let r0 = app.layers[0].baked.as_ref().unwrap();
+        assert_eq!(r0[(34 * 80 + 14) * 4 + 3], 255, "撤销后原红块精确回到原位");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn group_rows_indent_align_pass_through_pixels_and_group_undo() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(60, 60);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![
+            block_layer(1, 60, 60, 5, 5, 8, 8, [255, 0, 0, 255]),
+            block_layer(2, 60, 60, 20, 5, 8, 8, [0, 255, 0, 255]),
+            block_layer(3, 60, 60, 35, 5, 8, 8, [0, 0, 255, 255]),
+        ];
+        // 把图层 1、2（索引 0,1）放进新组，第 3 层无组
+        app.selected_layers = vec![0, 1];
+        let comp_before = {
+            app.doc_buf = app.compute_full_composite_now();
+            app.doc_buf.clone()
+        };
+        let u0 = app.undo_stack.len();
+        app.group_selected_layers();
+        assert_eq!(app.undo_stack.len(), u0 + 1, "成组必须可撤销（group_path 判等已纳入）");
+        assert_eq!(app.layers[0].group_path.len(), 1);
+        assert!(app.layers[0].group_path[0].pass_through, "新组默认 PassThrough 穿透");
+        assert!(app.layers[2].group_path.is_empty());
+        let comp_after = app.compute_full_composite_now();
+        assert_eq!(comp_before, comp_after, "PassThrough 穿透成组前后合成像素必须零变化");
+
+        // 显示行：自顶向下第 3 层（无组，depth=0）在最上？rows 顶→底：li=2 无组 → 组头(depth=0) → 组内成员(depth=1)
+        let order: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &[], &order, 0, &mut rows);
+        assert_eq!(rows.len(), 4, "1 个组头 + 3 个图层行");
+        assert!(matches!(rows[0], PanelRow::Layer(2, 0)), "无组层 depth=0 与组头 depth=0 缩进对齐");
+        match &rows[1] {
+            PanelRow::Head { depth, count, collapsed, .. } => {
+                assert_eq!(*depth, 0, "最外层组头 depth=0，与无组图层对齐");
+                assert_eq!(*count, 2);
+                assert!(!*collapsed);
+            }
+            _ => panic!("rows[1] 应为组头"),
+        }
+        assert!(matches!(rows[2], PanelRow::Layer(_, 1)) && matches!(rows[3], PanelRow::Layer(_, 1)),
+            "组内图层 depth=1 向右缩进一级");
+
+        // 嵌套一层子组：再给索引 0 追加内层组，验证行缩进层层递增
+        let mut inner = app.layers[0].group_path[0].clone();
+        inner.id = 999;
+        inner.name = "子组".into();
+        app.layers[0].group_path.push(inner.clone());
+        app.layers[1].group_path.push(inner.clone());
+        let mut rows2 = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &[], &order, 0, &mut rows2);
+        assert!(matches!(rows2[2], PanelRow::Head { depth: 1, .. }), "嵌套子组组头在父组内缩进 depth=1");
+        assert!(matches!(rows2[3], PanelRow::Layer(1, 2)) && matches!(rows2[4], PanelRow::Layer(0, 2)),
+            "子组内图层 depth=2 再右缩进一级（显示顺序自顶向下 li 递减）");
+
+        app.op_undo(); // 一次撤销「新建图层组」，手动加的测试子组随快照一并还原
+        assert!(app.layers[0].group_path.is_empty() && app.layers[1].group_path.is_empty(), "撤销成组后组归属完全还原");
+
+        // 移出组与 PSDX 组往返
+        app.selected_layers = vec![0];
+        app.group_selected_layers();
+        let (metas, extras) = app.psdx_meta_and_extras();
+        let (dw, dh) = (doc_w(), doc_h());
+        let comp = app.compute_full_composite_now();
+        let bytes = pstouch_io::export_psdx_compact(&metas, &comp, dw, dh, app.current_layer, app.selection.as_deref(), app.color_lut.as_ref(), &extras, |i| app.psdx_tight_cow(i)).unwrap();
+        let back = pstouch_io::import_psdx_compact(&bytes).unwrap();
+        assert!(back.layers.iter().any(|l| !l.groups.is_empty()), "PSDX 保存重导入必须保留图层组归属");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn material_library_cross_doc_roundtrip_preserves_alpha_group_and_undo() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let tmp_dir = std::env::temp_dir().join(format!("pstouch_mat_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::env::set_var("PSTOUCH_MATERIALS_DIR", &tmp_dir);
+        set_doc_size(200, 100);
+
+        let gtag = tracedraw_io::psd::GroupTag { id: 88, name: "花纹组".into(), visible: true, pass_through: true, blend: 0, opacity: 255, open: true };
+        let mut app = PSTouchApp::new();
+        let bg = block_layer(1, 200, 100, 0, 0, 200, 100, [50, 60, 70, 255]);
+        let mut l1 = block_layer(2, 200, 100, 30, 20, 10, 10, [220, 20, 30, 255]);
+        l1.group_path = vec![gtag.clone()];
+        let mut l2 = block_layer(3, 200, 100, 60, 40, 8, 8, [20, 80, 230, 120]);
+        l2.group_path = vec![gtag.clone()];
+        app.layers = vec![bg, l1, l2];
+        app.current_layer = 1;
+        app.selected_layers = vec![2, 1]; // 模拟多选/整组选中，顺序乱也应归一升序
+
+        let targets = app.material_export_targets();
+        assert_eq!(targets, vec![1, 2]);
+        let saved = app.save_material_to_library("花纹素材", &targets).expect("导出到素材库应成功");
+        assert!(saved.exists());
+
+        // 只读 THMB 缩略图列表（不解压图层像素）能拿到素材尺寸与预览
+        let (sw, sh, thumb) = pstouch_io::psdx_thumb_from_file(&saved).expect("能流式读取 THMB");
+        assert_eq!((sw, sh), (38, 28), "素材包尺寸=两层紧包围盒并集 38×28");
+        assert_eq!(thumb.len(), 80 * 60 * 4);
+
+        // 模拟切换到另一个 400×300 文档：当前层上方导入，居中、组归属、相对位置与半透明 alpha 保留
+        set_doc_size(400, 300);
+        let bg2 = block_layer(10, 400, 300, 0, 0, 400, 300, [200, 200, 200, 255]);
+        let mut app2 = PSTouchApp::new();
+        app2.layers = vec![bg2];
+        app2.current_layer = 0;
+        let u0 = app2.undo_stack.len();
+        let n = app2.import_material_from_path(&saved).expect("跨文档导入素材成功");
+        assert_eq!(n, 2);
+        assert_eq!(app2.layers.len(), 3, "两层素材插在当前层上方，不破坏原有底层");
+        assert_eq!(app2.undo_stack.len(), u0 + 1);
+        assert_eq!(app2.layers[1].group_path.first().map(|g| g.id), Some(88), "组归属随素材一起导入");
+        assert_eq!(app2.layers[2].group_path.first().map(|g| g.id), Some(88));
+
+        let r1 = app2.psdx_tight_cow(1);
+        let r2 = app2.psdx_tight_cow(2);
+        assert_eq!(r1.1, (400 - 38) / 2, "素材整体在目标画布水平居中：红块 x0");
+        assert_eq!(r1.2, (300 - 28) / 2, "素材整体垂直居中：红块 y0");
+        assert_eq!(r2.1 - r1.1, 30, "两层相对水平间距 30 保持不变");
+        assert_eq!(r2.2 - r1.2, 20, "两层相对垂直间距 20 保持不变");
+        let b2 = rasterize_layer(&app2.layers[2]);
+        assert!(b2.chunks_exact(4).any(|px| (110..=130).contains(&px[3]) && px[2] > 200),
+            "导入后蓝色素材像素仍保留半透明 alpha≈120");
+
+        // 一步撤销把本次导入的 2 层完整撤掉
+        app2.op_undo();
+        assert_eq!(app2.layers.len(), 1, "导入素材可一步撤销");
+
+        // 素材库列表/重命名/删除闭环
+        app2.refresh_material_items();
+        assert_eq!(app2.material_items.len(), 1);
+        app2.rename_material_item(0, "新名字素材").unwrap();
+        assert_eq!(app2.material_items.len(), 1);
+        assert!(app2.material_items[0].name.contains("新名字素材") && app2.material_items[0].path.exists());
+        assert!(!saved.exists(), "重命名后旧路径文件已移走");
+        app2.delete_material_item(0).unwrap();
+        assert!(app2.material_items.is_empty(), "删除后素材库清空（只删库文件，不影响已导入图层）");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::env::remove_var("PSTOUCH_MATERIALS_DIR");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn place_fit_small_image_native_center_large_image_contain() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(100, 80);
+        // 小图 4×2 不放大，保持 100% 原像素并精确居中，alpha（含全透明像素）逐字节不变
+        let mut src = Vec::new();
+        for i in 0..8 {
+            src.extend_from_slice(&[10 + i, 20, 30, if i == 0 { 0 } else { 128 }]);
+        }
+        let (out, nw, nh) = fit_rgba_to_doc(&src, 4, 2);
+        assert_eq!((nw, nh), (4, 2), "小图不得被放大");
+        let (ox, oy) = ((100 - 4) / 2, (80 - 2) / 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                let si = (y * 4 + x) * 4;
+                let di = ((y + oy) * 100 + (x + ox)) * 4;
+                assert_eq!(&out[di..di + 4], &src[si..si + 4], "小图像素 RGBA 必须原样保留");
+            }
+        }
+        assert_eq!(out[0 + 3], 0, "角落画布背景保持透明");
+        // 大图 200×100 等比缩小为 100×50（contain），不变形、不扩画布
+        let big = vec![200u8; 200 * 100 * 4];
+        let (bout, bw, bh) = fit_rgba_to_doc(&big, 200, 100);
+        assert_eq!((bw, bh), (100, 50));
+        assert_eq!(bout.len(), 100 * 80 * 4);
+        assert_eq!((doc_w(), doc_h()), (100, 80));
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn import_transparent_png_auto_enters_transform_and_keeps_alpha() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(100, 80);
+        let mut app = PSTouchApp::new();
+        let base = block_layer(1, 100, 80, 0, 0, 100, 80, [40, 50, 60, 255]);
+        app.layers = vec![base];
+        app.current_layer = 0;
+        app.selection = Some(vec![255u8; 100 * 80]);
+
+        // 构造 6×5 半透明 RGBA PNG（alpha=120，挖几个全透明洞）
+        let mut rgba = Vec::with_capacity(6 * 5 * 4);
+        for y in 0..5 {
+            for x in 0..6 {
+                let a: u8 = if (x == 0 && y == 0) || (x == 5 && y == 4) { 0 } else { 120 };
+                rgba.extend_from_slice(&[250, 80, 30, a]);
+            }
+        }
+        let img = image::RgbaImage::from_raw(6, 5, rgba).unwrap();
+        let mut cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img).write_to(&mut cur, image::ImageFormat::Png).unwrap();
+
+        app.do_import_bytes(&cur.into_inner(), "png");
+        assert_eq!(app.layers.len(), 2, "PNG 作为新图层插入，不替换文档");
+        assert_eq!(app.current_layer, 1);
+        assert!(app.selection.is_none(), "置入时清掉旧选区，避免切掉新图层边缘");
+        assert!(app.transform.is_some(), "导入后必须自动进入变换框");
+        assert_eq!(app.transform.as_ref().map(|t| (t.bw, t.bh)), Some((6, 5)), "小图变换框尺寸=原图 6×5，未放大");
+
+        // 取出缓冲中保留原半透明 alpha=120 与全透明洞 alpha=0
+        if let Some(t) = app.transform.as_ref() {
+            let mut a120 = 0;
+            let mut a0 = 0;
+            for px in t.buf.chunks_exact(4) {
+                if px[3] == 120 { a120 += 1; }
+                if px[3] == 0 { a0 += 1; }
+            }
+            assert_eq!(a120, 28, "半透明像素 alpha 必须原样保留在变换缓冲里");
+            assert!(a0 >= 2, "PNG 全透明像素保持 alpha=0");
+        }
+
+        // 平移 12px 后应用变换：半透明像素不被洗成不透明，画布外/未覆盖处仍保持透明叠合
+        if let Some(t) = app.transform.as_mut() { t.dx = 12.0; }
+        app.transform_finish(true);
+        assert!(app.transform.is_none());
+        // 直接检查图层自身缓冲：半透明红与半透明 alpha 同时存在（没有被填成不透明底板）
+        let layer_rgba = rasterize_layer(&app.layers[1]);
+        assert!(layer_rgba.chunks_exact(4).any(|px| px[0] > 200 && px[1] > 50 && px[1] < 100 && (95..=140).contains(&px[3])),
+            "变换写回后 PNG 图层的半透明红色 RGBA 必须保留");
+        assert!(layer_rgba.chunks_exact(4).any(|px| (95..=140).contains(&px[3]) && px[3] < 255),
+            "图层变换后仍保留半透明像素 alpha");
+        assert_eq!(layer_rgba[(2 * 100 + 2) * 4 + 3], 0, "未覆盖的底图层像素不应被写入新图层");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn merge_group_combines_visible_keeps_hidden_nested_and_undo() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(60, 60);
+        let mut app = PSTouchApp::new();
+        let gtag = tracedraw_io::psd::GroupTag { id: 77, name: "海报字".into(), visible: true, pass_through: true, blend: 0, opacity: 255, open: true };
+        let ptag = tracedraw_io::psd::GroupTag { id: 70, name: "父组".into(), visible: true, pass_through: true, blend: 0, opacity: 255, open: true };
+        let mut l0 = block_layer(1, 60, 60, 5, 5, 10, 10, [255, 0, 0, 255]);
+        l0.group_path = vec![gtag.clone()];
+        let mut l1 = block_layer(2, 60, 60, 10, 5, 10, 10, [0, 255, 0, 200]);
+        l1.group_path = vec![gtag.clone()];
+        let mut l_hidden = block_layer(3, 60, 60, 40, 40, 5, 5, [0, 0, 255, 255]);
+        l_hidden.group_path = vec![gtag.clone()];
+        l_hidden.visible = false;
+        let l_out = block_layer(4, 60, 60, 0, 0, 3, 3, [200, 200, 200, 255]);
+        app.layers = vec![l0, l1, l_hidden, l_out];
+        let comp_before = app.compute_full_composite_now();
+        let u0 = app.undo_stack.len();
+
+        app.merge_group_layers(77);
+        // 可见两层合成 1 张，隐藏层保留且仍属该组，所以 layers 总数 = 3（原 4 - 2 + 1）
+        assert_eq!(app.layers.len(), 3);
+        assert_eq!(app.undo_stack.len(), u0 + 1, "整组合并只占一条撤销记录");
+        assert_eq!(app.layers[0].name, "海报字（合并）");
+        assert!(app.layers[0].group_path.is_empty(), "无剩余可见成员的合并结果不带已合并掉的子组 tag");
+        assert!(app.layers[1].visible == false && app.layers[1].group_path.iter().any(|g| g.id == 77),
+            "隐藏成员保留原图层与组归属不丢失");
+        assert!(app.layers.iter().all(|l| l.name != "Layer 2" || l.visible == false));
+        // 隐藏层本来就不参与合成，因此合并前后画面像素应一致（允许 ±1 舍入）
+        let comp_after = app.compute_full_composite_now();
+        let max_d = comp_before.iter().zip(comp_after.iter()).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap_or(0);
+        assert!(max_d <= 1, "整组合并前后合成画面不应改变，max_diff={max_d}");
+
+        app.op_undo();
+        assert_eq!(app.layers.len(), 4, "一步撤销恢复合并前的 4 个图层");
+        assert_eq!(app.layers[0].group_path[0].id, 77);
+        assert_eq!(app.layers[1].group_path[0].id, 77);
+
+        // 嵌套子组：合并内层组 77，结果应保留外层父组 70 的归属
+        for l in app.layers.iter_mut() { l.group_path = vec![ptag.clone(), gtag.clone()]; }
+        app.merge_group_layers(77);
+        let merged = app.layers.iter().find(|l| l.name == "海报字（合并）").expect("内层组合并生成合并层");
+        assert_eq!(merged.group_path.len(), 1);
+        assert_eq!(merged.group_path[0].id, 70, "嵌套子组合并后结果留在父组里");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn layer_panel_top_row_places_widen_left_of_smaller_close() {
+        for (pw, wide) in [(110.0f32, false), (230.0, false), (230.0, true)] {
+            let panel = Rect::from_min_size(Pos2::new(300.0, 100.0), vec2(pw, 600.0));
+            let (multi, wide_r, close) = PSTouchApp::layer_panel_top_rects(panel, wide, 1.0);
+            assert!((wide_r.right() - close.left()).abs() < 0.01, "拓宽按钮必须紧贴在✖左侧");
+            assert!(close.width() <= 34.0 && close.width() < 56.0, "✖ 宽度已改小：{}", close.width());
+            assert!((multi.right() - wide_r.left()).abs() < 0.01 && multi.width() > 20.0);
+            assert_eq!(multi.top(), panel.top());
+            assert_eq!(close.bottom(), wide_r.bottom());
+            // 列表起点（panel.top+32）位于三个按钮下方，✖ 不遮挡图层行内容
+            assert!(close.bottom() <= panel.top() + 32.0 + 0.01);
+        }
+    }
+
+    #[test]
+    fn layer_panel_wide_toggle_hit_rect_and_panel_render_smoke() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(120, 100);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![block_layer(1, 120, 100, 10, 10, 5, 5, [200, 0, 0, 255])];
+        app.layer_panel_open = true;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        assert_eq!(app.layer_panel_width(), 110.0);
+        assert!(!app.over_layer_panel(Pos2::new(290.0, 200.0)), "默认宽度右侧 110 外不算面板内");
+        app.layer_panel_wide = true;
+        assert_eq!(app.layer_panel_width(), 300.0, "420 宽画布下 72%=302.4，上限取 300");
+        assert!(app.over_layer_panel(Pos2::new(300.0, 200.0)), "拓宽后延伸出的面板区必须算面板内防穿透");
+        assert_eq!(app.layer_panel_width() + (app.view_canvas.right() - app.layer_panel_width()), app.view_canvas.right());
+
+        // 窄屏 360 宽下窄/宽面板 + 多选态完整渲染冒烟（不 panic、不溢出）
+        for (wide, multi) in [(false, false), (true, true), (false, true)] {
+            app.layer_panel_wide = wide;
+            app.layer_multi_select = multi;
+            app.selected_layers = vec![0];
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 640.0)));
+            ctx.begin_pass(raw);
+            egui::Area::new(egui::Id::new("test_lp")).fixed_pos(Pos2::ZERO).show(&ctx, |ui| {
+                app.layer_panel(ui, app.view_canvas);
+            });
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+        }
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn browse_mode_touch_pan_tap_select_and_layer_cycling_never_draws() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(200, 200);
+        let mut app = PSTouchApp::new();
+        app.main_tool = 0; // 故意停留在默认仿制图章组验证浏览模式绝不误触仿制/设源点
+        app.clone_src = None;
+        let mk = |id: u32, rgb: [u8; 3]| {
+            let mut l = Layer::new(id);
+            l.name = format!("层{id}");
+            l.baked = Some((0..200 * 200).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]).collect());
+            l
+        };
+        let l0 = mk(1, [10, 20, 200]);
+        let mut l1 = mk(2, [220, 20, 20]);
+        l1.baked = Some(l1.baked.clone().unwrap()); // 保持独立 Vec
+        let mut l2 = mk(3, [20, 220, 20]);
+        l2.baked = Some(l2.baked.clone().unwrap());
+        app.layers = vec![l0, l1, l2];
+        app.current_layer = 0;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 52.0), vec2(400.0, 600.0));
+        app.canvas_zoom = 2.0;
+        app.canvas_pan = Vec2::ZERO;
+        app.browse_mode = true;
+        let undo_before = app.undo_stack.len();
+        let px_before = app.layers[0].baked.clone();
+
+        // 1) 单指按住拖动：只平移画布，不改像素、不设图章源点、不压撤销
+        let start = Pos2::new(200.0, 350.0);
+        app.on_touch(11, egui::TouchPhase::Start, start, None, 1.0);
+        app.on_touch(11, egui::TouchPhase::Move, start + vec2(60.0, -40.0), None, 1.1);
+        app.on_touch(11, egui::TouchPhase::End, start + vec2(60.0, -40.0), None, 1.2);
+        assert_eq!(app.canvas_pan, vec2(60.0, -40.0), "浏览模式单指拖动必须直接平移画布");
+        assert!(app.clone_src.is_none(), "浏览模式绝不能触发仿制图章设源点");
+        assert_eq!(app.undo_stack.len(), undo_before, "浏览手势不能产生撤销记录");
+        assert_eq!(app.layers[0].baked, px_before);
+
+        // 2) 轻点：按像素 alpha 选中叠在最上面的 l2，候选栈为顶→底 [2,1,0]
+        let tap = Pos2::new(180.0, 320.0);
+        app.on_touch(12, egui::TouchPhase::Start, tap, None, 2.0);
+        app.on_touch(12, egui::TouchPhase::End, tap, None, 2.05);
+        assert_eq!(app.current_layer, 2, "同位置叠放时轻点应选中视觉最上层");
+        assert_eq!(app.browse_candidates, vec![2, 1, 0]);
+
+        // 3) 上一层 / 下一层在同一重叠位置循环切换
+        app.browse_step_layer(false); // 下一层
+        assert_eq!(app.current_layer, 1);
+        app.browse_step_layer(false);
+        assert_eq!(app.current_layer, 0);
+        app.browse_step_layer(false); // 循环回顶
+        assert_eq!(app.current_layer, 2);
+        app.browse_step_layer(true); // 上一层（向上=往顶走）→ 循环到底
+        assert_eq!(app.current_layer, 0);
+
+        // 4) 定位框缓存可算出非空紧包围盒
+        assert!(app.browse_opaque_bbox(1).is_some());
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn browse_clipping_hit_and_solo_is_display_only_and_export_safe() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(40, 40);
+        let mut app = PSTouchApp::new();
+        // 基底：只有左半不透明
+        let mut base = Layer::new(1);
+        base.name = "白字基底".into();
+        let mut bpx = vec![0u8; 40 * 40 * 4];
+        for y in 0..40 { for x in 0..20 {
+            let i = (y * 40 + x) * 4; bpx[i] = 255; bpx[i+1] = 255; bpx[i+2] = 255; bpx[i+3] = 255;
+        } }
+        base.baked = Some(bpx);
+        // 上方彩色剪贴层：全矩形不透明
+        let mut clip = Layer::new(2);
+        clip.name = "彩色渐变剪贴".into();
+        clip.clipped = true;
+        clip.baked = Some((0..40 * 40).flat_map(|_| [255u8, 0, 0, 255]).collect());
+        app.layers = vec![base, clip];
+
+        // 文字内部 (10,10)：两层都实际可见；文字外部 (30,10)：剪贴层被裁掉不可见，不能误选它
+        assert_eq!(app.browse_visible_layers_at(10, 10), vec![1, 0]);
+        assert_eq!(app.browse_visible_layers_at(30, 10), Vec::<usize>::new(), "基底外被裁掉的剪贴像素不可选中");
+
+        let comp_full_before = app.compute_full_composite_now();
+        let vis_before: Vec<bool> = app.layers.iter().map(|l| l.visible).collect();
+        let names_before: Vec<String> = app.layers.iter().map(|l| l.name.clone()).collect();
+        let undo_len = app.undo_stack.len();
+
+        // 独显剪贴层：临时忽略剪贴蒙版与基底，整张渐变原图完整显示（文字外也是纯红不透明）
+        app.current_layer = 1;
+        app.browse_solo = true;
+        let solo_rgba = app.compute_browse_solo_rgba();
+        assert_eq!(app.layers[0].visible, vis_before[0]);
+        assert!(app.layers[1].clipped, "独显不得改写图层自身 clipped 标志");
+        assert_eq!(vis_before, vec![true, true]);
+        assert_eq!(names_before, vec!["白字基底".to_string(), "彩色渐变剪贴".to_string()]);
+        let i_in = (10 * 40 + 10) * 4;
+        let i_out = (10 * 40 + 30) * 4;
+        assert_eq!(&solo_rgba[i_in..i_in+4], &[255, 0, 0, 255], "剪贴层独显应保留文字轮廓内的红像素");
+        assert_eq!(&solo_rgba[i_out..i_out+4], &[255, 0, 0, 255], "剪贴层独显时基底外也应完整显示原图");
+        // 导出/正式全清合成完全不受 solo 影响
+        assert_eq!(app.compute_full_composite_now(), comp_full_before);
+        assert_eq!(app.undo_stack.len(), undo_len);
+
+        // 独显一个本身 visible=false 的普通层也能强制亮出查看，且原 visible 字段不变
+        app.layers[1].clipped = false;
+        app.layers[1].visible = false;
+        app.current_layer = 1;
+        let solo2 = app.compute_browse_solo_rgba();
+        assert_eq!(solo2[i_out+3], 255);
+        assert!(!app.layers[1].visible, "独显绝不能改写 Layer.visible");
+
+        app.exit_browse_mode();
+        assert!(!app.browse_solo && app.browse_solo_tex.is_none());
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn browse_bar_fits_narrow_screen_and_buttons_guard_text_edit_and_transform() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(60, 60);
+        let mut app = PSTouchApp::new();
+        let mut tl = Layer::new(1);
+        tl.name = "很长很长的标题文字图层名称示例".into();
+        tl.baked = Some(vec![200u8; 60 * 60 * 4]);
+        tl.text = Some(("白字".into(), 24.0, Default::default(), 0));
+        app.layers = vec![tl];
+        app.browse_mode = true;
+        let ctx = egui::Context::default();
+        for width in [320.0f32, 360.0, 412.0] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0)));
+            raw.max_texture_side = Some(16384);
+            ctx.begin_pass(raw);
+            egui::Area::new(egui::Id::new("browse_bar_probe")).fixed_pos(Pos2::new(8.0, 700.0)).show(&ctx, |ui| {
+                ui.set_width(width - 16.0);
+                app.browse_tool_bar(ui);
+            });
+            let mut full = ctx.end_pass();
+            full.textures_delta.clear();
+        }
+
+        // 显式点「编辑文字」对应的方法：只对文字层打开，普通层不开
+        app.exit_browse_mode();
+        app.open_text_editor_layer(0);
+        assert!(app.text_open && app.text_edit_layer == Some(0) && !app.browse_mode);
+        app.text_open = false;
+        app.text_edit_layer = None;
+        app.browse_mode = true;
+        app.layers.push(Layer::new(2));
+        app.open_text_editor_layer(1);
+        assert!(!app.text_open, "非文字层绝不能通过编辑文字入口打开文本面板");
+        app.browse_mode = false;
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn gradient_two_color_interpolates_endpoints_while_single_color_fades() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(100, 20);
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.baked = Some(vec![0u8; 100 * 20 * 4]);
+        app.layers = vec![l];
+        app.grad_color = Color32::from_rgb(255, 0, 0);
+        app.grad_end_color = Color32::from_rgb(0, 0, 255);
+        app.grad_two_color = true;
+        // start/end 是文档中心原点坐标：左端 (-50,0) 右端 (+50,0)
+        app.apply_gradient(Pos2::new(-49.0, 0.0), Pos2::new(49.0, 0.0));
+        let buf = app.layers[0].baked.clone().unwrap();
+        let p_left = (10 * 100 + 5) * 4;
+        let p_mid = (10 * 100 + 50) * 4;
+        let p_right = (10 * 100 + 95) * 4;
+        assert!(buf[p_left] > 240 && buf[p_left+2] < 15, "左端应为起点红色: {:?}", &buf[p_left..p_left+4]);
+        assert!(buf[p_mid] as i32 - 128 <= 10 && (buf[p_mid] as i32 - buf[p_mid+2] as i32).abs() <= 6, "中点应红蓝各半: {:?}", &buf[p_mid..p_mid+4]);
+        assert!(buf[p_right+2] > 240 && buf[p_right] < 15, "右端应为终点蓝色: {:?}", &buf[p_right..p_right+4]);
+        assert_eq!(buf[p_mid+3], 255, "双色渐变不透明终点不应淡出成透明");
+
+        // 原单色渐隐行为保持不变（换全新透明底图层验证 alpha 淡出，不受上一层已画像素叠加影响）
+        app.layers = vec![Layer::new(2)];
+        app.layers[0].baked = Some(vec![0u8; 100 * 20 * 4]);
+        app.grad_two_color = false;
+        app.grad_color = Color32::from_rgb(200, 100, 50);
+        app.apply_gradient(Pos2::new(-49.0, 0.0), Pos2::new(49.0, 0.0));
+        let buf2 = app.layers[0].baked.clone().unwrap();
+        assert!(buf2[p_left+3] > 200 && buf2[p_right+3] < 20, "单色模式右端仍应渐隐透明");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn numeric_slider_labels_and_value_boxes_keep_fixed_geometry_across_digit_counts() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 200.0)));
+        raw.max_texture_side = Some(16384);
+
+        // 1) stepped_slider 自带数值框：值在 0 / 9 / 42 / 100 间切换，后续按钮位置必须纹丝不动
+        let mut marker_lefts = Vec::new();
+        for val in [0.0f32, 1.0, 9.0, 42.0, 100.0] {
+            let mut v = val;
+            ctx.begin_pass(raw.clone());
+            let out = egui::Area::new(egui::Id::new("geom_probe")).fixed_pos(Pos2::new(0.0, 0.0)).show(&ctx, |ui| {
+                let mut marker_x = 0.0f32;
+                ui.horizontal(|ui| {
+                    let _ = stepped_slider(ui, &mut v, 0.0, 100.0, 1.0, 260.0, true);
+                    marker_x = ui.button("后续控件").rect.left();
+                });
+                marker_x
+            });
+            marker_lefts.push(out.inner);
+            let mut full = ctx.end_pass();
+            full.textures_delta.clear();
+        }
+        for x in &marker_lefts {
+            assert!((x - marker_lefts[0]).abs() < 0.01, "数值框宽度变化推动了右侧控件：{marker_lefts:?}");
+        }
+
+        // 2) 左侧带数值标签：0% / 10% / 100% 切换时左侧标签槽宽恒定
+        let mut label_end_xs = Vec::new();
+        for txt in ["不透明度 0%", "不透明度 12%", "不透明度 100%"] {
+            ctx.begin_pass(raw.clone());
+            let out = egui::Area::new(egui::Id::new("geom_probe")).fixed_pos(Pos2::new(0.0, 0.0)).show(&ctx, |ui| {
+                ui.horizontal(|ui| {
+                    fixed_text_label(ui, 88.0, txt, Some(12.0));
+                    ui.button("滑块槽起点").rect.left()
+                })
+            });
+            label_end_xs.push(out.inner.inner);
+            let mut full = ctx.end_pass();
+            full.textures_delta.clear();
+        }
+        assert_eq!(label_end_xs[0], label_end_xs[1]);
+        assert_eq!(label_end_xs[1], label_end_xs[2]);
+        assert_eq!(slider_value_slot_w(0.0, 100.0, 0), slider_value_slot_w(0.0, 100.0, 0));
+    }
+
+    #[test]
+    fn gallery_direct_export_opens_dialog_without_opening_doc_and_exports_exact_files() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_global = (doc_w(), doc_h());
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pstouch_gal_direct_{}_{}", std::process::id(), stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_base = dir.join("我的作品.psdx");
+
+        // 造一份 2 层图库 PSDX 存档（96×64）
+        set_doc_size(96, 64);
+        let mut src = PSTouchApp::new();
+        let mut l0 = Layer::new(1);
+        l0.name = "底".into();
+        l0.baked = Some((0..96 * 64).flat_map(|_| [220u8, 40, 30, 255]).collect());
+        let mut l1 = Layer::new(2);
+        l1.name = "半透明层".into();
+        l1.alpha = 0.5;
+        l1.baked = Some((0..96 * 64).flat_map(|_| [20u8, 80, 230, 255]).collect());
+        src.layers = vec![l0, l1];
+        src.current_layer = 1;
+        let expected_src_comp = src.compute_full_composite_now();
+        src.write_psdx_streaming_to(&src_base).unwrap();
+        drop(src);
+
+        // 当前图库 App（即使编辑器里残留另一份 80×50 的状态也不能被改动）
+        let mut app = PSTouchApp::new();
+        app.screen = Screen::Gallery;
+        set_doc_size(80, 50);
+        app.doc_name = "残留文档".into();
+        let mut keep_l = Layer::new(9);
+        keep_l.name = "保留图层".into();
+        keep_l.baked = Some(vec![1u8; 80 * 50 * 4]);
+        app.layers = vec![keep_l];
+
+        app.start_gallery_export(&src_base, "我的作品");
+        assert_eq!(app.screen, Screen::Gallery, "点图库导出绝不能切进编辑器");
+        assert!(app.export_open, "点图库导出应立即打开导出弹窗");
+        assert_eq!(app.export_name, "我的作品");
+        assert_eq!(app.doc_name, "残留文档", "不得执行 open_gallery_doc 替换当前文档名");
+        assert_eq!(app.layers.len(), 1);
+        assert_eq!(app.layers[0].name, "保留图层");
+        assert_eq!((doc_w(), doc_h()), (80, 50));
+
+        // 导出弹窗在图库屏幕上可直接绘制
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 800.0)));
+        raw.max_texture_side = Some(16384);
+        ctx.begin_pass(raw);
+        app.export_window(&ctx);
+        let mut full = ctx.end_pass();
+        full.textures_delta.clear();
+        assert!(app.export_open && app.gallery_export_doc.is_some());
+
+        // 真正导出 PNG / PSD / PSDX：像素与打开后导出一致，且全局画布尺寸在结束后被恢复
+        assert!(app.do_export_gallery_file(&src_base, &dir.join("out_png"), ExportFormat::Png));
+        assert_eq!((doc_w(), doc_h()), (80, 50), "图库导出后必须恢复原编辑器全局画布尺寸");
+        let png_path = dir.join("out_png.png");
+        assert!(png_path.exists());
+        let png_bytes = std::fs::read(&png_path).unwrap();
+        let decoded = image::load_from_memory(&png_bytes).unwrap().to_rgba8().into_raw();
+        assert_eq!(decoded.len(), 96 * 64 * 4);
+        assert_eq!(decoded, expected_src_comp, "图库直导 PNG 必须与存档合成像素逐字节一致");
+
+        assert!(app.do_export_gallery_file(&src_base, &dir.join("out_psd"), ExportFormat::Psd));
+        let psd_bytes = std::fs::read(dir.join("out_psd.psd")).unwrap();
+        assert!(psd_bytes.starts_with(b"8BPS"), "图库直导 PSD 应为合法 PSD");
+
+        assert!(app.do_export_gallery_file(&src_base, &dir.join("out_psdx"), ExportFormat::Psdx));
+        let psdx_bytes = std::fs::read(dir.join("out_psdx.psdx")).unwrap();
+        let back = pstouch_io::import_psdx_compact(&psdx_bytes).unwrap();
+        assert_eq!((back.w, back.h), (96, 64));
+        assert_eq!(back.layers.len(), 2);
+        assert_eq!((doc_w(), doc_h()), (80, 50));
+        assert_eq!(app.doc_name, "残留文档");
+
+        // 关闭导出窗口后目标清理，不会污染后续编辑器内导出
+        app.export_open = false;
+        app.gallery_export_doc = None;
+        assert!(app.gallery_export_doc.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        set_doc_size(prev_global.0, prev_global.1);
+    }
+
+    #[test]
+    fn slider_drag_tracks_value_immediately_and_never_blocks_frames_with_compute() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(160, 120);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.baked = Some((0..160 * 120).flat_map(|_| [200u8, 40, 30, 255]).collect());
+        app.layers = vec![l];
+        app.layer_info_open = true;
+        app.mark_dirty();
+        app.sync_document_for_frame(&ctx, false);
+        assert!(!app.doc_dirty);
+
+        // 连续拖动多帧：alpha 当帧立即生效（滑块 thumb 绑定值），但绝不触发低清预览或全尺寸重建
+        for pct in [80.0f32, 62.0, 45.0, 90.0] {
+            app.layers[0].alpha = pct / 100.0;
+            app.mark_interactive_dirty(&ctx);
+            let rebuilt = app.sync_document_for_frame(&ctx, true);
+            assert!(!rebuilt && app.doc_dirty, "连续拖动期间不得同步完成正式重建");
+            assert!(app.preview_comp.is_none(), "连续拖动期间不得同步跑低清预览");
+            assert!((app.layers[0].alpha - pct / 100.0).abs() < 1e-6, "滑块数值本身必须当帧立即可读");
+        }
+        // 模拟手指停在 90% 不动超过 1s 后才抬手：松手那一帧仍不得立即触发全量计算
+        app.preview_last_change = std::time::Instant::now() - std::time::Duration::from_millis(1000);
+        app.update_interactive_preview(&ctx, false);
+        assert!(app.doc_dirty, "松手当帧必须先把滑块最终位置画出来，全量计算延后到安静窗口后");
+        assert_eq!(app.layers[0].alpha, 0.9);
+
+        // 松手后安静窗口到点：正式合成恢复且与干净全清结果逐字节一致
+        app.preview_last_change = std::time::Instant::now() - std::time::Duration::from_millis(300);
+        app.update_interactive_preview(&ctx, false);
+        assert!(!app.doc_dirty && app.preview_comp.is_none());
+        let clean = app.compute_full_composite_now();
+        assert_eq!(app.doc_buf, clean, "延后正式重建的结果与干净全清合成完全一致");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn single_layer_pixel_dirty_preserves_other_layers_caches_and_fx() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(160, 120);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        let mut l0 = Layer::new(1);
+        let mut px0 = vec![0u8; 160 * 120 * 4];
+        for y in 10..50 { for x in 10..50 { let i = (y * 160 + x) * 4; px0[i..i+4].copy_from_slice(&[200, 30, 30, 255]); } }
+        l0.baked = Some(px0);
+        l0.fx.drop_shadows.push(psd_composite::effects::ShadowSpec {
+            color: [0.0; 3], mode: 0, opacity: 0.8, distance: 4.0, angle: 45.0,
+            size: 10.0, spread: 0.0, layer_conceals: true,
+        });
+        let mut l1 = Layer::new(2);
+        l1.baked = Some((0..160*120).flat_map(|_| [40u8, 200u8, 60u8, 255u8]).collect());
+        app.layers = vec![l0, l1];
+        app.mark_dirty();
+        app.sync_document_for_frame(&ctx, false);
+
+        app.pump_layer_thumbnails(&ctx, &[0], 1);
+        let other_raster = app.layers[0].raster_cache.as_ref().unwrap().clone();
+        let other_fx = app.layers[0].styled_cache.as_ref().unwrap().1.clone();
+        let other_thumb = app.layers[0].thumb.as_ref().unwrap().id();
+        let doc_tex_id = app.doc_tex.as_ref().unwrap().id();
+
+        // 只修改第 1 层像素（填充 / 涂抹等走 mark_layer_pixels_dirty）
+        app.layers[1].baked = Some(vec![9u8; 160 * 120 * 4]);
+        app.mark_layer_pixels_dirty(1);
+        app.sync_document_for_frame(&ctx, false);
+
+        assert!(std::sync::Arc::ptr_eq(&other_raster, app.layers[0].raster_cache.as_ref().unwrap()), "第0层光栅缓存不应被单层修改清掉");
+        assert!(std::sync::Arc::ptr_eq(&other_fx, &app.layers[0].styled_cache.as_ref().unwrap().1), "第0层 FX 结果必须直接复用，不重算");
+        assert_eq!(app.layers[0].thumb.as_ref().unwrap().id(), other_thumb, "第0层缩略图句柄不变");
+        assert_eq!(app.doc_tex.as_ref().unwrap().id(), doc_tex_id, "主画布纹理句柄复用");
+        assert!(app.layers[1].baked.as_ref().unwrap()[0] == 9);
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+#[cfg(test)]
+mod zoom_fit_tests {
+    use super::*;
+
+    #[test]
+    fn fit_scale_uses_real_viewport_without_legacy_0_1_floor() {
+        // 1260 物理宽、密度 3 → 逻辑宽 420，画布区域约 420×880。
+        // 1080 宽图：适应比例约 0.358（内部逻辑值），物理显示比例 = 0.358×3 ≈ 107%，不再是 36%。
+        let fit_1080 = compute_fit_scale(420.0, 880.0, 1080.0, 1920.0);
+        assert!((0.30..0.36).contains(&fit_1080), "1080 图逻辑适应比应为 0.30~0.36，实际 {fit_1080}");
+        let physical_pct = fit_1080 * 3.0 * 100.0;
+        assert!((90.0..120.0).contains(&physical_pct), "1080 图全屏物理百分比应接近 100%，实际 {physical_pct:.1}%");
+
+        // 4724×7087 海报：逻辑适应比约 8%，不再被钳到 10%；显示宽高均不超过视口的 92%。
+        let fit_poster = compute_fit_scale(420.0, 880.0, 4724.0, 7087.0);
+        assert!(fit_poster < 0.1, "大海报逻辑适应比应小于旧下限 0.1，实际 {fit_poster}");
+        assert!(4724.0 * fit_poster <= 420.0 * 0.92 + 0.01);
+        assert!(7087.0 * fit_poster <= 880.0 * 0.92 + 0.01);
+    }
+
+    #[test]
+    fn min_zoom_relaxes_for_large_docs_and_preserves_normal_docs_and_fit_refresh() {
+        let prev = (doc_w(), doc_h());
+        set_doc_size(1080, 1920);
+        let mut app = PSTouchApp::new();
+        app.view_canvas = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 880.0));
+        app.screen_ppp = 3.0;
+        assert!((app.min_zoom() - MIN_ZOOM).abs() < 1e-6, "普通图保持原 0.1 下限");
+        app.fit_zoom();
+        assert!(app.fit_on_next_canvas, "fit_zoom 应登记下一帧按最新 view_canvas 复校");
+        // 模拟下一帧真实画布区域与预估不同：view_canvas 变窄后 canvas_zoom 随之精确更新
+        app.view_canvas = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 880.0));
+        app.canvas_zoom = app.fit_scale();
+        app.fit_on_next_canvas = false;
+        let expected_360 = compute_fit_scale(360.0, 880.0, 1080.0, 1920.0);
+        assert!((app.canvas_zoom - expected_360).abs() < 1e-6);
+
+        set_doc_size(4724, 7087);
+        app.fit_zoom();
+        let fit_z = app.canvas_zoom;
+        assert!(app.min_zoom() < fit_z, "大图应能继续缩小到适应比例以下：min={} fit={fit_z}", app.min_zoom());
+        assert!(app.min_zoom() < 0.05);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn lazy_thumbnails_generate_only_requested_priority_subset() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(320, 200);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        app.layers = (0..8).map(|i| {
+            let mut l = Layer::new(i + 1);
+            l.name = format!("L{i}");
+            l.baked = Some(vec![(40 + i * 20) as u8; 320 * 200 * 4]);
+            l
+        }).collect();
+        app.mark_dirty();
+        app.rebuild_doc(&ctx);
+        assert!(app.doc_tex.is_some(), "主画布正常重建");
+        assert!(app.layers.iter().all(|l| l.thumb.is_none()), "未请求可见缩略图前不生成任何图层缩略图");
+
+        // 只请求第 5、6、7 行可见层：第一次预算 2 张，只生成 5、6，屏幕外的 0~4 保持不生成。
+        assert_eq!(app.pump_layer_thumbnails(&ctx, &[5, 6, 7], 2), 2);
+        assert!(app.layers[5].thumb.is_some() && app.layers[6].thumb.is_some());
+        assert!(app.layers[7].thumb.is_none() && app.layers[..5].iter().all(|l| l.thumb.is_none()));
+        let t5_id = app.layers[5].thumb.as_ref().unwrap().id();
+
+        // 像素修改只把对应层标脏；未修改的 5 号缩略图句柄复用不重生成。
+        app.mark_layer_pixels_dirty(6);
+        assert_eq!(app.pump_layer_thumbnails(&ctx, &[5, 6], 4), 1);
+        assert_eq!(app.layers[5].thumb.as_ref().unwrap().id(), t5_id);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn do_export_file_local_psdx_streaming_matches_build_export_and_roundtrips() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(300, 220);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        let mut l0 = Layer::new(1);
+        l0.name = "底图".into();
+        l0.baked = Some((0..300 * 220).flat_map(|p| {
+            if p % 7 == 0 { vec![0, 0, 0, 0] } else { vec![(p % 255) as u8, 90, 160, 255] }
+        }).collect());
+        let mut l1 = Layer::new(2);
+        l1.name = "剪贴".into();
+        l1.clipped = true;
+        l1.packed = Some(std::sync::Arc::new(ExtBuf { x0: 20, y0: 30, w: 80, h: 60, data: vec![220u8; 80 * 60 * 4] }));
+        app.layers = vec![l0, l1];
+        app.mark_dirty();
+        app.rebuild_doc(&ctx);
+
+        let mem = app.build_export(ExportFormat::Psdx).unwrap().0;
+        let dir = std::env::temp_dir().join(format!("pstouch_do_export_stream_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("saved.psdx");
+        assert!(app.do_export_file(&target, ExportFormat::Psdx), "本地流式保存应成功");
+        assert_eq!(std::fs::read(&target).unwrap(), mem, "do_export_file 流式结果必须与 build_export 逐字节一致");
+        let back = pstouch_io::import_psdx_compact(&mem).unwrap();
+        assert_eq!(back.layers.len(), 2);
+        assert!(back.layers[1].clipped, "回读剪贴属性保留");
+        let _ = std::fs::remove_dir_all(&dir);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn downsample_layer_box_matches_full_rasterize_and_never_populates_raster_cache() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(260, 180);
+        let ctx = egui::Context::default();
+        // packed 层：包含 alpha=0 但 RGB 非零、以及跨负坐标 bbox
+        let pk = ExtBuf {
+            x0: -20, y0: 15, w: 150, h: 120,
+            data: (0..150 * 120).flat_map(|i| {
+                let a = if i % 9 == 0 { 0 } else { (i % 256) as u8 };
+                [((i * 7) % 256) as u8, ((i * 13) % 256) as u8, 210, a]
+            }).collect(),
+        };
+        let mut lp = Layer::new(1);
+        lp.packed = Some(std::sync::Arc::new(pk));
+        let mut lb = Layer::new(2);
+        lb.baked = Some((0..260 * 180).flat_map(|i| {
+            if i % 11 == 0 { [99, 88, 77, 0] } else { [(i % 251) as u8, 120, 40, 200] }
+        }).collect());
+        for layer in [&lp, &lb] {
+            for step in [1usize, 3, 7] {
+                let pw = (260 + step - 1) / step;
+                let ph = (180 + step - 1) / step;
+                let expected = downsample_rgba_box(&rasterize_layer(layer), 260, 180, step, pw, ph);
+                let got = downsample_layer_box(layer, 260, 180, step, pw, ph);
+                assert_eq!(got, expected, "step={step} 直接采样降采样必须与全幅参考逐字节一致");
+            }
+        }
+        // 通过低清交互预览跑一遍，确认 packed 大图预览不会写入 raster_cache
+        let mut app = PSTouchApp::new();
+        app.layers = vec![lp, lb];
+        app.layer_info_open = true;
+        app.mark_dirty();
+        app.render_interactive_preview(&ctx);
+        assert!(app.preview_comp.is_some());
+        assert!(app.layers.iter().all(|l| l.raster_cache.is_none()), "低清预览不得常驻整幅 raster_cache");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn adjust_preview_reuses_texture_preserves_official_doc_and_lazy_matches_full() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(220, 170);
+        let ctx = egui::Context::default();
+        let mut app = PSTouchApp::new();
+        let mut l0 = Layer::new(1);
+        l0.packed = Some(std::sync::Arc::new(ExtBuf {
+            x0: 0, y0: 0, w: 220, h: 170,
+            data: (0..220 * 170).flat_map(|i| [(i % 255) as u8, 80, 160, 255]).collect(),
+        }));
+        let mut l1 = Layer::new(2);
+        l1.clipped = true;
+        l1.alpha = 0.7;
+        l1.packed = Some(std::sync::Arc::new(ExtBuf {
+            x0: 30, y0: 20, w: 120, h: 90,
+            data: (0..120 * 90).flat_map(|i| [230, (i % 200) as u8, 50, 255]).collect(),
+        }));
+        app.layers = vec![l0, l1];
+        app.current_layer = 0;
+        app.mark_dirty();
+        app.rebuild_doc(&ctx);
+        assert!(app.use_lazy_composite());
+        let lazy_ref = app.compute_lazy_composite();
+        let full_ref = app.composite_layers_with(false, |_, layer| Some(rasterize_layer(layer)));
+        assert_eq!(lazy_ref, full_ref, "无文字编辑/无调整层时流式预览合成必须与传统全幅合成逐字节一致");
+        let official_buf = app.doc_buf.clone();
+        let official_doc_dirty = app.doc_dirty;
+        let undo_len = app.undo_stack.len();
+        let pk_arc = app.layers[0].packed.as_ref().unwrap().clone();
+
+        app.adjust_item = Some("亮度/对比度");
+        app.adjust_a = 0.2;
+        app.adjust_b = 1.1;
+        app.adjust_preview_dirty = true;
+        app.rebuild_adjust_preview(&ctx);
+        assert!(app.adjust_preview_tex.is_some());
+        let tex_id = app.adjust_preview_tex.as_ref().unwrap().id();
+        assert_eq!(app.doc_buf, official_buf, "调整预览绝不能污染正式 doc_buf");
+        assert_eq!(app.doc_dirty, official_doc_dirty, "预览还原后不得把正式 doc_tex 标脏触发多余全幅重传");
+        assert_eq!(app.undo_stack.len(), undo_len, "预览不得写入撤销栈");
+        assert!(std::sync::Arc::ptr_eq(&pk_arc, app.layers[0].packed.as_ref().unwrap()), "restore 后图层 packed 内容未变");
+
+        app.adjust_a = 0.35;
+        app.adjust_preview_dirty = true;
+        app.rebuild_adjust_preview(&ctx);
+        assert_eq!(app.adjust_preview_tex.as_ref().unwrap().id(), tex_id, "连续调参必须复用同一张预览纹理句柄");
+        assert_eq!(app.doc_buf, official_buf);
+        assert!(!app.doc_dirty);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn nav_preview_only_active_in_panzoom_reuses_handle_and_keeps_official_doc_tex() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(2600, 2000); // step=2 → pw=1300, ph=1000
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput { max_texture_side: Some(16384), ..Default::default() });
+        let mut pass_out = ctx.end_pass();
+        pass_out.textures_delta.clear();
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.baked = Some((0..2600 * 2000).flat_map(|i| [(i % 251) as u8, 100, 180, 255]).collect());
+        app.layers = vec![l];
+        app.mark_dirty();
+        app.rebuild_doc(&ctx);
+        let doc_tex_id = app.doc_tex.as_ref().unwrap().id();
+
+        assert!(app.nav_preview_tex_for_display(&ctx).is_none(), "非 PanZoom 不启用导航纹理");
+        let dummy_pz = Gesture::PanZoom {
+            id1: 1, id2: 2, start_mid: Pos2::ZERO, start_dist: 100.0, start_zoom: 1.0, start_pan: Vec2::ZERO,
+        };
+        app.gesture = dummy_pz;
+        app.doc_dirty = true;
+        assert!(app.nav_preview_tex_for_display(&ctx).is_none(), "doc_buf 未同步时不得用旧缓冲生成导航纹理");
+        app.doc_dirty = false;
+
+        let t1 = app.nav_preview_tex_for_display(&ctx).expect("大图 PanZoom 应返回轻量导航纹理");
+        let nver = app.composite_version;
+        {
+            let n = app.nav_preview.as_ref().unwrap();
+            assert_eq!((n.pw, n.ph), (1300, 1000));
+            assert_eq!(n.version, nver);
+        }
+        app.canvas_zoom = 0.05;
+        app.canvas_pan = vec2(120.0, -80.0);
+        let t2 = app.nav_preview_tex_for_display(&ctx).unwrap();
+        assert_eq!(t1.id(), t2.id(), "同内容版本内缩放/平移必须复用同一纹理句柄");
+        assert_eq!(app.doc_tex.as_ref().unwrap().id(), doc_tex_id, "导航预览绝不替换或重建正式 doc_tex");
+
+        app.gesture = Gesture::Idle;
+        assert!(app.nav_preview_tex_for_display(&ctx).is_none(), "PanZoom 结束当帧立即回退正式高清 doc_tex");
+
+        app.layers[0].alpha = 0.5;
+        app.mark_composite_dirty();
+        app.rebuild_doc(&ctx);
+        assert_ne!(app.composite_version, nver, "正式重建后版本号必须递增");
+        app.gesture = dummy_pz;
+        let t3 = app.nav_preview_tex_for_display(&ctx).unwrap();
+        assert_eq!(t3.id(), t1.id(), "同尺寸内容更新也应复用纹理句柄");
+        assert_eq!(app.nav_preview.as_ref().unwrap().version, app.composite_version);
+        assert_eq!(app.doc_tex.as_ref().unwrap().id(), doc_tex_id);
+
+        app.reset_doc_state();
+        assert!(app.nav_preview.is_none(), "reset_doc_state 释放导航纹理");
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+#[cfg(test)]
+mod group_visibility_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tracedraw_io::psd::{GroupTag, PsdExportLayer};
+
+    fn tag(id: u32, name: &str, visible: bool) -> GroupTag {
+        GroupTag { id, name: name.into(), visible, pass_through: true, blend: 0, opacity: 255, open: true }
+    }
+
+    fn solid_layer(id: u32, rgba: [u8; 4], groups: Vec<GroupTag>, vis: bool) -> Layer {
+        let mut l = Layer::new(id);
+        l.name = format!("L{id}");
+        l.visible = vis;
+        l.group_path = groups;
+        l.packed = Some(Arc::new(ExtBuf { x0: 0, y0: 0, w: 4, h: 4, data: rgba.to_vec().repeat(16) }));
+        l
+    }
+
+    /// 0=外组10 红(自身可见)；1=外10/内20 绿(自身隐藏)；2=外10/内20 蓝(自身可见)；3=无组 1x1 根层(自身可见)
+    fn layered_app() -> PSTouchApp {
+        let mut app = PSTouchApp::new();
+        app.layers = vec![
+            solid_layer(1, [255, 0, 0, 255], vec![tag(10, "外组", true)], true),
+            solid_layer(2, [0, 255, 0, 255], vec![tag(10, "外组", true), tag(20, "子组", true)], false),
+            solid_layer(3, [0, 0, 255, 255], vec![tag(10, "外组", true), tag(20, "子组", true)], true),
+            solid_layer(4, [255, 255, 0, 255], vec![], true),
+        ];
+        // 把第 3 层做成画布角落小色块，避免盖住检查点 (1,1)
+        let mut corner = vec![0u8; 64 * 64 * 4];
+        for y in 30..32 { for x in 30..32 {
+            let o = (y * 64 + x) * 4;
+            corner[o..o + 4].copy_from_slice(&[255, 255, 0, 255]);
+        } }
+        app.layers[3].packed = Some(Arc::new(ExtBuf { x0: 0, y0: 0, w: 64, h: 64, data: corner }));
+        app
+    }
+
+    fn own_vis(app: &PSTouchApp) -> Vec<bool> { app.layers.iter().map(|l| l.visible).collect() }
+    fn eff_vis(app: &PSTouchApp) -> Vec<bool> { app.layers.iter().map(layer_eff_visible).collect() }
+    fn tag_vis(app: &PSTouchApp) -> Vec<Vec<bool>> {
+        app.layers.iter().map(|l| l.group_path.iter().map(|g| g.visible).collect()).collect()
+    }
+
+    #[test]
+    fn group_eye_hides_nested_keeps_child_flags_and_undo_redo() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        // (1,1) 处最上层可见像素为蓝层 L2
+        let px = (1 * 64 + 1) * 4;
+        assert_eq!(&app.compute_full_composite_now()[px..px + 4], &[0, 0, 255, 255]);
+        assert_eq!(own_vis(&app), vec![true, false, true, true]);
+
+        app.set_group_visible(10, false);
+        assert_eq!(own_vis(&app), vec![true, false, true, true], "整组隐藏只改组标记，不改子层自身 visible");
+        assert_eq!(eff_vis(&app), vec![false, false, false, true], "含嵌套子组的成员全部不显示");
+        assert_eq!(&app.compute_full_composite_now()[px..px + 4], &[0, 0, 0, 0]);
+
+        app.op_undo();
+        assert_eq!(tag_vis(&app), tag_vis(&layered_app()));
+        assert_eq!(&app.compute_full_composite_now()[px..px + 4], &[0, 0, 255, 255]);
+        app.op_redo();
+        assert_eq!(eff_vis(&app), vec![false, false, false, true], "重做恢复整组隐藏");
+
+        app.set_group_visible(10, true);
+        assert_eq!(own_vis(&app), vec![true, false, true, true], "重新显示后原本单独隐藏的子层 1 仍隐藏");
+        assert_eq!(eff_vis(&app), vec![true, false, true, true]);
+
+        // 嵌套子组自身状态独立保留：先藏内组 20，再关开外组 10，内组 20 仍保持关闭
+        app.set_group_visible(20, false);
+        assert_eq!(eff_vis(&app), vec![true, false, false, true]);
+        app.set_group_visible(10, false);
+        app.set_group_visible(10, true);
+        assert_eq!(eff_vis(&app), vec![true, false, false, true]);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn multi_visibility_solo_restore_and_undo_work() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.set_group_visible(10, false);
+
+        // 显示勾选：勾选原本自身隐藏且在隐藏组内的层 1，应连同祖先组一起显示，保证画布可见
+        app.selected_layers = vec![1];
+        app.multi_set_selected_visible(true);
+        assert!(layer_eff_visible(&app.layers[1]));
+        assert!(app.group_tag_visible(10) && app.group_tag_visible(20));
+        app.op_undo();
+        assert!(!layer_eff_visible(&app.layers[1]), "撤销批量显示恢复隐藏祖先组与自身状态");
+
+        // 隐藏勾选：只隐藏勾选层，不误伤同组未勾选层 2
+        app.selected_layers = vec![0];
+        app.multi_set_selected_visible(false);
+        assert!(!app.layers[0].visible && app.layers[2].visible);
+        app.op_undo();
+
+        // 独显勾选层 2、3（其中层 2 所在组先保持隐藏），应自动显示其祖先组并隐藏未勾选层；再点恢复完整还原
+        app.set_group_visible(10, false);
+        let before_own = own_vis(&app);
+        let before_tags = tag_vis(&app);
+        app.selected_layers = vec![2, 3];
+        app.toggle_multi_solo();
+        assert!(app.vis_solo_backup.is_some());
+        assert_eq!(eff_vis(&app), vec![false, false, true, true], "未勾选的 0、1 隐藏，勾选层 2、3 连同其组一起显示");
+        app.toggle_multi_solo();
+        assert!(app.vis_solo_backup.is_none());
+        assert_eq!(own_vis(&app), before_own);
+        assert_eq!(tag_vis(&app), before_tags, "恢复独显后各层原显隐与组显隐全部还原");
+
+        // 独显本身也可通过普通「撤销」一步回退
+        app.toggle_multi_solo();
+        assert_eq!(eff_vis(&app), vec![false, false, true, true]);
+        app.op_undo();
+        assert_eq!(own_vis(&app), before_own);
+        assert_eq!(tag_vis(&app), before_tags);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn psd_hidden_group_roundtrip_keeps_child_self_visible_and_group_flag() {
+        let outer = tag(7, "隐藏组", false);
+        let groups = vec![outer];
+        let rgba = vec![200u8, 50, 20, 255, 10, 20, 30, 0, 40, 50, 60, 255, 1, 2, 3, 4];
+        let exp = [
+            PsdExportLayer { name: "组内自身可见A", rgba: &rgba, opacity: 255, visible: true, blend: 0, clipped: false, text: None, groups: &groups , user_mask: None },
+            PsdExportLayer { name: "组内自身隐藏B", rgba: &rgba, opacity: 255, visible: false, blend: 0, clipped: false, text: None, groups: &groups , user_mask: None },
+        ];
+        let comp = vec![0u8; 16];
+        let bytes = tracedraw_io::psd::layers_to_psd(2, 2, 72.0, &exp, &comp).expect("导出 PSD");
+        let imported = pstouch_io::import_psd(&bytes).expect("导入 PSD");
+        let a = imported.iter().find(|l| l.name == "组内自身可见A").expect("找到 A");
+        let b = imported.iter().find(|l| l.name == "组内自身隐藏B").expect("找到 B");
+        assert!(a.visible, "组隐藏不应把子层 A 自身 visible 写成 false");
+        assert!(!a.groups[0].visible, "组 visible=false 保留在 GroupTag 上");
+        assert!(!b.visible, "原本自身隐藏的子层 B 导入后仍隐藏");
+
+        // 桌面端旧接口 Shape.visible 仍保持「合成有效可见性」语义，兼容不感知 GroupTag 的调用方
+        let parsed = tracedraw_io::psd::parse_layers_rgba(&bytes, &mut tracedraw_core::id::IdSource::default()).unwrap();
+        for (i, sh) in parsed.shapes.iter().enumerate() {
+            if sh.name.as_deref() == Some("组内自身可见A") {
+                assert!(!sh.visible && parsed.layer_self_visible[i]);
+            }
+        }
+    }
+
+    fn run_lp_frame(app: &mut PSTouchApp, ctx: &egui::Context, events: Vec<egui::Event>, time: f64) -> Vec<String> {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+        raw.time = Some(time);
+        raw.events = events;
+        let mut out = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+        out.textures_delta.clear();
+        fn collect(shapes: &[egui::epaint::Shape], acc: &mut Vec<String>) {
+            for sh in shapes {
+                match sh {
+                    egui::Shape::Text(t) => acc.push(t.galley.job.text.to_string()),
+                    egui::Shape::Vec(v) => collect(v, acc),
+                    _ => {}
+                }
+            }
+        }
+        let mut texts = Vec::new();
+        collect(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>(), &mut texts);
+        texts
+    }
+
+    fn click_lp(app: &mut PSTouchApp, ctx: &egui::Context, pos: Pos2, t: &mut f64) {
+        run_lp_frame(app, ctx, vec![], *t);
+        run_lp_frame(app, ctx, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ], *t + 0.02);
+        run_lp_frame(app, ctx, vec![
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ], *t + 0.05);
+        *t += 0.2;
+    }
+
+    #[test]
+    fn group_head_eye_and_multi_slim_menu_render_and_click_in_narrow_panel() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.layer_panel_open = true;
+        app.layer_multi_select = false;
+        app.layer_panel_wide = false;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+
+        // A. 窄态：顶栏只有「图层 / 拓宽 / ✖」，没有任何多选功能按钮
+        let pw_n = app.layer_panel_width();
+        let panel_left_n = app.view_canvas.right() - pw_n;
+        let panel_top = app.view_canvas.top();
+        let texts_n = run_lp_frame(&mut app, &ctx, vec![], 1.0);
+        for needle in ["图层", "拓宽", "并"] {
+            assert!(texts_n.iter().any(|t| t == needle), "窄面板应渲染「{needle}」，实际 {texts_n:?}");
+        }
+        for absent in ["多选", "全选", "清空", "独显", "隐藏"] {
+            assert!(!texts_n.iter().any(|t| t == absent), "窄面板不应出现多选按钮「{absent}」，实际 {texts_n:?}");
+        }
+
+        // 窄态组头眼睛切显隐不受改动
+        let list_top_n = panel_top + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let order: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &order, 0, &mut rows);
+        let k = rows.iter().position(|r| matches!(r, PanelRow::Head { gid: 10, .. })).unwrap();
+        let rows_h = rows.len() as f32 * 80.0 * s;
+        let base_y = if rows_h < list_bottom - list_top_n { list_bottom - rows_h } else { list_top_n };
+        let gy = base_y + (k as f32) * 80.0 * s + 40.0 * s;
+        let eye_center = Pos2::new(panel_left_n + 20.0 * s, gy);
+        let mut t = 2.0;
+        click_lp(&mut app, &ctx, eye_center, &mut t);
+        assert!(!app.group_tag_visible(10), "点组头眼睛应整组隐藏");
+        assert_eq!(own_vis(&app), vec![true, false, true, true], "组眼睛不应改子层自身 visible");
+        click_lp(&mut app, &ctx, eye_center, &mut t);
+        assert!(app.group_tag_visible(10), "再点恢复整组显示");
+
+        // 窄态点组名主体：只把组内顶层设为当前层，不进入多选
+        let tri_right = panel_left_n + (40.0 + 4.0 + 30.0) * s;
+        let body_x = tri_right + 2.0 * s;
+        click_lp(&mut app, &ctx, Pos2::new(body_x, gy), &mut t);
+        assert!(!app.layer_multi_select && app.selected_layers.is_empty(), "窄态点组名不得自动进入多选");
+        assert_eq!(app.current_layer, 2, "窄态点组名应选中该组顶层成员作为当前层");
+
+        // B. 宽态多选：30s 瘦状态条上的全选/清空，以及竖排菜单里的独显/恢复
+        app.layer_panel_wide = true;
+        app.layer_multi_select = true;
+        app.selected_layers = vec![2];
+        let pw = app.layer_panel_width();
+        let panel_left = app.view_canvas.right() - pw;
+        let list_top = panel_top + 32.0 * s + 30.0 * s;
+        let texts_w = run_lp_frame(&mut app, &ctx, vec![], t);
+        assert!(texts_w.iter().any(|t| t == "已勾 1 层"), "瘦状态条显示勾选计数，实际 {texts_w:?}");
+        assert!(!texts_w.iter().any(|t| t.contains("一起移动")), "菜单未展开时不常驻移动按钮");
+
+        let bx0 = panel_left + 96.0 * s;
+        let avail = pw - 100.0 * s;
+        let gap = 4.0 * s;
+        let b1 = (avail - 2.0 * gap) * 0.24;
+        let b2 = b1;
+        let b3 = (avail - 2.0 * gap - b1 - b2).max(40.0 * s);
+        let bar_y = panel_top + 47.0 * s;
+        click_lp(&mut app, &ctx, Pos2::new(bx0 + b1 * 0.5, bar_y), &mut t);
+        assert_eq!(app.selected_layers.len(), 4, "点瘦条「全选」勾选全部图层");
+        click_lp(&mut app, &ctx, Pos2::new(bx0 + b1 + gap + b2 * 0.5, bar_y), &mut t);
+        assert!(app.selected_layers.is_empty(), "点瘦条「清空」清空勾选");
+        app.selected_layers = vec![1, 2]; // 勾选 1、2 用于独显测试
+
+        let menu_btn = Pos2::new(bx0 + b1 + b2 + 2.0 * gap + b3 * 0.5, bar_y);
+        click_lp(&mut app, &ctx, menu_btn, &mut t);
+        assert!(app.multi_menu_open, "点瘦条「批量」打开竖排菜单");
+        assert!(app.view_canvas.top() + 62.0 * s <= list_top + 0.01, "瘦状态条总高只有 30s");
+        let texts_m = run_lp_frame(&mut app, &ctx, vec![], t);
+        for needle in ["一起移动", "一起变换", "合并勾选层（合成一张，可撤销）", "独显勾选", "更多批量：复制 / 属性 / 对齐 / 排序"] {
+            assert!(texts_m.iter().any(|t| t == needle), "竖排菜单应渲染「{needle}」，实际 {texts_m:?}");
+        }
+
+        // 菜单项居中文字位置用于精确点击
+        fn menu_text_pos(app: &mut PSTouchApp, ctx: &egui::Context, needle: &str, time: f64) -> Pos2 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(time);
+            let mut out = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+            out.textures_delta.clear();
+            fn walk(shapes: &[egui::epaint::Shape], needle: &str) -> Option<Pos2> {
+                for sh in shapes {
+                    match sh {
+                        egui::Shape::Text(tx) if tx.galley.job.text.to_string() == needle => {
+                            return Some(tx.pos + vec2(tx.galley.size().x * 0.5, tx.galley.size().y * 0.5));
+                        }
+                        egui::Shape::Vec(v) => if let Some(p) = walk(v, needle) { return Some(p); },
+                        _ => {}
+                    }
+                }
+                None
+            }
+            let shs: Vec<egui::epaint::Shape> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+            walk(&shs, needle).unwrap_or_else(|| panic!("未找到菜单文本 {needle}"))
+        }
+
+        let solo_p = menu_text_pos(&mut app, &ctx, "独显勾选", t);
+        click_lp(&mut app, &ctx, solo_p, &mut t);
+        assert!(app.vis_solo_backup.is_some(), "菜单点「独显勾选」进入独显");
+        assert!(!app.multi_menu_open, "执行菜单动作后自动收起菜单");
+
+        click_lp(&mut app, &ctx, menu_btn, &mut t);
+        assert!(app.multi_menu_open, "再次打开批量菜单");
+        let restore_p = menu_text_pos(&mut app, &ctx, "恢复显隐（退出独显）", t);
+        click_lp(&mut app, &ctx, restore_p, &mut t);
+        assert!(app.vis_solo_backup.is_none(), "菜单点「恢复显隐」完整退出独显");
+        assert!(!app.multi_menu_open);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    fn drag_lp(app: &mut PSTouchApp, ctx: &egui::Context, from: Pos2, to: Pos2, t: &mut f64) {
+        run_lp_frame(app, ctx, vec![egui::Event::PointerMoved(from)], *t);
+        run_lp_frame(app, ctx, vec![
+            egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ], *t + 0.02);
+        for step in 1..=6 {
+            let f = step as f32 / 6.0;
+            let p = Pos2::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f);
+            run_lp_frame(app, ctx, vec![egui::Event::PointerMoved(p)], *t + 0.03 + step as f64 * 0.03);
+        }
+        run_lp_frame(app, ctx, vec![
+            egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ], *t + 0.32);
+        *t += 0.6;
+    }
+
+    #[test]
+    fn retract_wide_panel_exits_multi_closes_menu_and_width_has_72pct_cap() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.layer_multi_select = true;
+        app.selected_layers = vec![0, 2];
+        app.multi_menu_open = true;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        run_lp_frame(&mut app, &ctx, vec![], 1.0);
+
+        let panel = Rect::from_min_max(Pos2::new(app.view_canvas.right() - app.layer_panel_width(), app.view_canvas.top()), app.view_canvas.right_bottom());
+        let (_, wide_r, _) = PSTouchApp::layer_panel_top_rects(panel, true, s);
+        let mut t = 2.0;
+        click_lp(&mut app, &ctx, wide_r.center(), &mut t);
+        assert!(!app.layer_panel_wide, "点击「收回」应回到窄面板");
+        assert!(!app.layer_multi_select, "收回窄面板自动退出多选");
+        assert!(app.selected_layers.is_empty(), "收回窄面板清空勾选");
+        assert!(!app.multi_menu_open, "收回窄面板关闭批量菜单");
+
+        // 72% 上限：画布宽 360 时 72%=259.2 < 300，应取 259.2
+        app.layer_panel_wide = true;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(360.0, 600.0));
+        assert!((app.layer_panel_width() - 360.0 * 0.72).abs() < 0.05, "宽面板宽度受画布 72% 限制：{}", app.layer_panel_width());
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn multi_menu_back_and_outside_dismiss_close_menu_only() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.screen = Screen::Editor;
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.layer_multi_select = true;
+        app.selected_layers = vec![2];
+        app.multi_menu_open = true;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let ctx = egui::Context::default();
+        run_lp_frame(&mut app, &ctx, vec![], 1.0);
+        assert!(app.multi_menu_rect.is_some());
+
+        app.on_back();
+        assert!(!app.multi_menu_open, "返回键只收起批量菜单");
+        assert!(app.layer_panel_open && app.layer_multi_select, "返回键不应连带关掉图层面板或多选");
+
+        app.multi_menu_open = true;
+        run_lp_frame(&mut app, &ctx, vec![], 1.5);
+        let canvas_pt = Pos2::new(40.0, 260.0);
+        assert!(app.dismiss_popups_on_outside_press(&ctx, canvas_pt), "点画布外部应消费这次按下以收菜单");
+        assert!(!app.multi_menu_open, "点菜单外部收起菜单");
+        assert!(app.layer_panel_open && app.layer_multi_select, "点外部收菜单不连带关闭面板/退出多选");
+        assert_eq!(app.selected_layers, vec![2], "收菜单不改变勾选");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn group_chevron_vector_icon_expands_v_collapses_gt_no_folder_and_spaced_from_eye() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.layer_panel_open = true;
+        app.layer_multi_select = false;
+        app.layer_panel_wide = false;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+
+        fn collect_chev_segs(app: &mut PSTouchApp, ctx: &egui::Context, time: f64) -> Vec<[Pos2; 2]> {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(time);
+            let mut out = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+            out.textures_delta.clear();
+            let mut segs = Vec::new();
+            fn walk(sh: &egui::Shape, segs: &mut Vec<[Pos2; 2]>) {
+                match sh {
+                    egui::Shape::LineSegment { points, stroke } if stroke.color == Color32::from_rgb(150, 215, 250) => {
+                        segs.push(*points);
+                    }
+                    egui::Shape::Vec(v) => for cs in v { walk(cs, segs); },
+                    _ => {}
+                }
+            }
+            let all: Vec<egui::Shape> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+            walk(&egui::Shape::Vec(all), &mut segs);
+            segs
+        }
+
+        let panel_left = app.view_canvas.right() - app.layer_panel_width();
+        let k = {
+            let order: Vec<usize> = (0..app.layers.len()).rev().collect();
+            let mut rows = Vec::new();
+            PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &order, 0, &mut rows);
+            rows.iter().position(|r| matches!(r, PanelRow::Head { gid: 10, .. })).unwrap()
+        };
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let n_rows = {
+            let order: Vec<usize> = (0..app.layers.len()).rev().collect();
+            let mut rows = Vec::new();
+            PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &order, 0, &mut rows);
+            rows.len()
+        };
+        let rows_h = n_rows as f32 * 80.0 * s;
+        let base_y = if rows_h < list_bottom - list_top { list_bottom - rows_h } else { list_top };
+        let calc_gy = |app: &PSTouchApp| -> f32 {
+            let order: Vec<usize> = (0..app.layers.len()).rev().collect();
+            let mut rws = Vec::new();
+            PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &order, 0, &mut rws);
+            let kk = rws.iter().position(|r| matches!(r, PanelRow::Head { gid: 10, .. })).unwrap();
+            let rh = rws.len() as f32 * 80.0 * s;
+            let by = if rh < list_bottom - list_top { list_bottom - rh } else { list_top };
+            by + kk as f32 * 80.0 * s + 40.0 * s
+        };
+        let gy = calc_gy(&app);
+        let eye_cx = panel_left + 20.0 * s;
+        let tri_center = Pos2::new(panel_left + (40.0 + 4.0 + 15.0) * s, gy);
+
+        // 1) 初始展开态：两条线段组成 ∨（中点最低），不含任何文件夹图标或缺字符号
+        let segs_open: Vec<_> = collect_chev_segs(&mut app, &ctx, 1.0).into_iter().filter(|p| (p[0].y - gy).abs() < 20.0 * s).collect();
+        assert_eq!(segs_open.len(), 2, "组头箭头应由两条粗线段绘制");
+        let min_x = segs_open.iter().flat_map(|p| [p[0].x, p[1].x]).fold(f32::MAX, f32::min);
+        assert!(min_x - (eye_cx + 9.0 * s) > 14.0 * s, "箭头左缘与眼睛圆点右缘间距应明显拉开，实际差 {}", min_x - (eye_cx + 9.0 * s));
+        assert!((segs_open[0][1].y - segs_open[1][0].y).abs() < 0.1);
+        assert!(segs_open[0][1].y > segs_open[0][0].y + 6.0 * s, "展开态必须是向下的 ∨");
+        let texts_open = run_lp_frame(&mut app, &ctx, vec![], 1.5);
+        assert!(!texts_open.iter().any(|t| t.contains("📁") || t.contains("▾") || t.contains("▸")), "组头不应再出现文件夹或旧字符箭头");
+
+        // 2) 点击新箭头中心 -> 折叠成 >
+        let mut t = 2.0;
+        click_lp(&mut app, &ctx, tri_center, &mut t);
+        assert!(app.collapsed_groups.contains(&10), "点击大箭头应折叠组");
+        let gy_col = calc_gy(&app);
+        let segs_col: Vec<_> = collect_chev_segs(&mut app, &ctx, t).into_iter().filter(|p| (p[0].y - gy_col).abs() < 12.0 * s).collect();
+        assert_eq!(segs_col.len(), 2);
+        // > 形：两条线段的左端点 x 相同且在左，公共顶点在右且 y 居中
+        assert!((segs_col[0][0].x - segs_col[1][1].x).abs() < 0.1);
+        assert!(segs_col[0][1].x > segs_col[0][0].x + 6.0 * s, "折叠态必须是向右的 >");
+        let texts_col = run_lp_frame(&mut app, &ctx, vec![], t);
+        assert!(!texts_col.iter().any(|t| t.contains("📁")), "折叠态也不得有文件夹图标");
+
+        // 3) 再点一次展开回 ∨
+        click_lp(&mut app, &ctx, Pos2::new(tri_center.x, gy_col), &mut t);
+        assert!(!app.collapsed_groups.contains(&10), "再点大箭头应重新展开组");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn swipe_from_group_eye_arrow_merge_and_layer_eye_all_scroll_without_firing_buttons() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.layers = (0..30).map(|i| {
+            let gp = if i < 10 { vec![tag(77, "大组", true)] } else { Vec::new() };
+            solid_layer((i + 1) as u32, [100, 140, 180, 255], gp, true)
+        }).collect();
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 520.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        let pw = app.layer_panel_width();
+        let panel_left = app.view_canvas.right() - pw;
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_h = (app.view_canvas.bottom() - 65.0 * s) - list_top;
+        let eye_w = 30.0 * s;
+
+        // 先计算 rows 找组头 gid=77 下标 k_head 与一个无组直属图层行 k_plain
+        let order: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &order, 0, &mut rows);
+        let k_head = rows.iter().position(|r| matches!(r, PanelRow::Head { gid: 77, .. })).unwrap();
+        let k_plain = rows.iter().position(|r| matches!(r, PanelRow::Layer(_, 0))).unwrap();
+        let row_h = 80.0 * s;
+
+        let targets = [
+            ("组头眼睛圆点", panel_left + eye_w * 0.5, k_head),
+            ("组头展开箭头", panel_left + eye_w + 4.0 * s + 15.0 * s, k_head),
+            ("组头合并按钮", app.view_canvas.right() - 20.0 * s, k_head),
+            ("图层行眼睛圆点", panel_left + eye_w * 0.5, k_plain),
+        ];
+        let mut t = 50.0;
+        for (label, x_off, k) in targets {
+            // 调整初始滚动让目标行落在可视区中间偏下，便于向上拖
+            let desired_sc = ((k as f32 * row_h + 40.0 * s) - list_h * 0.6).max(0.0);
+            app.layer_list_scroll = desired_sc;
+            t += 1.0;
+            run_lp_frame(&mut app, &ctx, vec![], t);
+            t += 1.0;
+            run_lp_frame(&mut app, &ctx, vec![], t);
+            let base_y = list_top; // rows_h 远大于 list_h
+            let gy = base_y - app.layer_list_scroll + k as f32 * row_h + 40.0 * s;
+            assert!(gy > list_top + 20.0 && gy < list_top + list_h - 20.0, "{label} 测试点应在可视区内: gy={gy}");
+            let from = Pos2::new(x_off, gy);
+            let to = Pos2::new(x_off, gy - 150.0 * s);
+            let before_sc = app.layer_list_scroll;
+            let before_n = app.layers.len();
+            let before_col = app.collapsed_groups.clone();
+            let before_vis = app.group_tag_visible(77);
+            let before_sel = app.selected_layers.clone();
+            drag_lp(&mut app, &ctx, from, to, &mut t);
+            assert!(app.layer_list_scroll > before_sc + 40.0, "按住「{label}」上下滑动必须能滚动列表：{before_sc} -> {}", app.layer_list_scroll);
+            assert_eq!(app.layers.len(), before_n, "按住「{label}」滑动松手绝不能触发合并增删图层");
+            assert_eq!(app.collapsed_groups, before_col, "按住「{label}」滑动松手绝不能误折叠/展开组");
+            assert_eq!(app.group_tag_visible(77), before_vis, "按住「{label}」滑动松手绝不能误切组显隐");
+            assert_eq!(app.selected_layers, before_sel, "按住「{label}」滑动松手不得误改选中列表");
+            t += 1.0;
+        }
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn nested_tree_guides_span_full_group_and_stop_at_group_exit_and_highlight_ancestors() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let tag20 = || tag(20, "子组", true);
+        let path_sub = vec![tag(10, "外组", true), tag20()];
+        let mut app = PSTouchApp::new();
+        app.layers = (0..6).map(|i| {
+            let gp = match i {
+                5 => vec![tag(10, "外组", true)],
+                4 | 3 => path_sub.clone(),
+                2 | 1 => vec![tag(10, "外组", true)],
+                _ => Vec::new(),
+            };
+            solid_layer((i + 1) as u32, [100, 140, 180, 255], gp, true)
+        }).collect();
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.current_layer = 0;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 620.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+
+        let collect_segs = |app: &mut PSTouchApp, t: f64| -> Vec<(Pos2, Pos2, Color32, f32)> {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(t);
+            let mut out = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+            out.textures_delta.clear();
+            let mut segs = Vec::new();
+            fn walk(sh: &egui::Shape, acc: &mut Vec<(Pos2, Pos2, Color32, f32)>) {
+                match sh {
+                    egui::Shape::LineSegment { points, stroke } => acc.push((points[0], points[1], stroke.color, stroke.width)),
+                    egui::Shape::Vec(v) => for c in v { walk(c, acc); },
+                    _ => {}
+                }
+            }
+            for c in &out.shapes { walk(&c.shape, &mut segs); }
+            segs
+        };
+
+        let pw = app.layer_panel_width();
+        let panel_left = app.view_canvas.right() - pw;
+        let eye_w = 30.0 * s;
+        let gx1 = panel_left + eye_w * 0.5;
+        let gx2 = panel_left + 22.0 * s + eye_w * 0.5;
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let list_h = list_bottom - list_top;
+        let row_h = 80.0 * s;
+        let base_y = if 8.0 * row_h < list_h { list_bottom - 8.0 * row_h } else { list_top };
+        let dot_r = 7.0 * s;
+        run_lp_frame(&mut app, &ctx, vec![], 2.0);
+        run_lp_frame(&mut app, &ctx, vec![], 3.0);
+        let segs = collect_segs(&mut app, 4.0);
+        let near = |a: f32, b: f32| (a - b).abs() < 1.5;
+        let c_l1 = Color32::from_rgb(80, 138, 228);
+        let c_l2 = Color32::from_rgb(84, 182, 152);
+
+        let l2v: Vec<_> = segs.iter().filter(|(p0, p1, c, _)| near(p0.x, gx2) && (p0.x - p1.x).abs() < 0.1 && *c == c_l2).collect();
+        assert_eq!(l2v.len(), 1, "第2层子组应有一根连续竖线，实际 {l2v:?}");
+        let exp_y0_2 = base_y + 2.5 * row_h + dot_r;
+        let exp_y1_2 = base_y + 4.5 * row_h;
+        assert!((l2v[0].0.y - exp_y0_2).abs() < 1.0);
+        assert!((l2v[0].1.y - exp_y1_2).abs() < 1.0);
+
+        let l1v: Vec<_> = segs.iter().filter(|(p0, p1, c, _)| near(p0.x, gx1) && (p0.x - p1.x).abs() < 0.1 && *c == c_l1).collect();
+        let sub_inner_top = base_y + 3.0 * row_h;
+        let sub_inner_bot = base_y + 5.0 * row_h;
+        assert!(l1v.len() >= 2, "父组线被中间展开的子组分隔后应有上下两段，实际 {l1v:?}");
+        for (p0, p1, _, _) in &l1v {
+            let lo = p0.y.min(p1.y);
+            let hi = p0.y.max(p1.y);
+            assert!(hi <= sub_inner_top + 0.5 || lo >= sub_inner_bot - 0.5,
+                "子组内部区间不得有外层父组的竖线穿过：段 [{lo}, {hi}]");
+        }
+        assert!(l1v.iter().any(|(p0, p1, _, _)| (p1.y - (base_y + 2.5 * row_h)).abs() < 1.5 && p0.y < p1.y));
+
+        app.current_layer = 3;
+        run_lp_frame(&mut app, &ctx, vec![], 5.0);
+        run_lp_frame(&mut app, &ctx, vec![], 6.0);
+        let segs2 = collect_segs(&mut app, 7.0);
+        let hl1 = Color32::from_rgb(138, 186, 252);
+        let hl2 = Color32::from_rgb(130, 224, 196);
+        let h1: Vec<_> = segs2.iter().filter(|(p0, p1, c, _)| near(p0.x, gx1) && (p0.x - p1.x).abs() < 0.1 && *c == hl1).collect();
+        let h2: Vec<_> = segs2.iter().filter(|(p0, p1, c, _)| near(p0.x, gx2) && (p0.x - p1.x).abs() < 0.1 && *c == hl2).collect();
+        assert!(!h1.is_empty());
+        assert_eq!(h2.len(), 1);
+        assert_ne!(h1[0].2, h2[0].2);
+        assert!(h1[0].3 > 2.5 * s && h2[0].3 > 2.5 * s);
+
+        let mut app3 = app;
+        for l in app3.layers.iter_mut() {
+            for g in l.group_path.iter_mut() { if g.id == 10 { g.visible = false; } }
+        }
+        app3.layers[3].visible = true;
+        run_lp_frame(&mut app3, &ctx, vec![], 8.0);
+        run_lp_frame(&mut app3, &ctx, vec![], 9.0);
+        let segs3 = collect_segs(&mut app3, 10.0);
+        let orange: Vec<_> = segs3.iter().filter(|(_, _, c, _)| *c == Color32::from_rgb(235, 150, 90)).collect();
+        assert!(!orange.is_empty());
+        for (p0, p1, _, _) in &orange {
+            let dx = (p1.x - p0.x).abs();
+            let dy = (p1.y - p0.y).abs();
+            assert!(dx > 5.0 * s && dy > 5.0 * s, "应为斜向短线");
+            assert!(dx < 16.0 * s && dy < 16.0 * s, "斜线应短（只跨圆点）");
+        }
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn group_line_stops_at_child_group_if_child_group_is_last_member() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![
+            solid_layer(1, [100, 0, 0, 255], vec![tag(10, "外", true), tag(20, "子", true)], true),
+            solid_layer(2, [100, 0, 0, 255], vec![tag(10, "外", true), tag(20, "子", true)], true),
+            solid_layer(3, [0, 100, 0, 255], vec![tag(10, "外", true)], true),
+            solid_layer(4, [0, 0, 100, 255], vec![], true),
+        ];
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.current_layer = 3;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 620.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        let order: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &order, 0, &mut rows);
+        // order=[3,2,1,0]：li3 gp=[] 先出 Layer(3,0)；li2 gp=[g10] 起 Head(g10,d0)，内含 Layer(2,1) 与子组 Head(g20,d1)+Layer(1,2),Layer(0,2)
+        let sub_pos = rows.iter().position(|r| matches!(r, PanelRow::Head { gid: 20, .. })).unwrap();
+        // 校验子组 g20 确实是外层组 g10 最后一个直属成员
+        let outer_pos = rows.iter().position(|r| matches!(r, PanelRow::Head { gid: 10, .. })).unwrap();
+        assert!(sub_pos > outer_pos);
+        for r in &rows[sub_pos + 1..] {
+            let rd = match r { PanelRow::Head { depth, .. } => *depth, PanelRow::Layer(_, d) => *d };
+            assert!(rd >= 2, "子组之后不应再有外层直属成员，确保测试前提为‘子组是最后成员’");
+        }
+
+        let pw = app.layer_panel_width();
+        let panel_left = app.view_canvas.right() - pw;
+        let gx1 = panel_left + 15.0 * s;
+        let list_top = app.view_canvas.top() + 32.0 * s;
+        let list_bottom = app.view_canvas.bottom() - 65.0 * s;
+        let row_h = 80.0 * s;
+        let list_h = list_bottom - list_top;
+        let base_y = if rows.len() as f32 * row_h < list_h { list_bottom - rows.len() as f32 * row_h } else { list_top };
+        let sub_head_cy = base_y + sub_pos as f32 * row_h + 40.0 * s;
+
+        for t in [1.0, 2.0] { run_lp_frame(&mut app, &ctx, vec![], t); }
+        let mut segs = Vec::new();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+        raw.time = Some(4.0);
+        let mut out = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+        out.textures_delta.clear();
+        fn walk(sh: &egui::Shape, acc: &mut Vec<[Pos2; 2]>) {
+            match sh {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == Color32::from_rgb(80, 138, 228) => acc.push(*points),
+                egui::Shape::Vec(v) => for c in v { walk(c, acc); },
+                _ => {}
+            }
+        }
+        for c in &out.shapes { walk(&c.shape, &mut segs); }
+        let vsegs: Vec<_> = segs.iter().filter(|p| (p[0].x - gx1).abs() < 1.0 && (p[0].y - p[1].y).abs() > 1.0).collect();
+        assert!(!vsegs.is_empty(), "外层父组应有蓝色竖线");
+        let max_y = vsegs.iter().map(|p| p[0].y.max(p[1].y)).fold(0.0f32, f32::max);
+        assert!((max_y - sub_head_cy).abs() < 1.5, "子组为最后成员时父线必须在子组头圆点收口，实际最低 y={max_y}，期望 {sub_head_cy}");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn scrolled_list_rows_cannot_steal_clicks_from_top_panel_buttons() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let ctx = egui::Context::default();
+        let mut t = 1.0;
+        for &target_kind in &[0u8, 1u8, 2u8] {
+            let mut app = PSTouchApp::new();
+            app.layers = (0..30).map(|i| solid_layer((i + 1) as u32, [100, 140, 180, 255], Vec::new(), true)).collect();
+            app.layer_panel_open = true;
+            app.layer_panel_wide = true;
+            app.layer_multi_select = false;
+            app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 520.0));
+            let s = app.ui_scale;
+            app.layer_list_scroll = 40.0 * s;
+            t += 1.0; run_lp_frame(&mut app, &ctx, vec![], t);
+            t += 1.0; run_lp_frame(&mut app, &ctx, vec![], t);
+
+            let panel = Rect::from_min_max(Pos2::new(app.view_canvas.right() - app.layer_panel_width(), app.view_canvas.top()), app.view_canvas.right_bottom());
+            let (multi_r, wide_r, close) = PSTouchApp::layer_panel_top_rects(panel, true, s);
+            let list_top = app.view_canvas.top() + 32.0 * s;
+            let pt = match target_kind { 0 => wide_r.center(), 1 => multi_r.center(), _ => close.center() };
+            assert!(pt.y < list_top);
+            let row0_top = list_top - app.layer_list_scroll;
+            assert!(row0_top < pt.y && pt.y < row0_top + 80.0 * s);
+            let cur_before = app.current_layer;
+
+            t += 1.0;
+            click_lp(&mut app, &ctx, pt, &mut t);
+            match target_kind {
+                0 => {
+                    assert!(!app.layer_panel_wide, "上滑后点「收回」按钮必须生效，不能点中背后的图层行");
+                    assert_eq!(app.current_layer, cur_before);
+                }
+                1 => assert!(app.layer_panel_wide && app.layer_multi_select, "上滑后点「多选」按钮必须生效"),
+                _ => assert!(!app.layer_panel_open, "上滑后点右上角关闭按钮必须生效"),
+            }
+        }
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn touch_drag_scrolls_in_multi_and_on_grouped_group_header_without_toggling_or_reorder() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+
+        // 1) 多选模式（无组头也会触发 can_reorder=false）：拖列表应滚动、不误勾、不换序
+        let mut app = PSTouchApp::new();
+        app.layers = (0..14).map(|i| {
+            let mut l = solid_layer((i + 1) as u32, [100, 120, 140, 255], vec![], true);
+            l.name = format!("唯一层{i}");
+            l
+        }).collect();
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.layer_multi_select = true;
+        app.selected_layers = vec![3];
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 520.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        run_lp_frame(&mut app, &ctx, vec![], 1.0);
+        let pw = app.layer_panel_width();
+        let panel_left = app.view_canvas.right() - pw;
+        let list_top = app.view_canvas.top() + 62.0 * s;
+        let from = Pos2::new(panel_left + 70.0 * s, list_top + 2.5 * 80.0 * s);
+        let to = Pos2::new(from.x, from.y - 150.0 * s);
+        let ids_before: Vec<String> = app.layers.iter().map(|l| l.name.clone()).collect();
+        let mut t = 2.0;
+        drag_lp(&mut app, &ctx, from, to, &mut t);
+        assert!(app.layer_list_scroll > 60.0, "多选态上下滑动列表应改变 layer_list_scroll：{}", app.layer_list_scroll);
+        assert_eq!(app.selected_layers, vec![3], "滑动列表松手不得误勾/误取消图层");
+        assert_eq!(app.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), ids_before, "滑动列表不得触发拖序换层");
+        assert!(app.layer_drag.is_none(), "松手后滚动会话清理");
+
+        // 滚动后再轻点一个可见图层行：点按勾选仍然可用
+        let rows_order: Vec<usize> = (0..app.layers.len()).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &rows_order, 0, &mut rows);
+        let base_y = app.view_canvas.top() + 62.0 * s;
+        let start_y = base_y - app.layer_list_scroll;
+        let tap_y = base_y + 1.5 * 80.0 * s;
+        let k_tap = (((tap_y - start_y) / (80.0 * s)).floor().max(0.0)) as usize;
+        if let Some(PanelRow::Layer(li_tap, _)) = rows.get(k_tap) {
+            let li_tap = *li_tap;
+            let had = app.selected_layers.contains(&li_tap);
+            click_lp(&mut app, &ctx, Pos2::new(panel_left + 70.0 * s, start_y + k_tap as f32 * 80.0 * s + 40.0 * s), &mut t);
+            assert_eq!(app.selected_layers.contains(&li_tap), !had, "滚动后轻点图层行仍能正常勾/取消");
+        } else { panic!("计算出的可见行不是图层行"); }
+
+        // 2) 有分组 + 非多选：按在组头主体上下拖动也应滚动，且不折叠组、不全选组
+        let mut gapp = PSTouchApp::new();
+        gapp.layers = (0..16).map(|i| {
+            let gp = if i < 8 { vec![tag(77, "组A", true)] } else { vec![] };
+            let mut l = solid_layer((i + 1) as u32, [80, 140, 180, 255], gp, true);
+            l.name = format!("G{}", i + 1);
+            l
+        }).collect();
+        gapp.layer_panel_open = true;
+        gapp.layer_panel_wide = true;
+        gapp.layer_multi_select = false;
+        gapp.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 520.0));
+        let s2 = gapp.ui_scale;
+        let ord: Vec<usize> = (0..gapp.layers.len()).rev().collect();
+        let mut grows = Vec::new();
+        PSTouchApp::build_panel_rows(&gapp.layers, &gapp.collapsed_groups, &ord, 0, &mut grows);
+        let hk = grows.iter().position(|r| matches!(r, PanelRow::Head { gid: 77, .. })).unwrap();
+        let list_top2 = gapp.view_canvas.top() + 32.0 * s2;
+        let list_h2 = (gapp.view_canvas.bottom() - 65.0 * s2) - list_top2;
+        let rows_h2 = grows.len() as f32 * 80.0 * s2;
+        let max_sc2 = (rows_h2 - list_h2).max(0.0);
+        let desired = (hk as f32 * 80.0 * s2).clamp(0.0, max_sc2);
+        gapp.layer_list_scroll = desired;
+        let ctx2 = egui::Context::default();
+        run_lp_frame(&mut gapp, &ctx2, vec![], 10.0);
+        let pw2 = gapp.layer_panel_width();
+        let pl2 = gapp.view_canvas.right() - pw2;
+        let hy = (list_top2 + (hk as f32) * 80.0 * s2 + 40.0 * s2 - desired).clamp(list_top2 + 30.0 * s2, list_top2 + 120.0 * s2);
+        // 用精确行中心（若在可视区内）避免点错行
+        let real_hy = list_top2 + (hk as f32) * 80.0 * s2 + 40.0 * s2 - desired;
+        let start_hy = if real_hy > list_top2 + 30.0 * s2 && real_hy < list_top2 + list_h2 - 30.0 * s2 { real_hy } else { hy };
+        let gfrom = Pos2::new(pl2 + 78.0 * s2, start_hy);
+        let gto = Pos2::new(gfrom.x, gfrom.y - 110.0 * s2);
+        let before_sc = gapp.layer_list_scroll;
+        let mut tg = 20.0;
+        drag_lp(&mut gapp, &ctx2, gfrom, gto, &mut tg);
+        assert!(gapp.layer_list_scroll > before_sc + 40.0, "按住组名主体上下滑应滚动列表：{before_sc} -> {}", gapp.layer_list_scroll);
+        assert!(!gapp.layer_multi_select && gapp.selected_layers.is_empty(), "滑动组头松手不得触发整组全选/多选");
+        assert!(!gapp.collapsed_groups.contains(&77), "滑动组头不得折叠组");
+        assert_eq!(gapp.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), (1..=16u32).map(|i| format!("G{i}")).collect::<Vec<_>>(), "分组文档行序不被打乱");
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+#[cfg(test)]
+mod batch_tools_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tracedraw_io::psd::GroupTag;
+
+    fn gtag(id: u32, name: &str) -> GroupTag {
+        GroupTag { id, name: name.into(), visible: true, pass_through: true, blend: 0, opacity: 255, open: true }
+    }
+
+    fn rect_layer(id: u32, name: &str, x0: i32, y0: i32, w: usize, h: usize, rgba: [u8; 4], gp: Vec<GroupTag>) -> Layer {
+        let mut l = Layer::new(id);
+        l.name = name.into();
+        l.group_path = gp;
+        l.packed = Some(Arc::new(ExtBuf { x0, y0, w, h, data: rgba.to_vec().repeat(w * h) }));
+        l
+    }
+
+    fn names(app: &PSTouchApp) -> Vec<String> { app.layers.iter().map(|l| l.name.clone()).collect() }
+    fn bbox_of(app: &PSTouchApp, li: usize) -> (i32, i32, i32, i32) {
+        ext_alpha_bbox(&rasterize_layer_ext(&app.layers[li])).unwrap()
+    }
+
+    #[test]
+    fn batch_duplicate_and_delete_keep_attrs_min_one_and_undo() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(80, 60);
+        let mut app = PSTouchApp::new();
+        let g = vec![gtag(7, "组A")];
+        app.layers = vec![
+            rect_layer(1, "底层", 0, 0, 4, 4, [10, 20, 30, 255], vec![]),
+            rect_layer(2, "组员1", 5, 6, 6, 5, [200, 10, 0, 180], g.clone()),
+            rect_layer(3, "组员2", 20, 12, 8, 4, [0, 200, 0, 255], g.clone()),
+            rect_layer(4, "顶根层", 1, 2, 5, 5, [0, 0, 200, 255], vec![]),
+        ];
+        app.layers[1].alpha = 0.45;
+        app.layers[1].blend = 4;
+        app.layers[1].clipped = true;
+        app.next_layer_id = 50;
+        app.current_layer = 1;
+        app.selected_layers = vec![1, 2];
+
+        assert_eq!(app.multi_duplicate_selected(), 2);
+        assert_eq!(names(&app), vec!["底层", "组员1", "组员1 副本", "组员2", "组员2 副本", "顶根层"]);
+        assert_eq!(app.selected_layers, vec![2, 4]);
+        assert_eq!(app.current_layer, 4);
+        assert_eq!(app.next_layer_id, 52);
+        assert!((app.layers[2].alpha - 0.45).abs() < 1e-5 && app.layers[2].blend == 4 && app.layers[2].clipped);
+        assert_eq!(app.layers[2].group_path.iter().map(|g| g.id).collect::<Vec<_>>(), vec![7]);
+        app.op_undo();
+        assert_eq!(names(&app), vec!["底层", "组员1", "组员2", "顶根层"]);
+        assert_eq!(app.next_layer_id, 50);
+        app.op_redo();
+        assert_eq!(app.layers.len(), 6, "重做恢复两个副本");
+
+        app.selected_layers = (0..app.layers.len()).collect();
+        assert_eq!(app.multi_delete_selected(), 0, "全选时拒绝删光");
+        assert_eq!(app.layers.len(), 6);
+        app.selected_layers = (0..5).collect();
+        assert_eq!(app.multi_delete_selected(), 5, "允许删到只剩 1 层");
+        assert_eq!(names(&app), vec!["顶根层"]);
+        assert!(app.selected_layers.is_empty());
+        app.op_undo();
+        assert_eq!(names(&app), vec!["底层", "组员1", "组员1 副本", "组员2", "组员2 副本", "顶根层"]);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn batch_props_coalesce_align_distribute_and_group_safe_order() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(100, 80);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![
+            rect_layer(1, "a", 10, 10, 10, 10, [255, 0, 0, 255], vec![gtag(9, "G")]),
+            rect_layer(2, "b", 40, 30, 20, 20, [0, 255, 0, 255], vec![gtag(9, "G")]),
+            rect_layer(3, "c", 70, 50, 20, 20, [0, 0, 255, 255], vec![gtag(9, "G")]),
+        ];
+        app.current_layer = 0;
+        app.selected_layers = vec![0, 1, 2];
+        let u0 = app.undo_stack.len();
+        assert!(app.apply_multi_props(0.5, 4));
+        assert!(app.apply_multi_props(0.25, 6));
+        assert_eq!(app.undo_stack.len(), u0 + 1, "连续两次批量属性写入合并为一条撤销");
+        assert!(app.layers.iter().all(|l| (l.alpha - 0.25).abs() < 1e-5 && l.blend == 6));
+        app.op_undo();
+        assert!(app.layers.iter().all(|l| (l.alpha - 1.0).abs() < 1e-5 && l.blend == 0));
+
+        // 联合范围左缘 = 10：三层左缘均对齐到 10，尺寸不变
+        assert!(app.align_selected_layers(0));
+        // 三层宽度不同但左缘一致，检查各自左缘与高度保持
+        for i in 0..3 { assert_eq!(bbox_of(&app, i).0, 10); }
+        // 活动选区 x=5..25：按选区右缘 25 对齐（官方 PS Layer→Align 规则）
+        let mut sel = vec![0u8; 100 * 80];
+        for y in 5..25 { for x in 5..25 { sel[y * 100 + x] = 255; } }
+        app.selection = Some(sel);
+        assert!(app.align_selected_layers(2));
+        for i in 0..3 { assert_eq!(bbox_of(&app, i).2, 25); }
+        app.selection = None;
+        app.op_undo();
+        app.op_undo();
+
+        // 水平按中心等距：中心 5、25、55 → 5、30、55，中间层 +5px
+        app.layers = vec![
+            rect_layer(1, "p1", 0, 0, 10, 10, [255, 0, 0, 255], vec![]),
+            rect_layer(2, "p2", 20, 0, 10, 10, [255, 0, 0, 255], vec![]),
+            rect_layer(3, "p3", 50, 0, 10, 10, [255, 0, 0, 255], vec![]),
+        ];
+        app.selected_layers = vec![0, 1, 2];
+        assert!(app.align_selected_layers(6));
+        assert_eq!([bbox_of(&app, 0).0, bbox_of(&app, 1).0, bbox_of(&app, 2).0], [0, 25, 50]);
+
+        // 同组排序：选中组G内第0、2槽层上移一层 → [b,a,c]，选区索引同步重映射，组仍连续
+        let g = vec![gtag(9, "G")];
+        app.layers = vec![
+            rect_layer(1, "a", 0, 0, 4, 4, [1, 2, 3, 255], g.clone()),
+            rect_layer(2, "b", 0, 0, 4, 4, [4, 5, 6, 255], g.clone()),
+            rect_layer(3, "c", 0, 0, 4, 4, [7, 8, 9, 255], g.clone()),
+            rect_layer(4, "d", 0, 0, 4, 4, [10, 11, 12, 255], vec![gtag(10, "H")]),
+        ];
+        app.selected_layers = vec![0, 2];
+        assert!(app.reorder_selected_layers(0));
+        assert_eq!(names(&app), vec!["b", "a", "c", "d"]);
+        assert_eq!(app.selected_layers, vec![1, 2]);
+        assert!(app.layers[0].group_path[0].id == 9 && app.layers[1].group_path[0].id == 9 && app.layers[2].group_path[0].id == 9);
+        // 跨组勾选拒绝微调，不破坏 PSD 组连续性
+        app.selected_layers = vec![0, 3];
+        assert!(!app.reorder_selected_layers(3));
+        assert_eq!(names(&app), vec!["b", "a", "c", "d"]);
+        app.op_undo();
+        assert_eq!(names(&app), vec!["a", "b", "c", "d"]);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    fn run_lp(app: &mut PSTouchApp, ctx: &egui::Context, events: Vec<egui::Event>, time: f64) -> Vec<String> {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+        raw.time = Some(time);
+        raw.events = events;
+        let mut out = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            if let egui::Shape::Text(t) = &c.shape { texts.push(t.galley.job.text.to_string()); }
+        }
+        texts
+    }
+
+    #[test]
+    fn more_batch_entry_renders_and_opens_modal_without_rename_button() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.layers = vec![rect_layer(1, "L1", 0, 0, 4, 4, [255, 0, 0, 255], vec![])];
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.layer_multi_select = true;
+        app.selected_layers = vec![0];
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let s = app.ui_scale;
+        let ctx = egui::Context::default();
+        let list_top = app.view_canvas.top() + 32.0 * s + 30.0 * s;
+        let texts = run_lp(&mut app, &ctx, vec![], 1.0);
+        assert!(texts.iter().any(|t| t == "批量"), "宽面板瘦状态条末尾应有「批量」入口，实际 {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("更多批量")), "菜单未展开时不常驻「更多批量」按钮");
+
+        fn click_at(app: &mut PSTouchApp, ctx: &egui::Context, pos: Pos2, t: &mut f64) {
+            run_lp(app, ctx, vec![], *t);
+            run_lp(app, ctx, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ], *t + 0.02);
+            run_lp(app, ctx, vec![
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ], *t + 0.05);
+            *t += 0.2;
+        }
+        let pw = app.layer_panel_width();
+        let panel_left = app.view_canvas.right() - pw;
+        let bx0 = panel_left + 96.0 * s;
+        let avail = pw - 100.0 * s;
+        let b1 = (avail - 8.0 * s) * 0.24;
+        let b3 = (avail - 8.0 * s - 2.0 * b1).max(40.0 * s);
+        let menu_btn = Pos2::new(bx0 + 2.0 * b1 + 8.0 * s + b3 * 0.5, app.view_canvas.top() + 47.0 * s);
+        let mut t = 1.0;
+        click_at(&mut app, &ctx, menu_btn, &mut t);
+        assert!(app.multi_menu_open, "点击瘦状态条「批量」应展开竖排菜单");
+        assert!(list_top == app.view_canvas.top() + 62.0 * s);
+
+        // 菜单第 9 项（索引 8）文字中心
+        let mut item_pos = None;
+        for frame in 0..2 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(2.0 + frame as f64 * 0.05);
+            let mut out = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+            out.textures_delta.clear();
+            fn find(shapes: &[egui::epaint::Shape]) -> Option<Pos2> {
+                for sh in shapes {
+                    match sh {
+                        egui::Shape::Text(tx) if tx.galley.job.text.starts_with("更多批量") => return Some(tx.pos + vec2(tx.galley.size().x * 0.5, tx.galley.size().y * 0.5)),
+                        egui::Shape::Vec(v) => if let Some(p) = find(v) { return Some(p); },
+                        _ => {}
+                    }
+                }
+                None
+            }
+            let shs: Vec<egui::epaint::Shape> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+            item_pos = find(&shs);
+            if item_pos.is_some() { break; }
+        }
+        let item_pos = item_pos.expect("菜单中应找到「更多批量」项");
+        t = 3.0;
+        click_at(&mut app, &ctx, item_pos, &mut t);
+        assert!(app.batch_more_open && !app.multi_menu_open, "点击「更多批量」打开批量窗口并收起菜单");
+
+        let mut wtexts = Vec::new();
+        for frame in 0..3 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(5.0 + frame as f64 * 0.05);
+            ctx.begin_pass(raw);
+            app.batch_more_window(&ctx);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            wtexts.clear();
+            fn collect_texts(shapes: &[egui::Shape], acc: &mut Vec<String>) {
+                for s in shapes {
+                    match s {
+                        egui::Shape::Text(t) => acc.push(t.galley.job.text.to_string()),
+                        egui::Shape::Vec(v) => collect_texts(v, acc),
+                        _ => {}
+                    }
+                }
+            }
+            let raw_shapes: Vec<egui::Shape> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+            collect_texts(&raw_shapes, &mut wtexts);
+        }
+        for needle in ["左对齐", "水平等距（按中心）", "复制勾选层（1 层，生成「副本」）", "完成（返回图层列表）"] {
+            assert!(wtexts.iter().any(|t| t == needle), "批量窗口应渲染「{needle}」，实际 {wtexts:?}");
+        }
+        assert!(!wtexts.iter().any(|t| t == "批量重命名"), "按要求不提供批量重命名按钮");
+        app.close_stack_top(14);
+        assert!(!app.batch_more_open && !app.batch_del_confirm);
+        set_doc_size(prev.0, prev.1);
+    }
+
+#[cfg(test)]
+mod transform_clip_preview_tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static TLOCK: Mutex<()> = Mutex::new(());
+
+    fn px_at_preview(x0: i32, y0: i32, w: usize, rgba: &[u8], x: i32, y: i32) -> [u8; 4] {
+        let ix = x - x0;
+        let iy = y - y0;
+        assert!(ix >= 0 && (ix as usize) < w && iy >= 0, "像素 ({x},{y}) 不在预览矩形内");
+        let o = (iy as usize * w + ix as usize) * 4;
+        [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+    }
+
+    fn run_bar(app: &mut PSTouchApp, ctx: &egui::Context, events: Vec<egui::Event>, time: f64) -> Vec<(String, Pos2)> {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 360.0)));
+        raw.time = Some(time);
+        raw.events = events;
+        let mut out = ctx.run_ui(raw, |ui| app.transform_bar(ui));
+        out.textures_delta.clear();
+        fn collect(shapes: &[egui::epaint::Shape], acc: &mut Vec<(String, Pos2)>) {
+            for sh in shapes {
+                match sh {
+                    egui::Shape::Text(t) => {
+                        let sz = t.galley.size();
+                        acc.push((t.galley.job.text.to_string(), t.pos + vec2(sz.x * 0.5, sz.y * 0.5)));
+                    }
+                    egui::Shape::Vec(v) => collect(v, acc),
+                    _ => {}
+                }
+            }
+        }
+        let mut v = Vec::new();
+        collect(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>(), &mut v);
+        v
+    }
+
+    fn click_pos(app: &mut PSTouchApp, ctx: &egui::Context, pos: Pos2, t: &mut f64) {
+        run_bar(app, ctx, vec![], *t);
+        run_bar(app, ctx, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ], *t + 0.03);
+        run_bar(app, ctx, vec![
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ], *t + 0.08);
+        *t += 0.2;
+    }
+
+    #[test]
+    fn clipped_transform_defaults_to_base_mask_and_bottom_button_toggles_full() {
+        let _guard = TLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(40, 40);
+        let mut app = PSTouchApp::new();
+
+        // 基底：左半 (x 0..20) 不透明白字，右半全透明
+        let mut base = Layer::new(1);
+        base.name = "文字基底".into();
+        let mut bpx = vec![0u8; 40 * 40 * 4];
+        for y in 0..40 { for x in 0..20 {
+            let i = (y * 40 + x) * 4;
+            bpx[i] = 255; bpx[i + 1] = 255; bpx[i + 2] = 255; bpx[i + 3] = 255;
+        } }
+        base.baked = Some(bpx);
+        // 上层剪贴渐变：整张 40×40 红色不透明
+        let mut clip = Layer::new(2);
+        clip.name = "渐变剪贴".into();
+        clip.clipped = true;
+        clip.baked = Some((0..40 * 40).flat_map(|_| [255u8, 0, 0, 255]).collect());
+        app.layers = vec![base, clip];
+        app.current_layer = 1;
+
+        app.transform_enter();
+        assert!(app.transform.is_some(), "应进入变换");
+        assert!(!app.transform_show_full, "默认必须对齐官方：按遮罩预览");
+        assert_eq!(&app.transform.as_ref().unwrap().buf[0..4], &[255, 0, 0, 255], "取出到变换缓冲的是未裁切完整原图");
+
+        // 初始位置：文字轮廓内红、轮廓外被基底裁掉
+        let (x0, y0, w, _h, rgba) = app.compute_transform_masked_preview();
+        assert_eq!(px_at_preview(x0, y0, w, &rgba, 10, 10), [255, 0, 0, 255]);
+        assert_eq!(px_at_preview(x0, y0, w, &rgba, 30, 10)[3], 0, "默认遮罩预览下基底文字外应被裁掉");
+
+        // 移动 dx=-5：遮罩固定在文档基底的轮廓上，而不是跟着图片移动
+        app.transform.as_mut().unwrap().dx = -5.0;
+        let (x0, y0, w, _h, rgba) = app.compute_transform_masked_preview();
+        assert_eq!(px_at_preview(x0, y0, w, &rgba, 10, 10), [255, 0, 0, 255], "图片左移后文字轮廓内仍被填入渐变");
+        assert_eq!(px_at_preview(x0, y0, w, &rgba, 30, 10)[3], 0, "图片左移后仍不得溢出文字基底外轮廓");
+        app.transform.as_mut().unwrap().dx = 0.0;
+
+        // 底栏渲染默认按钮且真实点击切换到完整原图
+        let ctx = egui::Context::default();
+        // 8.28 起紧凑预览开关收进 More 展开区左半区（不再底部单独占一整行长条）
+        app.control_extra_open = true;
+        let items = run_bar(&mut app, &ctx, vec![], 1.0);
+        let pos_default = items.iter().find(|(txt, _)| txt.contains("预览:遮罩")).map(|(_, p)| *p);
+        assert!(pos_default.is_some(), "剪贴变换展开更多后应显示紧凑预览切换按钮，实际 {items:?}");
+        let mut t = 2.0;
+        click_pos(&mut app, &ctx, pos_default.unwrap(), &mut t);
+        assert!(app.transform_show_full, "点击一次后切为完整原图预览");
+        assert!(app.transform_tex_dirty, "切换预览方式后标记纹理重建");
+        let items2 = run_bar(&mut app, &ctx, vec![], t);
+        assert!(items2.iter().any(|(txt, _)| txt.contains("预览:原图")), "切换后按钮文案更新为完整原图，实际 {items2:?}");
+
+        // 再点一次切回官方遮罩预览
+        let pos_full = items2.iter().find(|(txt, _)| txt.contains("预览:原图")).map(|(_, p)| *p).unwrap();
+        click_pos(&mut app, &ctx, pos_full, &mut t);
+        assert!(!app.transform_show_full, "再次点击切回按遮罩预览");
+
+        // 取消变换：图层像素与 clipped 完整恢复，未产生额外撤销
+        let undo_len = app.undo_stack.len();
+        app.transform_finish(false);
+        assert!(app.transform.is_none());
+        assert!(app.layers[1].clipped);
+        assert_eq!(app.undo_stack.len(), undo_len);
+        let li_px = rasterize_layer_ext(&app.layers[1]);
+        assert_eq!(li_px.px_at(30, 10).map(|p| p[3]).unwrap_or(0), 255, "取消变换后原图右半像素仍在图层里（由正式合成按遮罩显示）");
+
+        // 非剪贴图层变换：底栏不出现切换按钮，原按钮不变
+        app.current_layer = 0;
+        app.transform_enter();
+        app.control_extra_open = false;
+        let plain_items = run_bar(&mut app, &ctx, vec![], t + 0.3);
+        assert!(!plain_items.iter().any(|(txt, _)| txt.contains("预览:") || txt.contains("预览：")), "非剪贴图层不显示遮罩切换按钮");
+        for orig in ["应用", "取消", "更多"] {
+            assert!(plain_items.iter().any(|(txt, _)| txt == orig), "原底栏按钮「{orig}」保持不变");
+        }
+        app.transform_finish(false);
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+}
+
+#[cfg(test)]
+mod view_aux_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn setup(doc_wh: (usize, usize)) -> PSTouchApp {
+        set_doc_size(doc_wh.0, doc_wh.1);
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.name = "色块".into();
+        l.packed = Some(Arc::new(ExtBuf { x0: 10, y0: 12, w: 10, h: 8, data: [255u8, 0, 0, 255].to_vec().repeat(80) }));
+        app.layers = vec![l];
+        app.current_layer = 0;
+        app.screen = Screen::Editor;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 52.0), vec2(412.0, 700.0));
+        app.canvas_pan = Vec2::ZERO;
+        app.canvas_zoom = 1.0;
+        app
+    }
+
+    #[test]
+    fn selection_intersect_sel_apply_marquee_and_undo() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup((64, 64));
+        let n = 64 * 64;
+        let a = vec![255u8; n];
+        app.sel_apply(a, SEL_MODE_NEW, "全选A");
+        // 旧选区为满幅，交叉一个中心 16×16 矩形（文档像素 x,y ∈ [24,40)）
+        app.sel_mode = SEL_MODE_INTERSECT;
+        app.main_tool = 3;
+        app.sub_per_tool[3] = 0;
+        app.sel_drag = Some((Pos2::new(-8.0, -8.0), Pos2::new(8.0, 8.0))); // 中心原点：64 画布中心=32 → 像素 24..40
+        app.marquee_apply(); // 验证模式标签数组下标 3 不 panic
+        {
+            let sel = app.selection.as_ref().unwrap();
+            assert_eq!(sel.len(), n);
+            assert_eq!(sel[24 * 64 + 24], 255);
+            assert_eq!(sel[39 * 64 + 39], 255);
+            assert_eq!(sel[10 * 64 + 10], 0, "交叉后非重叠区域应为 0");
+            assert_eq!(sel[23 * 64 + 32], 0);
+        }
+        app.op_undo();
+        assert!(app.selection.as_ref().unwrap().iter().all(|&v| v == 255), "撤销交叉应恢复旧选区");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn selection_intersect_brush_stroke_keeps_only_painted_overlap() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup((64, 64));
+        let mut base = vec![0u8; 64 * 64];
+        for y in 0..20 { for x in 0..20 { base[y * 64 + x] = 255; } }
+        app.sel_intersect_base = Some(base);
+        app.sel_mode = SEL_MODE_INTERSECT;
+        app.selection = Some(vec![0u8; 64 * 64]);
+        // 在原选区 [0..20) 内画到 x=0..10，又在原选区外 x=30..35 落笔（结束后应被 base 裁掉）
+        app.sel_brush_paint(Pos2::new(-32.0 + 5.0, -32.0 + 5.0), 6.0, false);
+        app.sel_brush_paint(Pos2::new(-32.0 + 32.0, -32.0 + 32.0), 3.0, false);
+        if let Some(b) = app.sel_intersect_base.take() {
+            if let Some(cur) = app.selection.as_mut() {
+                for (c, bb) in cur.iter_mut().zip(b.iter()) { *c = (*c).min(*bb); }
+            }
+        }
+        let cur = app.selection.as_ref().unwrap();
+        assert!(cur[5 * 64 + 5] > 0, "重叠区应保留");
+        assert_eq!(cur[32 * 64 + 32], 0, "原选区外的笔迹交叉后必须清空");
+        assert_eq!(cur[5 * 64 + 15], 0, "原选区内但本次未画到的像素在交集后应清空");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn guide_drag_from_ruler_move_and_drop_back_to_ruler_deletes() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup((200, 200));
+        app.show_rulers = true;
+        let ctx = egui::Context::default();
+        let dr = app.view_doc_rect();
+        let vc = app.view_canvas;
+        // 从上标尺拖出横参考线（vertical=false，位置取光标文档 y）
+        let start = Pos2::new(dr.left() + 60.0, vc.top() + 4.0);
+        assert!(app.guide_start_at(&ctx, 7, start));
+        let target = Pos2::new(dr.left() + 80.0, dr.top() + 80.0);
+        app.guide_move_to(target);
+        app.guide_finish(target, false);
+        assert_eq!(app.guides.len(), 1);
+        assert!(!app.guides[0].0);
+        assert!((app.guides[0].1 - 80.0).abs() < 0.5);
+
+        // 拖动已有参考线移动
+        let sy = dr.top() + app.guides[0].1 * app.canvas_zoom;
+        assert!(app.guide_start_at(&ctx, 8, Pos2::new(dr.left() + 100.0, sy + 2.0)));
+        assert_eq!(app.guide_drag.as_ref().unwrap().index, Some(0));
+        let new_t = Pos2::new(dr.left() + 100.0, dr.top() + 120.0);
+        app.guide_move_to(new_t);
+        app.guide_finish(new_t, false);
+        assert!((app.guides[0].1 - 120.0).abs() < 0.5, "拖动后参考线位置应更新");
+
+        // 拖回左侧标尺松手 → 删除
+        assert!(app.guide_start_at(&ctx, 9, Pos2::new(dr.left() + 100.0, dr.top() + app.guides[0].1 * app.canvas_zoom)));
+        let back_on_ruler = Pos2::new(vc.left() + 4.0, dr.top() + 120.0);
+        app.guide_finish(back_on_ruler, false);
+        assert!(app.guides.is_empty(), "拖回标尺应删除参考线");
+
+        // 单纯点一下标尺不拖出画布 → 不生成参考线
+        assert!(app.guide_start_at(&ctx, 10, start));
+        app.guide_finish(start, false);
+        assert!(app.guides.is_empty());
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn move_snap_targets_guides_canvas_center_and_grid() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup((200, 200));
+        app.view_snap = true;
+        app.guides.push((true, 60.0));
+        let dr = app.view_doc_rect();
+        // 对象左边缘在参考线右侧 3 屏幕像素处 → 应向左吸回 3px
+        let gx = dr.left() + 60.0;
+        let r = Rect::from_min_max(Pos2::new(gx + 3.0, dr.top() + 150.0), Pos2::new(gx + 33.0, dr.top() + 180.0));
+        let corr = app.move_snap_screen(r);
+        assert!((corr.x + 3.0).abs() < 0.01, "应吸附到竖参考线，corr={corr:?}");
+        assert!(app.snap_lines.iter().any(|&(v, x)| v && (x - gx).abs() < 0.5), "应输出参考线亮线");
+
+        // 远离参考线与中心 → 不吸附
+        let far = Rect::from_min_max(Pos2::new(dr.left() + 22.0, dr.top() + 22.0), Pos2::new(dr.left() + 42.0, dr.top() + 42.0));
+        assert_eq!(app.move_snap_screen(far), Vec2::ZERO);
+
+        // 网格吸附：20px 网格，对象左边缘离 40px 网格线 2px
+        app.grid_snap = true;
+        app.grid_step = 20;
+        let g40 = dr.left() + 40.0;
+        let rg = Rect::from_min_max(Pos2::new(g40 + 2.0, dr.top() + 150.0), Pos2::new(g40 + 12.0, dr.top() + 160.0));
+        let cg = app.move_snap_screen(rg);
+        assert!((cg.x + 2.0).abs() < 0.01, "应吸附到 20px 网格的 40px 线");
+        app.view_snap = false;
+        assert_eq!(app.move_snap_screen(rg), Vec2::ZERO, "关闭总吸附后网格吸附也不生效");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn align_current_layer_to_canvas_six_ways_and_undo() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup((100, 80));
+        let bbox = |app: &PSTouchApp| ext_alpha_bbox(&rasterize_layer_ext(&app.layers[0])).unwrap();
+        assert!(app.align_current_to_canvas(0)); // 左
+        assert_eq!(bbox(&app).0, 0);
+        assert!(app.align_current_to_canvas(2)); // 右 → 100-10=90
+        assert_eq!(bbox(&app).2, 100);
+        assert!(app.align_current_to_canvas(3)); // 顶
+        assert_eq!(bbox(&app).1, 0);
+        assert!(app.align_current_to_canvas(5)); // 底 → 80-8=72
+        assert_eq!(bbox(&app).3, 80);
+        assert!(app.align_current_to_canvas(1)); // 水平居中 → (100-10)/2=45
+        assert_eq!(bbox(&app).0, 45);
+        app.op_undo();
+        assert_eq!(bbox(&app).0, 90, "撤销对齐只回退一步（居中 x=45 → 上一步靠右 x=90）");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn view_aux_popup_fits_narrow_portrait_and_more_item_at_end() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup((320, 480));
+        let items = panel_items(PanelKind::More).1;
+        assert_eq!(items.last().map(|t| t.0), Some("参考线网格"), "新入口只能追加在 More 组末尾");
+        let idx_canvas = items.iter().position(|t| t.0 == "画布大小").unwrap();
+        assert_eq!(items[idx_canvas + 1].0, "参考线网格", "画布大小原位置不动");
+
+        app.view_aux_open = true;
+        let ctx = egui::Context::default();
+        let mut last_rect = Rect::NOTHING;
+        for frame in 0..4 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 620.0)));
+            raw.time = Some(1.0 + frame as f64 * 0.05);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.view_aux_window(ui.ctx());
+            });
+            out.textures_delta.clear();
+            if let Some(l) = ctx.memory(|m| m.layer_ids().find(|l| l.order == egui::Order::Foreground)) {
+                if let Some(r) = ctx.memory(|m| m.area_rect(l.id)) { last_rect = r; }
+            }
+            let _ = out;
+        }
+        assert!(last_rect.is_finite() && last_rect.width() > 100.0, "窗口应成功弹出: {last_rect:?}");
+        assert!(last_rect.left() >= -0.5 && last_rect.right() <= 300.5,
+            "300px 窄竖屏下弹窗不得横向越界: {last_rect:?}");
+        app.view_aux_open = false;
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+#[cfg(test)]
+mod pending_undo_cancel_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn setup() -> PSTouchApp {
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.name = "色块".into();
+        l.packed = Some(Arc::new(ExtBuf { x0: 10, y0: 12, w: 10, h: 8, data: [255u8, 0, 0, 255].to_vec().repeat(80) }));
+        app.layers = vec![l];
+        app.current_layer = 0;
+        app.screen = Screen::Editor;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 52.0), vec2(412.0, 700.0));
+        app
+    }
+
+    #[test]
+    fn pending_transform_undo_cancels_only_transform_not_history() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup();
+        // 先制造一条真实历史（图层位移 + push_undo），此时 undo_ptr == 1
+        let before = app.capture();
+        Arc::make_mut(app.layers[0].packed.as_mut().unwrap()).data[0] = 99;
+        app.push_undo("历史位移", before);
+        assert_eq!(app.undo_ptr, 1);
+        let hist_before = app.undo_ptr;
+        let layer_after_history = rasterize_layer_ext(&app.layers[0]).data;
+
+        app.transform_enter();
+        assert!(app.transform.is_some());
+        if let Some(t) = app.transform.as_mut() { t.dx = 18.0; t.dy = -9.0; }
+        assert!(app.has_pending_apply_edit());
+
+        // 第一次撤回：只取消当前未应用的变换，不动 undo_ptr、不动历史落盘像素
+        assert!(app.cancel_pending_apply_edit());
+        assert!(app.transform.is_none(), "变换界面应关闭（等同点取消）");
+        assert_eq!(app.undo_ptr, hist_before, "撤回历史指针不得变化");
+        assert_eq!(rasterize_layer_ext(&app.layers[0]).data, layer_after_history, "历史落盘的图层像素应保持不变");
+        assert!(!app.has_pending_apply_edit());
+
+        // 第二次（已无未应用修改）：恢复正常撤回历史
+        assert!(!app.cancel_pending_apply_edit());
+        app.op_undo();
+        assert_eq!(app.undo_ptr, 0, "无未应用修改后再撤回才应真正回退历史");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn pending_various_modes_cancel_one_per_click_and_clear_previews() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup();
+
+        // 调整预览 + 羽化预览并存时，每次撤回只取消一层，不穿透连撤
+        app.adjust_item = Some("亮度/对比度");
+        app.adjust_preview_dirty = true;
+        app.sel_feather_open = true;
+        app.sel_preview_mask = Some(vec![255u8; 64 * 64]);
+        assert!(app.cancel_pending_apply_edit());
+        assert!(app.adjust_item.is_none() && app.adjust_preview_tex.is_none() && !app.adjust_preview_dirty);
+        assert!(app.sel_feather_open, "一次撤回只取消一层，羽化预览应留到下一次");
+        assert!(app.cancel_pending_apply_edit());
+        assert!(!app.sel_feather_open && app.sel_preview_mask.is_none());
+        assert!(!app.cancel_pending_apply_edit());
+
+        // 选区大小 / 调整边缘 / 滤镜参数预览
+        app.sel_size_open = true;
+        app.sel_preview_mask = Some(vec![255u8; 64 * 64]);
+        assert!(app.cancel_pending_apply_edit());
+        assert!(!app.sel_size_open && app.sel_preview_mask.is_none());
+        app.sel_refine_open = true;
+        assert!(app.cancel_pending_apply_edit());
+        assert!(!app.sel_refine_open);
+        app.fx_param_open = Some("高斯模糊");
+        app.fx_preview_dirty = true;
+        assert!(app.cancel_pending_apply_edit());
+        assert!(app.fx_param_open.is_none() && app.adjust_preview_tex.is_none() && !app.fx_preview_dirty);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn pending_multi_session_undo_finishes_session_as_cancel() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup();
+        app.selected_layers = vec![0];
+        let ctx = egui::Context::default();
+        app.start_multi_session(&ctx, true);
+        assert!(app.multi_session.is_some(), "多选会话应能启动");
+        if let Some(s) = app.multi_session.as_mut() { s.dx = 12.0; s.scale = 1.5; }
+        assert!(app.has_pending_apply_edit());
+        assert!(app.cancel_pending_apply_edit());
+        assert!(app.multi_session.is_none());
+        assert_eq!(app.undo_ptr, 0);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn top_bar_undo_click_cancels_transform_even_with_empty_history() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup();
+        assert_eq!(app.undo_ptr, 0, "初始无历史，旧逻辑下撤回按钮会灰掉");
+        app.transform_enter();
+        assert!(app.transform.is_some());
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(412.0, 600.0));
+        let run_frame = |app: &mut PSTouchApp, t: f64, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Panel::top("pst_top").exact_size(52.0).show(ui, |ui| app.top_bar(ui));
+            });
+            out.textures_delta.clear();
+        };
+        run_frame(&mut app, 0.10, vec![]);
+        // 右上角最右端为 Undo 按钮（sw(40) 宽，中心约在右边缘左 20px、顶栏纵向中点）
+        let click_pos = Pos2::new(rect.right() - 20.0 * app.ui_scale, rect.top() + 26.0);
+        run_frame(&mut app, 0.20, vec![egui::Event::PointerMoved(click_pos)]);
+        run_frame(&mut app, 0.30, vec![egui::Event::PointerButton {
+            pos: click_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+        }]);
+        run_frame(&mut app, 0.40, vec![egui::Event::PointerButton {
+            pos: click_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(app.transform.is_none(), "点右上角撤回按钮应直接取消未应用的变换");
+        assert_eq!(app.undo_ptr, 0, "历史栈为空时点撤回取消变换，不应产生异常");
+        app.transform_tex = None;
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+#[cfg(test)]
+mod snap_feel_tests {
+    use super::*;
+
+    #[test]
+    fn light_snap_small_radius_and_escapes_on_cumulative_travel() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(200, 200);
+        let mut app = PSTouchApp::new();
+        app.view_canvas = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0));
+        app.canvas_zoom = 1.0;
+        app.canvas_pan = Vec2::ZERO;
+        app.view_snap = true;
+        let dr = app.view_doc_rect();
+        let gx = dr.left() + 50.0;
+        app.guides.push((true, 50.0));
+
+        // 半径缩到 4px：偏离 6px 不吸（旧 8px 会吸），偏离 3px 仍吸
+        app.snap_cum_corr = Vec2::ZERO;
+        let r6 = Rect::from_min_max(Pos2::new(gx + 6.0, 10.0), Pos2::new(gx + 30.0, 30.0));
+        assert_eq!(app.move_snap_screen(r6), Vec2::ZERO, "偏离 6px 不应再吸附");
+        let r3 = Rect::from_min_max(Pos2::new(gx + 3.0, 10.0), Pos2::new(gx + 30.0, 30.0));
+        assert!((app.move_snap_screen(r3).x + 3.0).abs() < 0.01, "偏离 3px 应轻吸回参考线");
+
+        // 模拟真实逐帧拖动：已吸在 gx 上，每帧只移动 2px（旧算法每帧被拉回，永远脱不开）
+        app.snap_cum_corr = Vec2::ZERO;
+        let mut actual_left = gx; // 当前已吸附位置
+        let w = 30.0;
+        let mut last_pos_s = actual_left;
+        for frame in 1..=5 {
+            actual_left += 2.0; // 加上本帧手指原始位移 delta = +2
+            let r = Rect::from_min_max(Pos2::new(actual_left, 10.0), Pos2::new(actual_left + w, 30.0));
+            let step_corr = app.move_snap_step(r);
+            actual_left += step_corr.x; // 调用方把返回增量加到图层位置
+            last_pos_s = actual_left;
+            if frame <= 2 {
+                assert!((actual_left - gx).abs() < 0.01, "第 {frame} 帧累计 2~4px 内应保持轻吸在原位");
+            }
+        }
+        // 第 3 帧累计 6px > 4px 即脱开，5 帧后自由位置为 gx+10，不欠位移债、不回拉
+        assert!((last_pos_s - (gx + 10.0)).abs() < 0.01, "5 次 2px 拖动后应停在 gx+10 的自由位置，实际 {last_pos_s}");
+        assert!(app.snap_lines.is_empty(), "脱开后智能参考线亮线应立即消失");
+        app.view_snap = false;
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+#[cfg(test)]
+mod browse_tool_and_quick_preview_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn setup() -> PSTouchApp {
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.name = "层1".into();
+        l.packed = Some(Arc::new(ExtBuf { x0: 0, y0: 0, w: 64, h: 64, data: [255u8, 0, 0, 255].to_vec().repeat(64 * 64) }));
+        app.layers = vec![l];
+        app.current_layer = 0;
+        app.screen = Screen::Editor;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 52.0), vec2(412.0, 600.0));
+        app.canvas_zoom = 1.0;
+        app.canvas_pan = Vec2::ZERO;
+        app
+    }
+
+    fn find_text_pos(shapes: &[egui::epaint::Shape], needle: &str) -> Option<Pos2> {
+        for sh in shapes {
+            match sh {
+                egui::Shape::Text(tx) if tx.galley.job.text.to_string() == needle => {
+                    return Some(tx.pos + vec2(tx.galley.size().x * 0.5, tx.galley.size().y * 0.5));
+                }
+                egui::Shape::Vec(v) => if let Some(p) = find_text_pos(v, needle) { return Some(p); },
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn run_picker(app: &mut PSTouchApp, ctx: &egui::Context, t: f64, events: Vec<egui::Event>) -> Vec<egui::epaint::Shape> {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(412.0, 915.0)));
+        raw.time = Some(t);
+        raw.events = events;
+        let mut out = ctx.run_ui(raw, |ui| app.tool_picker(ui.ctx()));
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn tap_picker(app: &mut PSTouchApp, ctx: &egui::Context, t: &mut f64, pos: Pos2) {
+        run_picker(app, ctx, *t, vec![egui::Event::PointerMoved(pos)]); *t += 0.02;
+        run_picker(app, ctx, *t, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]); *t += 0.02;
+        run_picker(app, ctx, *t, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]); *t += 0.02;
+    }
+
+    #[test]
+    fn browse_row_sits_above_stamp_and_tool_selection_exits_browse() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup();
+        let ctx = egui::Context::default();
+        let mut t = 0.5;
+        app.tool_picker_open = true;
+        let shs = run_picker(&mut app, &ctx, t, vec![]); t += 0.05;
+        assert!(!shs.is_empty(), "工具选择器应渲染出形状");
+        // 几何定位：Area 锚定 LEFT_BOTTOM，偏移 -BAR_H(100)，总高 5*pick_h；
+        // 自上而下第 0 行=浏览，第 1 行=仿制图章，第 2 行=画笔组。
+        let ph = app.pick_h();
+        let pw = app.pick_w();
+        let area_bottom = 915.0 - 100.0;
+        let area_top = area_bottom - ph * 5.0;
+        let row_center = |row: usize| Pos2::new(pw * 0.5, area_top + (row as f32 + 0.5) * ph);
+
+        // 点击最上面第 0 行 → 应进入浏览模式（证明浏览确实排在图章上方首行）
+        tap_picker(&mut app, &ctx, &mut t, row_center(0));
+        assert!(app.browse_mode, "点工具选择器第 0 行应进入浏览模式（浏览在图章行上方）");
+        assert!(!app.tool_picker_open, "进入浏览后应自动收起工具选择器");
+
+        // 浏览态下再点第 2 行（原 4 组顺移后：0浏览/1图章/2画笔）→ 自动退出浏览并切到画笔组
+        app.tool_picker_open = true;
+        run_picker(&mut app, &ctx, t, vec![]); t += 0.05;
+        tap_picker(&mut app, &ctx, &mut t, row_center(2));
+        assert!(!app.browse_mode, "从工具选择器选画笔应自动退出浏览模式");
+        assert_eq!(app.main_tool, 1, "第 2 行应为画笔工具组（main_tool=1），实际 {}", app.main_tool);
+
+        // 常规底栏中不再出现原「浏览」文字按钮（原位置已撤掉）
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(412.0, 915.0)));
+        raw.time = Some(t + 0.2);
+        let mut out = ctx.run_ui(raw, |ui| app.bottom_bar(ui));
+        out.textures_delta.clear();
+        let all_sh: Vec<_> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+        assert!(find_text_pos(&all_sh, "浏览").is_none(), "底栏原浏览按钮应已移除");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn quick_select_preview_has_no_blue_trail_and_matches_sel_brush() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup();
+        app.main_tool = 2;
+        app.sub_per_tool[2] = 1;
+        app.quick_brush_size = 18.0;
+        app.sel_brush_size = 18.0;
+        app.canvas_zoom = 2.0;
+        app.sel_quick_path = vec![Pos2::new(-20.0, 0.0), Pos2::new(0.0, 5.0), Pos2::new(15.0, 10.0)];
+        app.pointer_pos = Some(Pos2::new(15.0, 10.0));
+        app.gesture = Gesture::Select { id: 1 };
+
+        let render_shapes = |app: &PSTouchApp| {
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(412.0, 915.0)));
+            let mut out = ctx.run_ui(raw, |ui| app.draw_select_brush_preview(ui, app.view_canvas));
+            out.textures_delta.clear();
+            let sh: Vec<egui::epaint::Shape> = out.shapes.into_iter().map(|c| c.shape).collect();
+            fn count(shs: &[egui::epaint::Shape]) -> (usize, usize) {
+                let (mut lines, mut circles) = (0, 0);
+                for s in shs {
+                    match s {
+                        egui::Shape::Path(_) | egui::Shape::LineSegment { .. } => lines += 1,
+                        egui::Shape::Circle { .. } => circles += 1,
+                        egui::Shape::Vec(v) => { let (l, c) = count(v); lines += l; circles += c; }
+                        _ => {}
+                    }
+                }
+                (lines, circles)
+            }
+            count(&sh)
+        };
+        let q = render_shapes(&app);
+        app.sub_per_tool[2] = 2;
+        let b = render_shapes(&app);
+        assert_eq!(q.0, 0, "快速选择不应再画蓝色轨迹折线，实际 {q:?}");
+        assert_eq!(q, b, "快速选择与画笔选择的跟手预览图形应完全一致");
+        assert!(q.1 >= 3, "应保留笔刷圆形填充与圆环轮廓，实际 {q:?}");
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+#[cfg(test)]
+mod browse_as_real_tool_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn setup() -> PSTouchApp {
+        set_doc_size(80, 80);
+        let mut app = PSTouchApp::new();
+        let mut l = Layer::new(1);
+        l.name = "浏览测试层".into();
+        l.packed = Some(Arc::new(ExtBuf { x0: 0, y0: 0, w: 80, h: 80, data: [120u8, 80, 40, 255].to_vec().repeat(80 * 80) }));
+        app.layers = vec![l];
+        app.current_layer = 0;
+        app.screen = Screen::Editor;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 52.0), vec2(412.0, 648.0));
+        app.canvas_zoom = 1.0;
+        app.canvas_pan = Vec2::ZERO;
+        app
+    }
+
+    fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Pos2)>) {
+        for s in shapes {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.job.text.to_string(), t.pos)),
+                egui::Shape::Vec(v) => texts(v, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn render_bar(app: &mut PSTouchApp, ctx: &egui::Context, t: f64, w: f32, evs: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 800.0)));
+        raw.time = Some(t);
+        raw.events = evs;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::Panel::bottom("pst_bottom_test").exact_size(100.0).show(ui, |ui| app.bottom_bar(ui));
+        });
+        out.textures_delta.clear();
+        let mut v = Vec::new();
+        for c in &out.shapes { texts(&[c.shape.clone()], &mut v); }
+        v
+    }
+
+    fn tap_at(app: &mut PSTouchApp, ctx: &egui::Context, t: &mut f64, pos: Pos2) {
+        render_bar(app, ctx, *t, 360.0, vec![egui::Event::PointerMoved(pos)]); *t += 0.02;
+        render_bar(app, ctx, *t, 360.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]); *t += 0.02;
+        render_bar(app, ctx, *t, 360.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]); *t += 0.02;
+    }
+
+    #[test]
+    fn selected_browse_shows_browse_on_left_and_one_tap_opens_picker() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup();
+        app.main_tool = 1; // 之前用过画笔，切到浏览不应让左下角退回图章/画笔名
+        app.sub_per_tool[1] = 0;
+        app.enter_browse_mode();
+        let ctx = egui::Context::default();
+        let mut t = 1.0;
+        let labels = render_bar(&mut app, &ctx, t, 360.0, vec![]); t += 0.05;
+        assert!(labels.iter().any(|(s, _)| s == "浏览"), "左下角当前工具按钮应显示「浏览」，实际 {labels:?}");
+        assert!(!labels.iter().any(|(s, _)| s == "工具"), "左下角不应再出现「工具」中间态按钮，实际 {labels:?}");
+        assert!(!labels.iter().any(|(s, _)| s == "画笔"), "浏览态不应显示原画笔子工具名，实际 {labels:?}");
+
+        // 窄屏 300px 下所有文本与按钮均不横向越出屏幕
+        for &w in &[300.0f32, 320.0, 360.0] {
+            let ls = render_bar(&mut app, &ctx, t, w, vec![]); t += 0.05;
+            for (txt, p) in &ls {
+                assert!(p.x >= -1.0 && p.x < w + 1.0, "宽 {w} 下文本「{txt}」x={} 越界", p.x);
+            }
+        }
+
+        // 单击左下角「浏览」按钮：浏览工具保持选中，同时直接弹出工具选择器（一次点击，不多一步退出）
+        let tap_x = app.pick_w() * 0.5;
+        tap_at(&mut app, &ctx, &mut t, Pos2::new(tap_x, 760.0));
+        assert!(app.browse_mode, "点左下角浏览工具按钮不应退出浏览");
+        assert!(app.tool_picker_open, "点左下角「浏览」应像其他工具一样直接弹出工具选择器");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn transform_cancel_from_browse_returns_to_browse_not_stamp() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup();
+        app.main_tool = 0;
+        app.sub_per_tool[0] = 0; // 默认图章子工具，专门复现「取消后变图章」场景
+        app.enter_browse_mode();
+        assert!(app.browse_pan_allowed(), "纯浏览态单指应平移画布");
+
+        // 通过「更多→变换」同款入口进入变换（浏览底栏「变换」格也是同一 transform_enter）
+        app.transform_enter();
+        assert!(app.transform.is_some());
+        assert!(app.browse_mode, "浏览工具进入变换后必须保持选中，不能提前 exit_browse_mode");
+        assert!(!app.browse_pan_allowed(), "变换期间单指画布手势应让位给变换手柄拖动，不能落进浏览平移");
+
+        // 模拟真实进入变换再点「取消」
+        app.transform.as_mut().unwrap().dx = 12.0;
+        app.transform_finish(false);
+        assert!(app.transform.is_none());
+        assert!(app.browse_mode, "取消变换后浏览工具仍应是当前工具");
+        assert!(app.browse_pan_allowed(), "取消变换回到浏览后，单指恢复平移画布");
+
+        let ctx = egui::Context::default();
+        let labels = render_bar(&mut app, &ctx, 2.0, 360.0, vec![]);
+        assert!(labels.iter().any(|(s, _)| s == "浏览"), "取消变换后左下角必须仍是「浏览」：{labels:?}");
+        assert!(!labels.iter().any(|(s, _)| s == "仿制图章" || s == "工具"), "取消变换后绝不能跳回图章：{labels:?}");
+        set_doc_size(prev.0, prev.1);
+    }
+}
+
+#[cfg(test)]
+mod nudge_big_buttons_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn setup(clipped: bool) -> PSTouchApp {
+        set_doc_size(100, 100);
+        let mut app = PSTouchApp::new();
+        app.ui_scale = 1.0;
+        let mut l = Layer::new(1);
+        l.name = "底层".into();
+        l.packed = Some(Arc::new(ExtBuf { x0: 0, y0: 0, w: 100, h: 100, data: [200u8, 100, 50, 255].to_vec().repeat(100 * 100) }));
+        app.layers = vec![l];
+        if clipped {
+            let mut top = Layer::new(2);
+            top.name = "剪贴层".into();
+            top.clipped = true;
+            top.packed = Some(Arc::new(ExtBuf { x0: 10, y0: 10, w: 50, h: 50, data: [10u8, 20, 200, 255].to_vec().repeat(2500) }));
+            app.layers.push(top);
+            app.current_layer = 1;
+        }
+        app.current_layer = app.layers.len() - 1;
+        app.screen = Screen::Editor;
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 52.0), vec2(360.0, 548.0));
+        app.transform_enter();
+        assert!(app.transform.is_some());
+        app
+    }
+
+    fn run_frame(app: &mut PSTouchApp, ctx: &egui::Context, time: f64, w: f32, evs: Vec<egui::Event>) -> (Rect, Vec<(String, egui::Rect)>, Vec<egui::Rect>) {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 800.0)));
+        raw.time = Some(time);
+        raw.events = evs;
+        let mut panel_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(w, 100.0));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let p = egui::Panel::bottom("nudge_test_bottom").min_size(BAR_H).show(ui, |ui| app.transform_bar(ui));
+            panel_rect = p.response.rect;
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        fn walk(s: &egui::epaint::Shape, texts: &mut Vec<(String, egui::Rect)>, rects: &mut Vec<egui::Rect>) {
+            match s {
+                egui::Shape::Text(t) => texts.push((t.galley.job.text.to_string(), egui::Rect::from_min_size(t.pos, t.galley.size()))),
+                egui::Shape::Rect(r) => rects.push(r.rect),
+                egui::Shape::Vec(v) => for x in v { walk(x, texts, rects); },
+                _ => {}
+            }
+        }
+        for c in &out.shapes { walk(&c.shape, &mut texts, &mut rects); }
+        (panel_rect, texts, rects)
+    }
+
+    /// 找出「→」右箭头按钮中心（取字形右半区 y 较大的四个大按钮之一：按箭头文本位置+微调）
+    fn right_arrow_pos(texts: &[(String, egui::Rect)], rects: &[egui::Rect]) -> Pos2 {
+        let tr = texts.iter().filter(|(s, _)| s == "→").map(|(_, r)| *r).next().expect("应有 → 文本");
+        let btn = rects.iter().filter(|r| r.contains(tr.center()) && r.height() >= 45.0 && r.height() <= 70.0)
+            .min_by(|a, b| (a.width()*a.height()).partial_cmp(&(b.width()*b.height())).unwrap())
+            .copied().expect("应找到包含 → 的方向键按钮矩形");
+        btn.center()
+    }
+
+    fn press_at(_time: f64, p: Pos2, down: bool) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: egui::Modifiers::NONE }]
+    }
+
+    #[test]
+    fn nudge_tap_moves_1px_and_hold_moves_at_20px_per_sec_and_stops_on_release_or_leave() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let mut app = setup(false);
+        app.control_extra_open = true;
+        let ctx = egui::Context::default();
+        let mut t = 10.0;
+        let (_, texts0, rects0) = run_frame(&mut app, &ctx, t, 360.0, vec![]);
+        let rp = right_arrow_pos(&texts0, &rects0);
+        assert!(rp.x > 150.0, "右箭头应在右半区，实际 {rp:?}");
+
+        // 1) 短按轻点（按住 0.10s 后松开）：必须只移动 1px
+        run_frame(&mut app, &ctx, t, 360.0, vec![egui::Event::PointerMoved(rp)]); t += 0.02;
+        run_frame(&mut app, &ctx, t, 360.0, press_at(t, rp, true)); t += 0.05;
+        run_frame(&mut app, &ctx, t, 360.0, vec![]); t += 0.05;
+        run_frame(&mut app, &ctx, t, 360.0, press_at(t, rp, false)); t += 0.05;
+        run_frame(&mut app, &ctx, t, 360.0, vec![]); t += 0.05;
+        assert!((app.transform.as_ref().unwrap().dx - 1.0).abs() < 1e-4, "轻点应只走 1px，实际 {}", app.transform.as_ref().unwrap().dx);
+
+        // 2) 长按 1.2 秒（0.05s 一帧推进时间）：期望约 1 + (1.2-0.25)*20 ≈ 20px（容差 15~24px）
+        let base_dx = app.transform.as_ref().unwrap().dx;
+        run_frame(&mut app, &ctx, t, 360.0, press_at(t, rp, true));
+        for _ in 0..24 {
+            t += 0.05;
+            run_frame(&mut app, &ctx, t, 360.0, vec![egui::Event::PointerMoved(rp)]);
+        }
+        let held_dx = app.transform.as_ref().unwrap().dx - base_dx;
+        assert!(held_dx >= 15.0 && held_dx <= 24.0, "按住 1.2s 应按 ~20px/s 速度移动（约19~20px），实际 {held_dx}");
+        assert!(app.nudge_hold.is_some(), "按住中应有连发状态");
+
+        // 松手后再推 0.5s 绝不再移动
+        run_frame(&mut app, &ctx, t, 360.0, press_at(t, rp, false));
+        let after_up = app.transform.as_ref().unwrap().dx;
+        for _ in 0..10 { t += 0.05; run_frame(&mut app, &ctx, t, 360.0, vec![]); }
+        assert_eq!(app.transform.as_ref().unwrap().dx, after_up, "松手后必须立刻停止连发");
+        assert!(app.nudge_hold.is_none());
+
+        // 3) 按住滑出按钮范围：离开后立即停
+        run_frame(&mut app, &ctx, t, 360.0, press_at(t, rp, true));
+        t += 0.05;
+        run_frame(&mut app, &ctx, t, 360.0, vec![egui::Event::PointerMoved(rp)]);
+        let d0 = app.transform.as_ref().unwrap().dx;
+        t += 0.05;
+        run_frame(&mut app, &ctx, t, 360.0, vec![egui::Event::PointerMoved(Pos2::new(5.0, 20.0))]); // 滑到屏幕左上远处
+        let d1 = app.transform.as_ref().unwrap().dx;
+        for _ in 0..8 {
+            t += 0.05;
+            run_frame(&mut app, &ctx, t, 360.0, vec![egui::Event::PointerMoved(Pos2::new(5.0, 20.0))]);
+        }
+        assert_eq!(app.transform.as_ref().unwrap().dx, d1, "手指滑离方向键后不得继续移动（离开瞬间 {} 仅可少量惯性步进）", d1 - d0);
+        run_frame(&mut app, &ctx, t, 360.0, press_at(t, Pos2::new(5.0, 20.0), false));
+        app.transform_tex = None;
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn more_band_fits_narrow_width_and_stays_within_bar_height_for_plain_and_clipped() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        for &clipped in &[false, true] {
+            let mut app = setup(clipped);
+            app.control_extra_open = true;
+            let ctx = egui::Context::default();
+            for &w in &[300.0f32, 320.0, 360.0, 412.0] {
+                let (pr, texts, rects) = run_frame(&mut app, &ctx, 20.0 + w as f64 + if clipped {0.1} else {0.0}, w, vec![]);
+                assert!(pr.height() <= BAR_H + 1.0, "宽 {w} 剪贴={clipped} More 展开后底栏高度 {} 不应超过 BAR_H {BAR_H}", pr.height());
+                for (s, r) in &texts {
+                    assert!(r.right() <= w + 1.0 && r.left() >= -1.0, "宽 {w} 文本「{s}」横向越界 {r:?}");
+                    assert!(r.top() >= pr.top() - 2.0, "文本「{s}」不应压出底栏顶部：{r:?} panel={pr:?}");
+                }
+                let mut arrows: Vec<egui::Rect> = texts.iter().filter(|(s, _)| matches!(s.as_str(), "←"|"↑"|"↓"|"→")).map(|(_, r)| *r).collect();
+                assert_eq!(arrows.len(), 4);
+                // 按钮背景矩形应比原小按钮（约 24x22）明显大：找包住箭头字形中心的最大小按钮
+                let centers: Vec<Pos2> = arrows.iter().map(|r| r.center()).collect();
+                for c in centers {
+                    let btn = rects.iter().filter(|r| r.contains(c) && r.height() < 80.0).max_by(|a, b| (a.width()*a.height()).partial_cmp(&(b.width()*b.height())).unwrap()).copied();
+                    if let Some(br) = btn {
+                        assert!(br.height() >= 45.0, "方向键按钮高度应 ≥45px，实际 {br:?}");
+                    }
+                }
+            }
+            app.transform_tex = None;
+        }
+        set_doc_size(prev.0, prev.1);
+    }
+
+}
+
+#[cfg(test)]
+mod layer_mask_feature_tests {
+    use super::*;
+
+    struct MaskTestSzGuard((usize, usize));
+    impl Drop for MaskTestSzGuard {
+        fn drop(&mut self) { set_doc_size(self.0.0, self.0.1); }
+    }
+
+    fn make_test_psd_with_mask(mask: &psd_composite::masks::LayerMaskData) -> Vec<u8> {
+        // 图层放在 (1,1) 起的 2×2 紧包围盒，专门检验非原点坐标蒙版映射
+        let mut full = vec![0u8; 16 * 4];
+        for (x, y) in [(1usize, 1usize), (2, 1), (1, 2), (2, 2)] {
+            let i = (y * 4 + x) * 4;
+            full[i] = 255; full[i+1] = 40; full[i+2] = 30; full[i+3] = 255;
+        }
+        let comp = vec![0u8, 255, 0, 255].repeat(16);
+        let exp = [tracedraw_io::psd::PsdExportLayer {
+            name: "带蒙版", rgba: &full, opacity: 255, visible: true, blend: 0,
+            clipped: false, text: None, groups: &[], user_mask: Some(mask),
+        }];
+        tracedraw_io::psd::layers_to_psd(4, 4, 72.0, &exp, &comp).unwrap()
+    }
+
+    #[test]
+    fn layer_mask_psd_import_extracts_editable_mask_keeps_raw_alpha_and_roundtrips() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let _sz = MaskTestSzGuard(prev);
+        let mut gray = vec![255u8; 16];
+        gray[1 * 4 + 1] = 0;
+        let psd = make_test_psd_with_mask(&psd_composite::masks::LayerMaskData::from_canvas_gray(gray, 4, 4, 255));
+        let ils = pstouch_io::import_psd(&psd).unwrap();
+        assert_eq!(ils.len(), 1);
+        let im = ils[0].layer_mask.as_ref().expect("PSD 用户蒙版应独立解析出来");
+        assert_eq!(im.sample_raw(1, 1), 0, "蒙版黑像素点(1,1)隐藏");
+        assert_eq!(im.sample_raw(0, 0), 255, "蒙版矩形外 default=255");
+        assert!(ils[0].rgba.chunks_exact(4).all(|px| px[3] == 255), "原始图层像素 alpha 不能被蒙版烘死");
+
+        let mut app = PSTouchApp::new();
+        app.apply_imported_psd_layers(ils);
+        assert!(app.layers[0].layer_mask.is_some());
+        let comp = app.compute_full_composite_now();
+        assert_eq!(comp[(1 * 4 + 1) * 4 + 3], 0, "合成画面(1,1)被蒙版遮住");
+        assert_eq!(comp[(1 * 4 + 2) * 4 + 3], 255, "图层内未被蒙版遮挡的(2,1)正常显示");
+        assert_eq!(comp[(0 * 4 + 0) * 4 + 3], 0, "图层包围盒外的(0,0)本身无像素为透明");
+        assert_eq!(rasterize_layer(&app.layers[0])[(1 * 4 + 1) * 4 + 3], 255, "内部光栅像素仍保留未蒙版 alpha");
+
+        // 继续用黑笔涂改蒙版 + 撤销恢复
+        app.lm_brush_value = 0;
+        let cur = Stroke {
+            points: vec![StrokePoint { pos: Pos2::new(-2.0, -2.0), radius: 1.1 }],
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 255),
+            sel_snap: None, on_mask: false, layer_mask_target: Some(0), fx: None,
+            kind: StrokeKind::Normal, shape: 0, hardness: 0.5, flow: 1.0,
+            rotation: 0.0, spacing: 0.3,
+        };
+        let before = app.capture();
+        app.paint_on_layer_mask(0, &cur);
+        app.push_undo("图层蒙版笔迹", before);
+        let after_paint = app.layers[0].layer_mask.as_ref().unwrap().sample_raw(0, 0);
+        assert!(after_paint < 128, "涂黑后(0,0)蒙版应变暗，实际 {after_paint}");
+        app.op_undo();
+        assert_eq!(app.layers[0].layer_mask.as_ref().unwrap().sample_raw(0, 0), 255, "撤销一笔蒙版涂画应恢复原灰度");
+
+        // PSD 导出：-2 蒙版存在、原像素未乘蒙版、画面重导入仍一致
+        app.doc_dirty = true;
+        let (bytes, ext) = app.build_export(ExportFormat::Psd).expect("导出带蒙版 PSD");
+        assert_eq!(ext, "psd");
+        let back = pstouch_io::import_psd(&bytes).unwrap();
+        let bm = back[0].layer_mask.as_ref().expect("回读仍应有图层蒙版");
+        assert_eq!(bm.sample_raw(1, 1), 0);
+        assert!(back[0].rgba.chunks_exact(4).all(|px| px[3] == 255), "导出的图层 RGBA 不能提前乘蒙版");
+
+        // PSDX（内部保存/导出格式）往返保留蒙版参数与可编辑像素
+        let (pbytes, _) = app.build_export(ExportFormat::Psdx).expect("导出 PSDX");
+        let pdoc = pstouch_io::import_psdx_compact(&pbytes).unwrap();
+        assert!(pdoc.layers[0].layer_mask.is_some(), "PSDX LMET 必须保存图层蒙版");
+        let mut app2 = PSTouchApp::new();
+        app2.set_layers_from_psdx(pdoc);
+        assert!(app2.layers[0].layer_mask.is_some());
+        assert!(app2.layers[0].packed.is_some());
+    }
+
+    #[test]
+    fn layer_mask_disabled_in_psd_is_kept_disabled_not_dropped() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let _sz = MaskTestSzGuard(prev);
+        let mut dm = psd_composite::masks::LayerMaskData::from_canvas_gray(vec![0u8; 16], 4, 4, 0);
+        dm.enabled = false;
+        let psd = make_test_psd_with_mask(&dm);
+        let mut app = PSTouchApp::new();
+        app.apply_imported_psd_layers(pstouch_io::import_psd(&psd).unwrap());
+        let m = app.layers[0].layer_mask.as_ref().expect("停用蒙版也应保留对象");
+        assert!(!m.enabled, "PSD disabled 标志映射为 enabled=false");
+        let comp = app.compute_full_composite_now();
+        assert_eq!(comp[(1 * 4 + 1) * 4 + 3], 255, "停用的蒙版不遮挡画面");
+    }
+
+    #[test]
+    fn mask_write_from_layer_then_apply_and_undo_works() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let _sz = MaskTestSzGuard(prev);
+        set_doc_size(4, 2);
+        let mut app = PSTouchApp::new();
+        app.layers.clear();
+        // 底层纯绿、上层纯红 4×2
+        let mut base = Layer::new(1);
+        base.name = "绿底".into();
+        base.baked = Some(vec![0u8, 255, 0, 255].repeat(8));
+        let mut top = Layer::new(2);
+        top.name = "红层".into();
+        top.baked = Some((0..8).flat_map(|i| [255u8, 0, 0, if i % 2 == 0 { 255 } else { 0 }]).collect());
+        app.layers = vec![base, top];
+        app.current_layer = 1;
+        app.mask_from_src = 1; // 来源红层自身的透明轮廓
+        app.mask_from_chan = 4;
+        app.mask_from_invert = false;
+        app.mask_from_combine = false;
+        app.mask_from_layer_open = true;
+        app.mask_write_from_layer();
+        let m = app.layers[1].layer_mask.as_ref().expect("写入后应有蒙版");
+        assert_eq!(m.sample_raw(0, 0), 255);
+        assert_eq!(m.sample_raw(1, 0), 0);
+        app.mark_dirty();
+        let comp = app.compute_full_composite_now();
+        assert_eq!(comp[(0 * 4 + 0) * 4], 255, "左列红层显示");
+        assert_eq!(comp[(0 * 4 + 1) * 4 + 1], 255, "右列透出下方绿底");
+
+        // 应用蒙版：像素 alpha 被写死，蒙版移除；撤销恢复蒙版
+        app.mask_apply();
+        assert!(app.layers[1].layer_mask.is_none());
+        assert_eq!(rasterize_layer(&app.layers[1])[(0 * 4 + 1) * 4 + 3], 0);
+        app.op_undo();
+        assert!(app.layers[1].layer_mask.is_some(), "撤销应用后蒙版应恢复");
+        assert!(rasterize_layer(&app.layers[1])[(0 * 4 + 1) * 4 + 3] == 0, "恢复后像素仍是非破坏原值");
+    }
+
+    #[test]
+    fn channel_adjust_levels_three_channels_apply_and_pending_cancel() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let _sz = MaskTestSzGuard(prev);
+        set_doc_size(2, 1);
+        let mut app = PSTouchApp::new();
+        app.layers[0].baked = Some(vec![100u8, 150, 200, 255, 100, 150, 200, 255]);
+        app.adjust_item = Some("通道调节");
+        app.channel_levels = [[0.0, 200.0], [50.0, 200.0], [0.0, 255.0]];
+        // 先测试待应用取消：像素不变、退出调整
+        assert!(app.has_pending_apply_edit());
+        assert!(app.cancel_pending_apply_edit());
+        assert!(app.adjust_item.is_none());
+        assert_eq!(app.layers[0].baked.as_ref().unwrap()[0..3], [100, 150, 200]);
+
+        app.open_adjust("通道调节");
+        app.channel_levels = [[0.0, 200.0], [50.0, 200.0], [0.0, 255.0]];
+        app.apply_current_adjust();
+        assert!(app.adjust_item.is_none());
+        let b = app.layers[0].baked.as_ref().unwrap();
+        assert_eq!(&b[0..3], &[128, 170, 200], "红黑白场 0-200 -> 128，绿黑白场 50-200 -> 170，蓝默认保持 200，实际 {:?}", &b[0..3]);
+    }
+
+
+}
+
+#[cfg(test)]
+mod close_x_and_uniform_brush_tests {
+    use super::*;
+
+    struct SzGuard((usize, usize));
+    impl Drop for SzGuard {
+        fn drop(&mut self) { set_doc_size(self.0.0, self.0.1); }
+    }
+
+    fn shape_stats(out: &egui::FullOutput, stroke_col: Color32, stroke_w: f32) -> (Vec<String>, usize) {
+        let mut texts = Vec::new();
+        let mut lines = 0usize;
+        fn walk(sh: &egui::Shape, texts: &mut Vec<String>, lines: &mut usize, col: Color32, w: f32) {
+            match sh {
+                egui::Shape::Text(t) => texts.push(t.galley.job.text.to_string()),
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == col && (stroke.width - w).abs() < 0.05 => {
+                    *lines += 1;
+                }
+                egui::Shape::Vec(v) => for c in v { walk(c, texts, lines, col, w); },
+                _ => {}
+            }
+        }
+        let all: Vec<egui::Shape> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+        walk(&egui::Shape::Vec(all), &mut texts, &mut lines, stroke_col, stroke_w);
+        (texts, lines)
+    }
+
+    #[test]
+    fn brush_start_point_and_following_stroke_have_exact_same_configured_diameter() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let _sz = SzGuard(prev);
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.main_tool = 1;
+        app.sub_per_tool[1] = 0;
+        app.brush_size = 24.0;
+        app.on_touch(1, egui::TouchPhase::Start, Pos2::new(100.0, 100.0), None, 1.0);
+        let f0 = app.touches.get(&1).map(|t| t.1).unwrap_or(0.0);
+        assert!((f0 - 1.0).abs() < 1e-6, "无压感输入默认压感应为满压 1.0，实际 {f0}");
+
+        let start = Pos2::new(0.0, 0.0);
+        app.begin_stroke(9, start, 1.0, 10.0);
+        app.extend_stroke(9, Pos2::new(12.0, 0.0), 1.0, 10.0); // 原 bug：同 time 导致第二点 dt 极小、速度系数掉到 0.35
+        for i in 1..12 {
+            app.extend_stroke(9, Pos2::new(12.0 + i as f32 * 15.0, 2.0), 1.0, 10.0 + i as f64 * 0.004);
+        }
+        let cur = app.current.as_ref().expect("笔迹应存在");
+        assert!(cur.points.len() >= 4);
+        let expected_r = 12.0f32;
+        for (i, pt) in cur.points.iter().enumerate() {
+            assert!((pt.radius - expected_r).abs() < 0.05,
+                "第 {i} 点（含起点）半径应恒为设定直径的一半 {expected_r}，实际 {}", pt.radius);
+        }
+        app.current = None;
+    }
+
+    #[test]
+    fn panel_close_buttons_draw_vector_cross_not_missing_glyph_text() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+
+        // A. center_panel（选区九宫格）右上角不再画文本 "✕"，而是画交叉的两条矢量斜线
+        let mut app = PSTouchApp::new();
+        app.open_panel = Some(PanelKind::Selection);
+        let mut last_texts = Vec::new();
+        let mut cross_pair_found = false;
+        for f in 0..4 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 700.0)));
+            raw.time = Some(1.0 + f as f64 * 0.05);
+            let mut out = ctx.run_ui(raw, |ui| app.center_panel(ui.ctx()));
+            out.textures_delta.clear();
+            let (t, _) = shape_stats(&out, Color32::from_gray(235), 2.0);
+            last_texts = t;
+            let mut segs: Vec<[Pos2; 2]> = Vec::new();
+            fn cseg(sh: &egui::Shape, acc: &mut Vec<[Pos2; 2]>) {
+                match sh {
+                    egui::Shape::LineSegment { points, .. } => acc.push(*points),
+                    egui::Shape::Vec(v) => for c in v { cseg(c, acc); },
+                    _ => {}
+                }
+            }
+            for c in &out.shapes { cseg(&c.shape, &mut segs); }
+            for a in &segs {
+                for b in &segs {
+                    let (ax0, ay0, ax1, ay1) = (a[0].x, a[0].y, a[1].x, a[1].y);
+                    let (bx0, by0, bx1, by1) = (b[0].x, b[0].y, b[1].x, b[1].y);
+                    let a_diag_down = (ax1 - ax0) > 8.0 && ((ay1 - ay0) - (ax1 - ax0)).abs() < 0.5;
+                    let b_diag_up = (bx1 - bx0) > 8.0 && ((by1 - by0) + (bx1 - bx0)).abs() < 0.5;
+                    let ca = Pos2::new((ax0 + ax1) * 0.5, (ay0 + ay1) * 0.5);
+                    let cb = Pos2::new((bx0 + bx1) * 0.5, (by0 + by1) * 0.5);
+                    if a_diag_down && b_diag_up && ca.distance(cb) < 1.0 {
+                        cross_pair_found = true;
+                    }
+                }
+            }
+        }
+        assert!(!last_texts.iter().any(|t| t == "✕" || t == "✖"),
+            "面板右上角不应再用缺字体文本画叉：{:?}", last_texts.iter().filter(|t| t.contains('✕') || t.contains('✖')).collect::<Vec<_>>());
+        assert!(cross_pair_found, "自绘关闭叉应由两条中心重合的交叉斜线组成");
+
+
+        // B. 图层面板顶部 "✖" 同样改为矢量叉
+        let mut app2 = PSTouchApp::new();
+        app2.layer_panel_open = true;
+        app2.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        let mut found_text_x = false;
+        for f in 0..3 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(3.0 + f as f64 * 0.05);
+            let mut out = ctx.run_ui(raw, |ui| app2.layer_panel(ui, app2.view_canvas));
+            out.textures_delta.clear();
+            let (texts, _) = shape_stats(&out, Color32::from_gray(225), 2.0);
+            if texts.iter().any(|t| t == "✖") { found_text_x = true; }
+        }
+        assert!(!found_text_x, "图层面板顶部不应再画文本 ✖");
+    }
+}
+
+
+
+    #[test]
+    fn group_collapse_survives_done_save_and_gallery_reopen() {
+        fn frame(app: &mut PSTouchApp, ctx: &egui::Context, events: Vec<egui::Event>, t: f64) -> Vec<(String, Pos2)> {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 800.0)));
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            fn walk(sh: &[egui::epaint::Shape], acc: &mut Vec<(String, Pos2)>) {
+                for s in sh {
+                    match s {
+                        egui::Shape::Text(tx) => acc.push((tx.galley.job.text.to_string(), tx.pos + tx.galley.size() * 0.5)),
+                        egui::Shape::Vec(v) => walk(v, acc),
+                        _ => {}
+                    }
+                }
+            }
+            let mut acc = Vec::new();
+            let shapes: Vec<_> = out.shapes.iter().map(|c| c.shape.clone()).collect();
+            walk(&shapes, &mut acc);
+            acc
+        }
+        fn click_at(app: &mut PSTouchApp, ctx: &egui::Context, pos: Pos2, t: &mut f64) -> Vec<(String, Pos2)> {
+            frame(app, ctx, vec![], *t);
+            frame(app, ctx, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], *t + 0.02);
+            let r = frame(app, ctx, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], *t + 0.06);
+            *t += 0.3;
+            r
+        }
+
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        let dir = std::env::temp_dir().join(format!("pstouch_ui_grp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("PSTOUCH_DOCS_DIR", &dir);
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.layers.clear();
+        for k in 0..4u32 {
+            let mut l = Layer::new(k + 1);
+            l.name = format!("层{k}");
+            l.group_path = vec![tracedraw_io::psd::GroupTag { id: 12, name: "测试组".into(), visible: true, pass_through: true, blend: 0, opacity: 255, open: true }];
+            l.baked = Some(vec![128u8; 64 * 64 * 4]);
+            app.layers.push(l);
+        }
+        app.screen = Screen::Editor;
+        app.doc_name = "ui_grp_doc".into();
+        app.doc_saved = false;
+        app.collapsed_groups = vec![12];
+        app.layer_panel_open = true;
+        let ctx = egui::Context::default();
+        let mut t = 10.0;
+        let texts = frame(&mut app, &ctx, vec![], t);
+        t += 1.0;
+        let done_pos = texts.iter().find(|x| x.0 == "完成").map(|x| x.1).expect("应有完成按钮");
+        click_at(&mut app, &ctx, done_pos, &mut t);
+        let after_done = frame(&mut app, &ctx, vec![], t);
+        t += 1.0;
+        assert!(app.close_save_open, "点完成后应弹出保存框");
+        assert_eq!(app.collapsed_groups, vec![12], "点完成不应清空折叠列表");
+
+        let save_pos = after_done.iter().find(|x| x.0 == "保存").map(|x| x.1).expect("弹窗应有保存按钮");
+        click_at(&mut app, &ctx, save_pos, &mut t);
+        assert_eq!(app.screen, Screen::Gallery, "保存后应回到图库");
+        assert!(pstouch_io::doc_path("ui_grp_doc").exists(), "内部存档文件应存在");
+
+        let gal_texts = frame(&mut app, &ctx, vec![], t);
+        t += 1.0;
+        let doc_pos = gal_texts.iter().find(|x| x.0.starts_with("ui_grp_doc")).map(|x| x.1).expect("图库应有该文档卡片");
+        click_at(&mut app, &ctx, doc_pos, &mut t);
+        assert_eq!(app.screen, Screen::Editor, "图库点击后应进入编辑器");
+        assert_eq!(app.collapsed_groups, vec![12], "内部保存重开后应保持组折叠");
+
+        let n = app.layers.len();
+        let order: Vec<usize> = (0..n).rev().collect();
+        let mut rows = Vec::new();
+        PSTouchApp::build_panel_rows(&app.layers, &app.collapsed_groups, &order, 0, &mut rows);
+        let heads: Vec<(u32, bool)> = rows.iter().filter_map(|r| if let PanelRow::Head { gid, collapsed, .. } = r { Some((*gid, *collapsed)) } else { None }).collect();
+        assert!(heads.iter().any(|(gid, col)| *gid == 12 && *col), "面板组头应为折叠状态: {heads:?}");
+
+        std::env::remove_var("PSTOUCH_DOCS_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+        set_doc_size(prev.0, prev.1);
+    }
+

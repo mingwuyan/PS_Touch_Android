@@ -141,6 +141,15 @@ pub fn insets(
     }
 }
 
+/// Raise the bottom system inset to cover a visible soft keyboard (both in
+/// physical pixels). Used with decorFitsSystemWindows(false), where Android
+/// no longer resizes the window for `adjustResize`.
+pub fn raise_bottom_for_ime(system: &mut SystemInsets, ime_px: f32) {
+    if ime_px.is_finite() && ime_px > 0.0 {
+        system.bottom = system.bottom.max(ime_px);
+    }
+}
+
 /// Whether this build lays the interface out inside screen margins: the
 /// Android app.
 pub const OFFERED: bool = crate::files::ANDROID;
@@ -406,6 +415,17 @@ mod tests {
     }
 
     /// The activity's answer is read; a short or broken one is not.
+    #[test]
+    fn ime_bottom_replaces_nav_bottom_only_when_taller() {
+        let mut s = SystemInsets { bottom: 72.0, ..Default::default() };
+        raise_bottom_for_ime(&mut s, 0.0);
+        assert_eq!(s.bottom, 72.0);
+        raise_bottom_for_ime(&mut s, 980.0);
+        assert_eq!(s.bottom, 980.0);
+        raise_bottom_for_ime(&mut s, 400.0);
+        assert_eq!(s.bottom, 980.0);
+    }
+
     #[test]
     fn the_system_answer_is_parsed() {
         let s = parse_system("120 66 0 0 90 90 80 80").expect("parsed");

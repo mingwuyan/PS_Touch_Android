@@ -16,6 +16,8 @@ pub(crate) mod pdf_glyphs;
 pub mod pdf_import;
 pub mod plt;
 pub mod psd;
+mod psd_adjust;
+mod psd_effects;
 pub mod svg;
 pub mod svg_import;
 mod svg_text;

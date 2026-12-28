@@ -25,6 +25,7 @@ winresource = "0.1"
 tracedraw-core.workspace = true
 tracedraw-cdr.workspace = true
 tracedraw-io.workspace = true
+psd-composite.workspace = true
 tracedraw-text.workspace = true
 tracedraw-render.workspace = true
 tracedraw-vba.workspace = true

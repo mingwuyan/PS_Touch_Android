@@ -1062,6 +1062,33 @@ public class TraceDrawActivity extends NativeActivity {
         return screenInsets;
     }
 
+    /**
+     * Live soft-keyboard height in physical pixels, measured from the bottom
+     * of the window. decorFitsSystemWindows(false) disables adjustResize's
+     * automatic window shrink, so the editor adds this to its bottom safe
+     * area inset to keep the bottom text field above the keyboard. Read on
+     * demand (not via screenInsets' 1-second cache) so IME animation and
+     * candidate-bar height changes are tracked without lag.
+     */
+    public int getImeBottomInset() {
+        Window w = getWindow();
+        if (w == null) return 0;
+        View decor = w.getDecorView();
+        WindowInsets insets = decor.getRootWindowInsets();
+        if (insets != null && Build.VERSION.SDK_INT >= 30) {
+            return insets.getInsets(WindowInsets.Type.ime()).bottom;
+        }
+        // API 24-29 fallback: visible display frame bottom vs decor bottom.
+        if (insets != null) {
+            android.graphics.Rect r = new android.graphics.Rect();
+            decor.getWindowVisibleDisplayFrame(r);
+            int bottomGap = decor.getHeight() - r.bottom;
+            // Only treat a large bottom gap as keyboard (ignore plain nav bar).
+            return bottomGap > decor.getHeight() / 5 ? bottomGap : 0;
+        }
+        return 0;
+    }
+
     // ----- accessibility settings (#1412) -------------------------------------
 
     /**

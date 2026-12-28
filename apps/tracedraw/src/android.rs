@@ -146,8 +146,9 @@ fn android_main(app: AndroidApp) {
             // The on-screen keyboard follows what each frame asks for.
             cc.egui_ctx.add_plugin(keyboard::Follow);
             if ps_mode {
-                Ok(Box::new(crate::pstouch::PSTouchApp::new())
-                    as Box<dyn eframe::App>)
+                let mut app = crate::pstouch::PSTouchApp::new();
+                app.set_wgpu_render_state(cc.wgpu_render_state.clone());
+                Ok(Box::new(app) as Box<dyn eframe::App>)
             } else {
                 Ok(Box::new(crate::Shell::new(cc, None)) as Box<dyn eframe::App>)
             }
@@ -1098,6 +1099,20 @@ pub mod screen_insets {
         })
         .flatten()
     }
+}
+
+/// Live soft-keyboard bottom inset in physical pixels (0 when hidden).
+#[cfg(target_os = "android")]
+pub fn ime_bottom_inset_px() -> f32 {
+    with_activity("ime bottom inset", |env, activity| {
+        let v = env.call_method(
+            activity,
+            jni_str!("getImeBottomInset"),
+            jni_sig!("()I"),
+            &[],
+        )?.i()?;
+        Ok(v.max(0) as f32)
+    }).unwrap_or(0.0)
 }
 
 /// A short haptic tick when a long press starts a drag (layer reorder).

@@ -7,6 +7,8 @@ members = [
     "crates/cdr-format",
     "crates/cdr",
     "crates/io",
+    "crates/psd",
+    "crates/psd-composite",
     "crates/text",
     "crates/render",
     "crates/vba",
@@ -35,6 +37,11 @@ tracedraw-render = { path = "crates/render" }
 tracedraw-vba = { path = "crates/vba" }
 tracedraw-vba-project = { path = "crates/vba-project" }
 tracedraw-tracecut = { path = "crates/tracecut" }
+# Ported from rust-motion (crates/psd): lossless PSD/PSB reader + writer.
+# The optional adjust_map module (and its rust-motion-color dependency) is
+# stripped; all other PSD/PSB codec features remain intact.
+rust-motion-psd = { path = "crates/psd" }
+psd-composite = { path = "crates/psd-composite" }
 
 kurbo = { version = "0.13", features = ["serde"] }
 tiny-skia = "0.12"
