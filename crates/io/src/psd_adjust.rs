@@ -583,6 +583,234 @@ pub fn parse_adjustment_layer_data(
     Some(AdjustmentLayerData { spec, mask })
 }
 
+use rust_motion_psd::descriptor::{Id, VersionedDescriptor};
+use rust_motion_psd::TaggedBlock;
+
+fn u16be(v: u16, out: &mut Vec<u8>) { out.extend_from_slice(&v.to_be_bytes()); }
+fn i16be(v: f32, out: &mut Vec<u8>) { out.extend_from_slice(&(v.round() as i32).clamp(-32768, 32767).to_be_bytes()[2..]); }
+
+fn desc_block_bytes(type_name: &str, root: Descriptor) -> Vec<u8> {
+    let _ = type_name;
+    let mut out = 1u32.to_be_bytes().to_vec();
+    out.extend_from_slice(&VersionedDescriptor::new(root).to_bytes());
+    out
+}
+
+fn rgb_color_desc(rgb: [f32; 3]) -> Descriptor {
+    Descriptor::new("RGBC")
+        .with("Rd  ", Value::Double((rgb[0] as f64 * 255.0).clamp(0.0, 255.0)))
+        .with("Grn ", Value::Double((rgb[1] as f64 * 255.0).clamp(0.0, 255.0)))
+        .with("Bl  ", Value::Double((rgb[2] as f64 * 255.0).clamp(0.0, 255.0)))
+}
+
+fn clean_curve_pts(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut v: Vec<(f32, f32)> = pts.iter()
+        .map(|&(x, y)| (x.clamp(0.0, 255.0), y.clamp(0.0, 255.0)))
+        .collect();
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    v.dedup_by(|a, b| (a.0 - b.0).abs() < 0.01);
+    if v.len() < 2 { v = vec![(0.0, 0.0), (255.0, 255.0)]; }
+    if v.len() > 64 {
+        let last = v.len() - 1;
+        v = (0..64).map(|i| v[i * last / 63]).collect();
+    }
+    v
+}
+
+/// 把标准 12 种调整图层参数编码为 PSD 原生 TaggedBlock（可由 parse_adjustment 与 PS 解析）。
+/// 仅覆盖 12 种 PS 标准调整块。
+pub fn adjustment_tag_blocks(spec: &AdjustmentSpec) -> Vec<TaggedBlock> {
+    match spec {
+        AdjustmentSpec::Invert => vec![TaggedBlock::new(*b"nvrt", vec![0u8; 4])],
+        AdjustmentSpec::Levels(p) => {
+            let mut d = Vec::with_capacity(292);
+            u16be(2, &mut d);
+            let write_rec = |d: &mut Vec<u8>, il: f32, ih: f32, ol: f32, ou: f32, gm: f32| {
+                for v in [il.round() as u16, ih.round() as u16, ol.round() as u16, ou.round() as u16, (gm * 100.0).round().clamp(10.0, 999.0) as u16] {
+                    u16be(v, d);
+                }
+            };
+            write_rec(&mut d, p.in_lo, p.in_hi, p.out_lo, p.out_hi, p.gamma);
+            for ch in 0..3 {
+                match &p.channels[ch] {
+                    Some(c) => write_rec(&mut d, c.in_lo, c.in_hi, c.out_lo, c.out_hi, c.gamma),
+                    None => write_rec(&mut d, 0.0, 255.0, 0.0, 255.0, 1.0),
+                }
+            }
+            for _ in 4..29 { write_rec(&mut d, 0.0, 255.0, 0.0, 255.0, 1.0); }
+            vec![TaggedBlock::new(*b"levl", d)]
+        }
+        AdjustmentSpec::Curves(p) => {
+            let master = clean_curve_pts(&p.points);
+            let mut chan_mask: u32 = 1; // bit0 master
+            let mut list: Vec<(usize, Vec<(f32, f32)>)> = vec![(0, master)];
+            for c in 0..3 {
+                if let Some(pts) = &p.channels[c] {
+                    if !pts.is_empty() {
+                        chan_mask |= 1u32 << (c + 1);
+                        list.push((c + 1, clean_curve_pts(pts)));
+                    }
+                }
+            }
+            list.sort_by_key(|(id, _)| *id);
+            let mut d = vec![0u8]; // is_map = 0 (点列模式)
+            u16be(1, &mut d); // version 1
+            d.extend_from_slice(&chan_mask.to_be_bytes());
+            for (_, pts) in &list {
+                u16be(pts.len() as u16, &mut d);
+                for &(x, y) in pts {
+                    u16be(y.round() as u16, &mut d);
+                    u16be(x.round() as u16, &mut d);
+                }
+            }
+            vec![TaggedBlock::new(*b"curv", d)]
+        }
+        AdjustmentSpec::HueSat(p) => {
+            let mut d = Vec::with_capacity(100);
+            u16be(2, &mut d);
+            d.push(if p.colorize { 1 } else { 0 });
+            d.push(0u8);
+            let (ch, cs, cl) = if p.colorize {
+                (p.hue, p.colorize_sat, p.lightness)
+            } else {
+                (p.hue, p.saturation, p.lightness)
+            };
+            for v in [ch, cs, cl, p.hue, p.saturation, p.lightness] { i16be(v, &mut d); }
+            for b in &p.bands {
+                for v in [b.bl, b.tl, b.tr, b.br, b.hue, b.saturation, b.lightness] { i16be(v, &mut d); }
+            }
+            vec![TaggedBlock::new(*b"hue2", d)]
+        }
+        AdjustmentSpec::BrightnessContrast(p) => {
+            let mut out = Vec::new();
+            if p.use_legacy {
+                let mut d = Vec::with_capacity(4);
+                u16be(p.brightness.round() as i16 as u16, &mut d);
+                u16be(p.contrast.round() as i16 as u16, &mut d);
+                out.push(TaggedBlock::new(*b"brit", d));
+            } else {
+                let root = Descriptor::new("CgEd")
+                    .with("Brgh", Value::Double(p.brightness as f64))
+                    .with("Cntr", Value::Double(p.contrast as f64))
+                    .with("useLegacy", Value::Boolean(false));
+                out.push(TaggedBlock::new(*b"CgEd", desc_block_bytes("CgEd", root)));
+                let mut d = Vec::with_capacity(4);
+                u16be(p.brightness.round() as i16 as u16, &mut d);
+                u16be(p.contrast.round() as i16 as u16, &mut d);
+                out.push(TaggedBlock::new(*b"brit", d));
+            }
+            out
+        }
+        AdjustmentSpec::Exposure(p) => {
+            let mut d = Vec::with_capacity(14);
+            u16be(1, &mut d);
+            for v in [p.exposure, p.offset, p.gamma.max(0.1)] { d.extend_from_slice(&v.to_be_bytes()); }
+            vec![TaggedBlock::new(*b"expA", d)]
+        }
+        AdjustmentSpec::BlackAndWhite(p) => {
+            let root = Descriptor::new("blwh")
+                .with("Rd  ", Value::Double(p.red as f64))
+                .with("Yllw", Value::Double(p.yellow as f64))
+                .with("Grn ", Value::Double(p.green as f64))
+                .with("Cyn ", Value::Double(p.cyan as f64))
+                .with("Bl  ", Value::Double(p.blue as f64))
+                .with("Mgnt", Value::Double(p.magenta as f64))
+                .with("useTint", Value::Boolean(p.use_tint))
+                .with("tintColor", Value::Descriptor(Descriptor::new("RGBC")
+                    .with("Rd  ", Value::Double((p.tint[0] as f64 * 255.0).clamp(0.0, 255.0)))
+                    .with("Grn ", Value::Double((p.tint[1] as f64 * 255.0).clamp(0.0, 255.0)))
+                    .with("Bl  ", Value::Double((p.tint[2] as f64 * 255.0).clamp(0.0, 255.0)))));
+            vec![TaggedBlock::new(*b"blwh", desc_block_bytes("blwh", root))]
+        }
+        AdjustmentSpec::ColorBalance(p) => {
+            let mut d = Vec::with_capacity(20);
+            for v in [p.shadows[0], p.shadows[1], p.shadows[2], p.midtones[0], p.midtones[1], p.midtones[2], p.highlights[0], p.highlights[1], p.highlights[2]] {
+                i16be(v, &mut d);
+            }
+            d.push(if p.preserve_luminosity { 1 } else { 0 });
+            d.push(0u8);
+            vec![TaggedBlock::new(*b"blnc", d)]
+        }
+        AdjustmentSpec::Vibrance(p) => {
+            let root = Descriptor::new("vibA")
+                .with("vibrance", Value::Double(p.vibrance as f64))
+                .with("Strt", Value::Double(p.saturation as f64));
+            vec![TaggedBlock::new(*b"vibA", desc_block_bytes("vibA", root))]
+        }
+        AdjustmentSpec::ChannelMixer(p) => {
+            let mut d = Vec::with_capacity(44);
+            u16be(1, &mut d);
+            u16be(if p.monochrome { 1 } else { 0 }, &mut d);
+            for row in 0..4usize {
+                for col in 0..5usize {
+                    let v = if row >= 3 || col == 3 {
+                        0.0
+                    } else if col == 4 {
+                        p.constant[row]
+                    } else {
+                        p.rows[row][col]
+                    };
+                    i16be(v, &mut d);
+                }
+            }
+            vec![TaggedBlock::new(*b"mixr", d)]
+        }
+        AdjustmentSpec::Posterize(lv) => {
+            let mut d = Vec::with_capacity(2);
+            u16be(lv.round().clamp(2.0, 255.0) as u16, &mut d);
+            vec![TaggedBlock::new(*b"post", d)]
+        }
+        AdjustmentSpec::Threshold(lv) => {
+            let mut d = Vec::with_capacity(2);
+            u16be(lv.round().clamp(1.0, 255.0) as u16, &mut d);
+            vec![TaggedBlock::new(*b"thrs", d)]
+        }
+    }
+}
+
+/// 纯色填充 `SoCo` 描述符块
+pub fn solid_fill_block(rgb: [f32; 3]) -> TaggedBlock {
+    let root = Descriptor::new("SoCo").with("Clr ", Value::Descriptor(rgb_color_desc(rgb)));
+    TaggedBlock::new(*b"SoCo", desc_block_bytes("SoCo", root))
+}
+
+/// 渐变填充 `GdFl` 描述符块（与 parse_gradient_fill / render_gradient_rgba 格式对齐）
+pub fn gradient_fill_block(spec: &GradientSpec) -> TaggedBlock {
+    let type_val = match spec.kind {
+        GradientKind::Linear => "Lnr ",
+        GradientKind::Radial => "Rdl ",
+        GradientKind::Angle => "Angl",
+        GradientKind::Reflected => "Rflc",
+        GradientKind::Diamond => "Dmnd",
+    };
+    let unit = |u: &[u8; 4], v: f32| Value::UnitFloat { unit: *u, value: v as f64 };
+    let clr_stops: Vec<Value> = spec.stops.iter().map(|&(loc, rgb)| {
+        Value::Descriptor(Descriptor::new("Cl  ")
+            .with("Lctn", Value::Integer((loc.clamp(0.0, 1.0) * 4096.0).round() as i32))
+            .with("Clr ", Value::Descriptor(rgb_color_desc(rgb))))
+    }).collect();
+    let default_op = [(0.0f32, 1.0f32), (1.0f32, 1.0f32)];
+    let ops: &[(f32, f32)] = if spec.opacity.is_empty() { &default_op } else { &spec.opacity };
+    let trn_stops: Vec<Value> = ops.iter().map(|&(loc, op)| {
+        Value::Descriptor(Descriptor::new("Trn ")
+            .with("Lctn", Value::Integer((loc.clamp(0.0, 1.0) * 4096.0).round() as i32))
+            .with("Opct", unit(b"#Prc", op.clamp(0.0, 1.0) * 100.0)))
+    }).collect();
+    let grad_desc = Descriptor::new("Grd ")
+        .with("Clrs", Value::List(clr_stops))
+        .with("Trns", Value::List(trn_stops));
+    let root = Descriptor::new("GdFl")
+        .with("Type", Value::Enumerated { type_id: Id::new("GrdF"), value: Id::new(type_val) })
+        .with("Angl", unit(b"#Ang", spec.angle))
+        .with("Scl ", unit(b"#Prc", spec.scale * 100.0))
+        .with("Rvs ", Value::Boolean(spec.reverse))
+        .with("Ofst", Value::Descriptor(Descriptor::new("Ofst")
+            .with("Hrzn", unit(b"#Prc", spec.offset_x * 100.0))
+            .with("Vrtc", unit(b"#Prc", spec.offset_y * 100.0))))
+        .with("Grad", Value::Descriptor(grad_desc));
+    TaggedBlock::new(*b"GdFl", desc_block_bytes("GdFl", root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +940,106 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn all_twelve_adjustment_blocks_round_trip_through_psd_parse() {
+        let specs = vec![
+            AdjustmentSpec::Invert,
+            AdjustmentSpec::Levels(LevelsParams { in_lo: 8.0, in_hi: 246.0, gamma: 1.35, out_lo: 3.0, out_hi: 250.0, channels: [Some(LevelChannel { in_lo: 10.0, in_hi: 240.0, gamma: 0.9, out_lo: 5.0, out_hi: 240.0 }), None, Some(LevelChannel { in_lo: 20.0, in_hi: 250.0, gamma: 1.1, out_lo: 0.0, out_hi: 245.0 })] }),
+            AdjustmentSpec::Curves(CurvesParams { points: vec![(0.0, 0.0), (64.0, 82.0), (190.0, 200.0), (255.0, 255.0)], channels: [None, Some(vec![(0.0, 5.0), (128.0, 140.0), (255.0, 255.0)]), None] }),
+            AdjustmentSpec::HueSat(HueSatParams { hue: 25.0, saturation: -15.0, lightness: 10.0, colorize: false, colorize_sat: 25.0, bands: std::array::from_fn(|i| HueSatBand { bl: 330.0, tl: 350.0, tr: 10.0, br: 30.0, hue: (i as f32 - 2.0) * 4.0, saturation: 12.0, lightness: -5.0 }) }),
+            AdjustmentSpec::HueSat(HueSatParams { hue: 210.0, saturation: 0.0, lightness: -8.0, colorize: true, colorize_sat: 45.0, bands: std::array::from_fn(|_| HueSatBand::default()) }),
+            AdjustmentSpec::BrightnessContrast(BrightnessContrastParams { brightness: 32.0, contrast: -18.0, use_legacy: true }),
+            AdjustmentSpec::BrightnessContrast(BrightnessContrastParams { brightness: -22.0, contrast: 41.0, use_legacy: false }),
+            AdjustmentSpec::Exposure(ExposureParams { exposure: 1.25, offset: -0.12, gamma: 1.4 }),
+            AdjustmentSpec::BlackAndWhite(BlackWhiteParams { red: 33.0, yellow: 55.0, green: 44.0, cyan: 61.0, blue: 19.0, magenta: 72.0, use_tint: true, tint: [0.88, 0.82, 0.70] }),
+            AdjustmentSpec::ColorBalance(ColorBalanceParams { shadows: [12.0, -8.0, 20.0], midtones: [-15.0, 4.0, 18.0], highlights: [5.0, 0.0, -25.0], preserve_luminosity: false }),
+            AdjustmentSpec::Vibrance(VibranceParams { vibrance: 42.0, saturation: -12.0 }),
+            AdjustmentSpec::ChannelMixer(ChannelMixerParams { monochrome: false, rows: [[120.0, -10.0, 5.0], [0.0, 110.0, -5.0], [10.0, 20.0, 80.0]], constant: [3.0, -4.0, 6.0] }),
+            AdjustmentSpec::Posterize(6.0),
+            AdjustmentSpec::Threshold(135.0),
+        ];
+        for (k, spec) in specs.iter().enumerate() {
+            let mut b = PsdBuilder::new(4, 4);
+            let mut base = LayerSpec::new("底色", 0, 0, 4, 4, PixelData::Rgba8(vec![200u8; 64]));
+            b.push_layer(base);
+            let mut ls = LayerSpec::new(format!("adj{k}"), 0, 0, 1, 1, PixelData::Rgba8(vec![0u8; 4]));
+            ls.extra_blocks = adjustment_tag_blocks(spec);
+            assert!(!ls.extra_blocks.is_empty(), "标准调整类型必须生成 PSD 参数块: {spec:?}");
+            b.push_layer(ls);
+            b.composite(PixelData::Rgba8(vec![200u8; 64]));
+            let bytes = b.to_bytes().unwrap();
+            let file = rust_motion_psd::PsdFile::from_bytes(&bytes).unwrap();
+            let rec = &file.layer_info.as_ref().unwrap().layers[1];
+            let got = parse_adjustment(rec).unwrap_or_else(|| panic!("解析失败 #{k}: {spec:?}"));
+            assert_adj_eq(&got, spec, k);
+        }
+    }
+
+    fn assert_adj_eq(a: &AdjustmentSpec, b: &AdjustmentSpec, k: usize) {
+        let close = |x: f32, y: f32| (x - y).abs() < 0.02;
+        match (a, b) {
+            (AdjustmentSpec::Invert, AdjustmentSpec::Invert) => {}
+            (AdjustmentSpec::Posterize(x), AdjustmentSpec::Posterize(y)) | (AdjustmentSpec::Threshold(x), AdjustmentSpec::Threshold(y)) => assert!(close(*x, *y), "#{k} lv {x} vs {y}"),
+            (AdjustmentSpec::Levels(x), AdjustmentSpec::Levels(y)) => {
+                assert!(close(x.in_lo, y.in_lo) && close(x.in_hi, y.in_hi) && close(x.gamma, y.gamma) && close(x.out_lo, y.out_lo) && close(x.out_hi, y.out_hi), "#{k} levels master mismatch {x:?} vs {y:?}");
+                for c in 0..3 { assert_eq!(x.channels[c].is_some(), y.channels[c].is_some(), "#{k} levels ch {c}"); }
+            }
+            (AdjustmentSpec::Curves(x), AdjustmentSpec::Curves(y)) => {
+                assert_eq!(x.points.len(), y.points.len(), "#{k} curves pts");
+                assert_eq!(x.channels[1].is_some(), y.channels[1].is_some());
+            }
+            (AdjustmentSpec::HueSat(x), AdjustmentSpec::HueSat(y)) => {
+                assert_eq!(x.colorize, y.colorize);
+                assert!(close(x.hue, y.hue) && close(x.lightness, y.lightness), "#{k} huesat master {x:?} vs {y:?}");
+                if x.colorize { assert!(close(x.colorize_sat, y.colorize_sat)); }
+                else { assert!(close(x.saturation, y.saturation)); }
+            }
+            (AdjustmentSpec::BrightnessContrast(x), AdjustmentSpec::BrightnessContrast(y)) => {
+                assert!(close(x.brightness, y.brightness) && close(x.contrast, y.contrast) && x.use_legacy == y.use_legacy);
+            }
+            (AdjustmentSpec::Exposure(x), AdjustmentSpec::Exposure(y)) => assert!(close(x.exposure, y.exposure) && close(x.offset, y.offset) && close(x.gamma, y.gamma)),
+            (AdjustmentSpec::BlackAndWhite(x), AdjustmentSpec::BlackAndWhite(y)) => {
+                assert!(close(x.red, y.red) && close(x.magenta, y.magenta) && x.use_tint == y.use_tint);
+                if x.use_tint { assert!(close(x.tint[0], y.tint[0]) && close(x.tint[2], y.tint[2])); }
+            }
+            (AdjustmentSpec::ColorBalance(x), AdjustmentSpec::ColorBalance(y)) => {
+                assert!(close(x.midtones[2], y.midtones[2]) && close(x.highlights[2], y.highlights[2]) && x.preserve_luminosity == y.preserve_luminosity);
+            }
+            (AdjustmentSpec::Vibrance(x), AdjustmentSpec::Vibrance(y)) => assert!(close(x.vibrance, y.vibrance) && close(x.saturation, y.saturation)),
+            (AdjustmentSpec::ChannelMixer(x), AdjustmentSpec::ChannelMixer(y)) => assert!(x.monochrome == y.monochrome && close(x.rows[0][0], y.rows[0][0]) && close(x.constant[2], y.constant[2])),
+            other => panic!("#{k} variant mismatch: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn solid_and_gradient_fill_blocks_round_trip() {
+        let mut b = PsdBuilder::new(4, 4);
+        let mut s1 = LayerSpec::new("纯色", 0, 0, 4, 4, PixelData::Rgba8(vec![128u8; 64]));
+        s1.extra_blocks.push(solid_fill_block([0.8, 0.3, 0.1]));
+        b.push_layer(s1);
+        let gs = GradientSpec {
+            kind: GradientKind::Radial, angle: 32.0, scale: 1.5, reverse: true, offset_x: 0.1, offset_y: -0.2,
+            stops: vec![(0.0, [1.0, 0.2, 0.1]), (0.5, [0.2, 0.8, 0.3]), (1.0, [0.05, 0.1, 0.4])],
+            opacity: vec![(0.0, 1.0), (0.5, 0.4), (1.0, 0.0)],
+        };
+        let mut s2 = LayerSpec::new("渐变", 0, 0, 4, 4, PixelData::Rgba8(vec![100u8; 64]));
+        s2.extra_blocks.push(gradient_fill_block(&gs));
+        b.push_layer(s2);
+        b.composite(PixelData::Rgba8(vec![128u8; 64]));
+        let bytes = b.to_bytes().unwrap();
+        let file = rust_motion_psd::PsdFile::from_bytes(&bytes).unwrap();
+        let l0 = &file.layer_info.as_ref().unwrap().layers[0];
+        let c = parse_solid_fill(l0).unwrap();
+        assert!((c[0] - 0.8).abs() < 0.01 && (c[1] - 0.3).abs() < 0.01, "{c:?}");
+        let l1 = &file.layer_info.as_ref().unwrap().layers[1];
+        let g2 = parse_gradient_fill(l1).expect("GdFl 块应可解析");
+        assert_eq!(g2.kind, GradientKind::Radial);
+        assert!((g2.angle - 32.0).abs() < 0.01 && (g2.scale - 1.5).abs() < 0.01 && g2.reverse);
+        assert_eq!(g2.stops.len(), 3);
+        assert!((g2.stops[1].1[1] - 0.8).abs() < 0.01, "中间色标绿色通道保持: {:?}", g2.stops);
+        assert_eq!(g2.opacity.len(), 3);
+        assert!((g2.opacity[1].1 - 0.4).abs() < 0.01 && (g2.opacity[2].1 - 0.0).abs() < 0.01);
     }
 }

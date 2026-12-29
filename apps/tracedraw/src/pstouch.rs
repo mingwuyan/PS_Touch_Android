@@ -189,6 +189,7 @@ struct LayerProps {
     fx: psd_composite::effects::LayerEffects,
     fx_enabled: bool,
     adjust: Option<psd_composite::adjustments::AdjustmentLayerData>,
+    fill: Option<psd_composite::paint::FillLayerData>,
     group_path: Vec<tracedraw_io::psd::GroupTag>,
 }
 
@@ -259,6 +260,8 @@ struct Layer {
     fx_enabled: bool,
     /// 非破坏调整图层参数（存在时本层作为后处理作用于下方图层，不绘制自身像素）
     adjust: Option<psd_composite::adjustments::AdjustmentLayerData>,
+    /// 非破坏动态填充图层参数（纯色/渐变；像素实时由参数渲染进 packed）
+    fill: Option<psd_composite::paint::FillLayerData>,
     /// 非破坏用户图层蒙版（挂在本层上，不增加图层行；原始像素 pixels 保持未蒙版）
     layer_mask: Option<psd_composite::masks::LayerMaskData>,
     /// 蒙版缩略图纹理缓存与脏标记（仅面板显示用）
@@ -339,10 +342,23 @@ impl Default for TextAttrs {
     }
 }
 
-/// 用户从手机本地导入的字体（持久化：App 文档目录 fonts/ 下，启动时扫描加载）
+/// 用户从手机本地导入或在线下载的字体（持久化：App 文档目录 fonts/ 下，启动时扫描加载）
 struct UserFont {
     name: String,
     font: std::sync::Arc<fontdue::Font>,
+    /// 字体文件内嵌的真实 PostScript 名（如 NotoSansSC-Bold），用于精确匹配与 PSD 字体名写回
+    ps_name: String,
+    family: String,
+    weight: u16,
+    path: std::path::PathBuf,
+}
+
+enum OnlineFontUiAction {
+    Enqueue { label: String, family: String, weight: u32, after: crate::online_fonts::AfterDownload },
+    SelectFont(usize),
+    ExportUser(usize),
+    DeleteUser(usize),
+    ImportLocal,
 }
 
 static USER_FONTS: std::sync::Mutex<Vec<UserFont>> = std::sync::Mutex::new(Vec::new());
@@ -378,44 +394,125 @@ fn ensure_user_fonts_loaded() {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("字体").to_string();
         // 已在盘上，直接注册不重写
-        if let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+        if let Ok(font) = fontdue::Font::from_bytes(bytes.clone(), fontdue::FontSettings::default()) {
             if let Ok(mut v) = USER_FONTS.lock() {
+                if v.iter().any(|f| f.path == path) { continue; }
+                let info = crate::online_fonts::font_face_info(&bytes);
+                let ps_name = info.as_ref().map(|i| i.ps_name.clone()).unwrap_or_else(|| name.clone());
+                let family = info.as_ref().map(|i| i.family.clone()).unwrap_or_default();
+                let weight = info.as_ref().map(|i| i.weight).unwrap_or(400);
+                let name = crate::online_fonts::font_display_label_zh(&family, weight as u32, &name);
                 let n = v.iter().filter(|f| f.name == name).count();
                 let display = if n > 0 { format!("{name} ({})", n + 1) } else { name };
-                v.push(UserFont { name: display, font: std::sync::Arc::new(font) });
+                v.push(UserFont { name: display, font: std::sync::Arc::new(font), ps_name, family, weight, path });
             }
         }
     }
 }
 
-/// 校验并注册字体字节（同时持久化到字体目录，重启后仍在）
-fn import_font_bytes(name: String, bytes: Vec<u8>) -> Result<String, String> {
-    // 魔数快检：TrueType 0x00010000 / OTTO / true / ttcf
-    let ok = bytes.len() > 12 && matches!(
-        [bytes[0], bytes[1], bytes[2], bytes[3]],
-        [0x00, 0x01, 0x00, 0x00]
-            | [b'O', b'T', b'T', b'O']
-            | [b't', b'r', b'u', b'e']
-            | [b't', b't', b'c', b'f']
-    );
-    if !ok {
+/// 注册字体字节并返回在 text_font_names() 中的全局索引（内置 3 个之后）。
+/// disk_stem 指定落盘主文件名；同磁盘路径的重复导入/下载原位更新，不重复追加，保证已有 font_idx 下标稳定。
+fn register_user_font(disk_stem: &str, display_name: &str, bytes: Vec<u8>) -> Result<usize, String> {
+    if !crate::online_fonts::is_sfnt_bytes(&bytes) {
         return Err("不是有效的字体文件（需要 ttf/otf）".into());
     }
     let font = fontdue::Font::from_bytes(bytes.clone(), fontdue::FontSettings::default())
         .map_err(|e| format!("字体解析失败：{e:?}"))?;
-    if let Some(dir) = user_fonts_dir() {
+    let info = crate::online_fonts::font_face_info(&bytes);
+    let (ps_name, family, weight) = match info {
+        Some(i) => (if i.ps_name.is_empty() { disk_stem.to_string() } else { i.ps_name }, i.family, i.weight),
+        None => (disk_stem.to_string(), String::new(), 400),
+    };    let path = if let Some(dir) = user_fonts_dir() {
         let _ = std::fs::create_dir_all(&dir);
-        let safe = crate::pstouch_io::safe_doc_name(&name);
-        let path = dir.join(format!("{safe}.ttf"));
-        let _ = std::fs::write(&path, &bytes);
+        let safe = crate::pstouch_io::safe_doc_name(disk_stem);
+        let p = dir.join(format!("{safe}.ttf"));
+        std::fs::write(&p, &bytes).map_err(|e| format!("保存字体文件失败：{e}"))?;
+        p
+    } else {
+        std::path::PathBuf::new()
+    };
+    let mut v = USER_FONTS.lock().map_err(|_| "字体列表锁定失败".to_string())?;
+    if !path.as_os_str().is_empty() {
+        if let Some(pos) = v.iter().position(|f| f.path == path) {
+            // 原位更新显示名与字体对象，保持下标不变
+            v[pos] = UserFont { name: display_name.to_string(), font: std::sync::Arc::new(font), ps_name, family, weight, path };
+            return Ok(TEXT_FONTS.len() + pos);
+        }
     }
-    if let Ok(mut v) = USER_FONTS.lock() {
-        let n = v.iter().filter(|f| f.name == name).count();
-        let display = if n > 0 { format!("{name} ({})", n + 1) } else { name.clone() };
-        v.push(UserFont { name: display.clone(), font: std::sync::Arc::new(font) });
-        return Ok(display);
+    let n = v.iter().filter(|f| f.name == display_name).count();
+    let display = if n > 0 { format!("{display_name} ({})", n + 1) } else { display_name.to_string() };
+    let user_pos = v.len();
+    v.push(UserFont { name: display, font: std::sync::Arc::new(font), ps_name, family, weight, path });
+    Ok(TEXT_FONTS.len() + user_pos)
+}
+
+/// 本地手动导入字体（保留传入的文件名显示习惯）
+fn import_font_bytes(name: String, bytes: Vec<u8>) -> Result<String, String> {
+    let idx = import_font_bytes_index(name.clone(), bytes)?;
+    Ok(text_font_names().get(idx).cloned().unwrap_or(name))
+}
+
+fn import_font_bytes_index(name: String, bytes: Vec<u8>) -> Result<usize, String> {
+    register_user_font(&name.clone(), &name, bytes)
+}
+
+/// 在线下载字体注册：以真实 PostScript 名落盘命名与去重，返回全局字体索引。
+fn register_online_font(display_label: &str, bytes: Vec<u8>) -> Result<usize, String> {
+    let info = crate::online_fonts::font_face_info(&bytes);
+    let stem = info.as_ref()
+        .map(|i| i.ps_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| display_label.to_string());
+    let family = info.as_ref().map(|i| i.family.as_str()).unwrap_or("");
+    let weight = info.as_ref().map(|i| i.weight).unwrap_or(400);
+    let zh_label = crate::online_fonts::font_display_label_zh(family, weight as u32, display_label);
+    register_user_font(&stem, &zh_label, bytes)
+}
+
+/// 某字体索引对应的稳定字体标识名：内置字体沿用原名；用户字体用真实 PostScript 名（PSD/PSDX 同源保存，重启后仍能精确找回）。
+fn font_name_for_index(fi: usize) -> String {
+    ensure_user_fonts_loaded();
+    if fi >= TEXT_FONTS.len() {
+        if let Ok(v) = USER_FONTS.lock() {
+            if let Some(u) = v.get(fi - TEXT_FONTS.len()) {
+                if !u.ps_name.is_empty() { return u.ps_name.clone(); }
+            }
+        }
     }
-    Err("字体注册失败".into())
+    text_font_names().get(fi).cloned().unwrap_or_default()
+}
+
+fn builtin_font_face_info(idx: usize) -> Option<crate::online_fonts::FontFaceInfo> {
+    static CACHE: std::sync::OnceLock<[Option<crate::online_fonts::FontFaceInfo>; 3]> = std::sync::OnceLock::new();
+    let arr = CACHE.get_or_init(|| [
+        crate::online_fonts::font_face_info(CJK_FONT),
+        crate::online_fonts::font_face_info(SELAWIK),
+        crate::online_fonts::font_face_info(SELAWIK_BOLD),
+    ]);
+    arr.get(idx).cloned().flatten()
+}
+
+/// 按字体名（PSD 的 PostScript 名或 PSDX 保存的字体标识）在本地字体中找最佳匹配：
+/// 返回 `(最佳全局索引, 是否达到同族/精确匹配阈值)`。阈值 70 用于判定「本地是否已具备该字体」。
+fn best_font_index_for_name(target: &str) -> (usize, bool) {
+    ensure_user_fonts_loaded();
+    if target.trim().is_empty() { return (0, false); }
+    let mut best_idx = 0usize;
+    let mut best_score = 0u32;
+    for i in 0..TEXT_FONTS.len() {
+        let meta = builtin_font_face_info(i);
+        let (ps, fam) = meta.map(|m| (m.ps_name, m.family)).unwrap_or_else(|| (text_font_names()[i].clone(), String::new()));
+        let s = crate::online_fonts::match_font_score(target, "", &ps, &fam);
+        if s > best_score { best_score = s; best_idx = i; }
+    }
+    if let Ok(v) = USER_FONTS.lock() {
+        for (i, u) in v.iter().enumerate() {
+            let s = crate::online_fonts::match_font_score(target, "", &u.ps_name, &u.family);
+            if s > best_score { best_score = s; best_idx = TEXT_FONTS.len() + i; }
+        }
+    }
+    // 精确 PS 名相等（100+）或同族（70+）视为本地已有该字体；低分模糊只作回退显示索引
+    (best_idx, best_score >= 70)
 }
 
 /// 当前字体清单（内置 3 + 用户导入）
@@ -594,6 +691,7 @@ impl Layer {
             fx: psd_composite::effects::LayerEffects::default(),
             fx_enabled: true,
             adjust: None,
+            fill: None,
             layer_mask: None,
             mask_thumb: None,
             mask_thumb_dirty: true,
@@ -1017,6 +1115,15 @@ pub struct PSTouchApp {
     text_warp_amp: f32,
     /// 从手机本地导入字体：文件选择进行中
     pending_pick_font: bool,
+    /// 在线字体库弹窗开关与搜索条件/字重选择
+    online_fonts_open: bool,
+    online_font_tab: u8,
+    online_font_search: String,
+    online_font_zh_only: bool,
+    online_font_weight_sel: std::collections::HashMap<String, u32>,
+    /// 已发起 SAF 字体导出、等待系统返回保存位置的 (文件名, 字体字节)
+    pending_font_export: Option<(String, Vec<u8>)>,
+    confirm_delete_font: Option<usize>,
     /// 文字实时预览纹理（编辑面板打开期间叠加在画布上；应用才落盘——实时预览铁律）。
     /// 只存**文字小位图**（tw×th），画布按锚点/缩放映射显示——旧实现上传整张文档
     /// 大小纹理，大文档每次刷新数 MB~数十 MB GPU 上传（真机卡顿次因）
@@ -1194,6 +1301,8 @@ pub struct PSTouchApp {
     layer_fx_open: bool,
     /// 调整图层参数窗口（底部弹出）
     adjust_layer_open: bool,
+    fill_layer_open: bool,
+    add_layer_pick_adjust: bool,
     /// 色相/饱和度面板当前编辑的色带（0=主参数，1..=6=红黄绿青蓝品红）
     adjust_huesat_band: usize,
     /// 添加图层面板
@@ -1721,6 +1830,13 @@ impl PSTouchApp {
             text_warp: 0,
             text_warp_amp: 0.35,
             pending_pick_font: false,
+            online_fonts_open: false,
+            online_font_tab: 0,
+            online_font_search: String::new(),
+            online_font_zh_only: false,
+            online_font_weight_sel: std::collections::HashMap::new(),
+            pending_font_export: None,
+            confirm_delete_font: None,
             text_preview_tex: None,
             text_preview_anchor: [0.0, 0.0],
             text_preview_size: [0.0, 0.0],
@@ -1818,6 +1934,8 @@ impl PSTouchApp {
             collapsed_groups: Vec::new(),
             layer_fx_open: false,
             adjust_layer_open: false,
+            fill_layer_open: false,
+            add_layer_pick_adjust: false,
             adjust_huesat_band: 0,
             add_layer_open: false,
             material_lib_open: false,
@@ -2529,7 +2647,7 @@ impl PSTouchApp {
             self.interactive_dirty = false;
             return;
         }
-        let panel_open = self.layer_info_open || self.layer_fx_open || self.adjust_layer_open;
+        let panel_open = self.layer_info_open || self.layer_fx_open || self.adjust_layer_open || self.fill_layer_open;
         let wrong_layer = self.preview_comp.as_ref().map_or(false, |p| p.layer != self.current_layer);
         if !panel_open || wrong_layer {
             self.finish_interactive_preview_now(ctx);
@@ -2609,12 +2727,14 @@ impl PSTouchApp {
                 styled_low.push(raw_small);
             }
         }
+        let merged_adjs: Vec<Option<psd_composite::adjustments::AdjustmentLayerData>> =
+            self.layers.iter().map(adj_with_host_mask).collect();
         let stack: Vec<psd_composite::CompositeLayer<'_>> = self.layers.iter().enumerate().map(|(i, l)| {
             psd_composite::CompositeLayer {
                 rgba: styled_low.get(i).map_or(&[][..], |b| b.as_slice()),
                 alpha: l.alpha, mode: l.blend, visible: layer_eff_visible(l), clipped: l.clipped,
                 skip: Some(i) == self.text_edit_layer,
-                adjustment: l.adjust.as_ref(),
+                adjustment: merged_adjs[i].as_ref().or(l.adjust.as_ref()),
                 isolation: Self::isolated_group_of(&self.layers, i),
                 group_mode: Self::group_mode_of(&self.layers, i),
                 group_alpha: Self::group_alpha_of(&self.layers, i),
@@ -2717,7 +2837,7 @@ impl PSTouchApp {
         indices.iter().filter_map(|&i| self.layers.get(i).map(|l| LayerProps {
             idx: i, layer_mask: l.layer_mask.clone(), visible: l.visible, alpha: l.alpha, blend: l.blend,
             clipped: l.clipped, fx: l.fx.clone(), fx_enabled: l.fx_enabled,
-            adjust: l.adjust.clone(), group_path: l.group_path.clone(),
+            adjust: l.adjust.clone(), fill: l.fill.clone(), group_path: l.group_path.clone(),
         })).collect()
     }
 
@@ -2729,6 +2849,11 @@ impl PSTouchApp {
                 l.visible = p.visible; l.alpha = p.alpha; l.blend = p.blend;
                 l.clipped = p.clipped; l.fx = p.fx.clone();
                 l.fx_enabled = p.fx_enabled; l.adjust = p.adjust.clone();
+                let fill_changed = l.fill != p.fill;
+                l.fill = p.fill.clone();
+                if fill_changed && l.fill.is_some() {
+                    render_fill_into_layer(l);
+                }
                 l.group_path = p.group_path.clone();
             }
         }
@@ -2994,6 +3119,7 @@ impl PSTouchApp {
         self.brush_opts_open = false;
         self.layer_fx_open = false;
         self.adjust_layer_open = false;
+        self.fill_layer_open = false;
         self.color_open = false;
         self.fx_brush_pick_open = false;
         self.fx_param_open = None;
@@ -3107,6 +3233,8 @@ impl PSTouchApp {
         self.group_drag = None;
         self.layer_drag = None;
         self.layer_reveal_pending = false;
+        self.online_fonts_open = false;
+        self.pending_font_export = None;
         if let Some(mut c) = self.gpu_comp.take() {
             if let Some(rs) = self.wgpu_state.as_ref() { c.release_native(rs); }
         }
@@ -3501,6 +3629,7 @@ impl PSTouchApp {
                 nl.blend = il.blend.min(psd_composite::BLEND_COUNT - 1);
                 nl.clipped = il.clipped;
                 nl.fx = il.fx;
+                nl.fill = il.fill.clone();
                 nl.adjust = il.adjustment;
                 nl.layer_mask = il.layer_mask;
                 nl.group_path = il.groups;
@@ -3510,12 +3639,10 @@ impl PSTouchApp {
                 }
                 nl.text_font_name = il.text.as_ref().map(|t| t.font_name.clone()).filter(|s| !s.is_empty());
                 nl.text = il.text.as_ref().map(|t| {
-                    let fname = t.font_name.to_ascii_lowercase();
-                    let font_idx = if fname.is_empty() { 0 } else {
-                        text_font_names().iter().position(|n| {
-                            let nn = n.to_ascii_lowercase();
-                            nn == fname || (fname.len() >= 4 && nn.contains(&fname))
-                        }).unwrap_or(0)
+                    let font_idx = if t.font_name.trim().is_empty() {
+                        0
+                    } else {
+                        best_font_index_for_name(&t.font_name).0
                     };
                     let attrs = TextAttrs {
                         color: t.color, bold: t.bold, italic: t.italic, align: t.align,
@@ -3688,18 +3815,15 @@ impl PSTouchApp {
             nl.blend = il.blend.min(psd_composite::BLEND_COUNT - 1);
             nl.clipped = il.clipped;
             nl.fx = il.fx;
-            nl.adjust = il.adjustment;
+            nl.fill = il.fill.clone();
+                nl.adjust = il.adjustment;
             nl.layer_mask = il.layer_mask;
             nl.text_font_name = il.text.as_ref().map(|t| t.font_name.clone()).filter(|s| !s.is_empty());
             nl.text = il.text.as_ref().map(|t| {
-                let fname = t.font_name.to_ascii_lowercase();
-                let font_idx = if fname.is_empty() {
+                let font_idx = if t.font_name.trim().is_empty() {
                     0
                 } else {
-                    text_font_names().iter().position(|n| {
-                        let nn = n.to_ascii_lowercase();
-                        nn == fname || (fname.len() >= 4 && nn.contains(&fname))
-                    }).unwrap_or(0)
+                    best_font_index_for_name(&t.font_name).0
                 };
                 let attrs = TextAttrs {
                     color: t.color,
@@ -3946,7 +4070,7 @@ impl PSTouchApp {
         let extras: Vec<pstouch_io::PsdxLayerExtra> = self.layers.iter().map(|layer| {
             let text = layer.text.as_ref().map(|(txt, px, attrs, fi)| {
                 psd_composite::text::TextLayerData {
-                    text: txt.clone(), font_name: layer.text_font_name.clone().unwrap_or_else(|| text_font_names().get(*fi).cloned().unwrap_or_default()),
+                    text: txt.clone(), font_name: layer.text_font_name.clone().unwrap_or_else(|| font_name_for_index(*fi)),
                     font_size: *px, color: attrs.color, bold: attrs.bold, italic: attrs.italic,
                     align: attrs.align, line_spacing: attrs.line_spacing, letter_spacing: attrs.letter_spacing,
                     wrap_w: attrs.wrap_w, anchor: attrs.pos.unwrap_or([0.0, 0.0]), runs: layer.text_runs.clone(),
@@ -3955,6 +4079,7 @@ impl PSTouchApp {
             pstouch_io::PsdxLayerExtra {
                 text, fx: layer.fx.clone(), clipped: layer.clipped,
                 adjustment: layer.adjust.clone(),
+                fill: layer.fill.clone(),
                 layer_mask: layer.layer_mask.as_ref().map(pstouch_io::PsdxLayerMaskExtra::from_mask),
                 groups: layer.group_path.iter().map(|g| pstouch_io::PsdxGroupTag {
                     id: g.id, name: g.name.clone(), visible: g.visible,
@@ -4054,7 +4179,7 @@ impl PSTouchApp {
                         wrap_w: attrs.wrap_w,
                         pos: attrs.pos.unwrap_or([0.0, 0.0]),
                         font_name: layer.text_font_name.clone().unwrap_or_else(|| {
-                            text_font_names().get(*fi).cloned().unwrap_or_default()
+                            font_name_for_index(*fi)
                         }),
                         runs: layer.text_runs.clone(),
                     }
@@ -4076,7 +4201,7 @@ impl PSTouchApp {
                     opacity: (l.alpha * 255.0).round().clamp(0.0, 255.0) as u8,
                     visible: l.visible, blend: l.blend, clipped: l.clipped,
                     text: text_datas[k].as_ref(), groups: &l.group_path,
-                 user_mask: l.layer_mask.as_ref() }
+                 user_mask: l.layer_mask.as_ref(), adjustment: None, fill: l.fill.as_ref() }
             }).collect();
             let psd = tracedraw_io::psd::layers_to_psd_tight(doc_w() as u32, doc_h() as u32, 72.0, &exp, comp_buf).unwrap_or_default();
             log::info!("PSD tight export: {} layers, {} bytes, {} ms", exp.len(), psd.len(), t0.elapsed().as_millis());
@@ -4084,7 +4209,7 @@ impl PSTouchApp {
             return Some((psd, "psd"));
         }
 
-        // 含调整层的 PSD 导出保留原「调整结果烘焙进下方图层」路径。
+        // 含调整层的 PSD 导出：12 种标准调整层写原生参数块独立成层，不烘入下方像素。
         let fresh_buf = if self.preview_comp.is_some() || self.doc_dirty || self.gpu_doc_stale { Some(self.compute_full_composite_now()) } else { None };
         let comp_buf: &[u8] = fresh_buf.as_deref().unwrap_or(self.doc_buf.as_slice());
         if format == ExportFormat::Psd {
@@ -4092,17 +4217,23 @@ impl PSTouchApp {
             let mut exp_layers: Vec<ExportLayer> = Vec::new();
             for layer in &self.layers {
                 if let Some(adj) = &layer.adjust {
-                    if layer_eff_visible(layer) && layer.alpha > 0.0 {
-                        for below in &mut exp_layers {
-                            let mut adj_buf = below.rgba.clone();
-                            psd_composite::adjustments::apply_adjustment_rgba(&mut adj_buf, &adj.spec);
-                            psd_composite::adjustments::blend_adjusted_onto(&mut below.rgba, &adj_buf, 0, layer.alpha, &adj.mask);
-                        }
-                    }
+                    let groups: Vec<tracedraw_io::psd::GroupTag> = layer.group_path.iter().map(|g| {
+                        let mut c = g.clone();
+                        c.open = !self.collapsed_groups.contains(&g.id);
+                        c
+                    }).collect();
+                    exp_layers.push(ExportLayer {
+                        adjustment: Some(adj.clone()), fill: None,
+                        name: layer.name.clone(), rgba: vec![0u8; doc_w() * doc_h() * 4],
+                        opacity: (layer.alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+                        visible: layer_eff_visible(layer), blend: layer.blend, clipped: layer.clipped,
+                        user_mask: layer.layer_mask.clone(), groups, text: None,
+                    });
                     continue;
                 }
                 let buf = styled_layer_pixels(layer, rasterize_layer(layer));
                 exp_layers.push(ExportLayer {
+                    adjustment: None, fill: layer.fill.clone(),
                     name: layer.name.clone(), rgba: buf,
                     opacity: (layer.alpha * 255.0).round().clamp(0.0, 255.0) as u8,
                     visible: layer.visible, blend: layer.blend, clipped: layer.clipped, user_mask: layer.layer_mask.clone(),
@@ -4117,7 +4248,7 @@ impl PSTouchApp {
                             bold: attrs.bold, italic: attrs.italic, align: attrs.align,
                             line_spacing: attrs.line_spacing, letter_spacing: attrs.letter_spacing,
                             wrap_w: attrs.wrap_w, pos: attrs.pos.unwrap_or([0.0, 0.0]),
-                            font_name: layer.text_font_name.clone().unwrap_or_else(|| text_font_names().get(*fi).cloned().unwrap_or_default()),
+                            font_name: layer.text_font_name.clone().unwrap_or_else(|| font_name_for_index(*fi)),
                             runs: layer.text_runs.clone(),
                         }
                     }),
@@ -4424,6 +4555,8 @@ impl PSTouchApp {
                 }
             })
             .collect();
+        let merged_adjs: Vec<Option<psd_composite::adjustments::AdjustmentLayerData>> =
+            self.layers.iter().map(adj_with_host_mask).collect();
         let stack: Vec<psd_composite::CompositeLayer<'_>> = self
             .layers
             .iter()
@@ -4435,7 +4568,7 @@ impl PSTouchApp {
                 visible: layer_eff_visible(l),
                 clipped: l.clipped,
                 skip: skip_text_edit && Some(i) == self.text_edit_layer,
-                adjustment: l.adjust.as_ref(),
+                adjustment: merged_adjs[i].as_ref().or(l.adjust.as_ref()),
                 isolation: Self::isolated_group_of(&self.layers, i),
                 group_mode: Self::group_mode_of(&self.layers, i),
                 group_alpha: Self::group_alpha_of(&self.layers, i),
@@ -8550,6 +8683,11 @@ impl PSTouchApp {
         self.transform_stack_fp = None;
         self.transform_tex_dirty = true;
         self.browse_frame = None;
+        // 浏览「独显」只是查看过滤：进入变换时自动退出独显，恢复全部图层正常合成预览，
+        // 避免底图残留独显纹理或「按图层效果」全栈预览与独显叠出两套画面。
+        self.browse_solo = false;
+        self.browse_solo_tex = None;
+        self.browse_solo_dirty = false;
         self.mark_dirty();
         self.say("内容已取出，拖动框缩放/旋转，控制条应用");
     }
@@ -9650,7 +9788,7 @@ impl PSTouchApp {
             attrs.pos = Some([ox as f32, oy as f32]);
             self.layers[li].text = Some((text.clone(), px, attrs, font_idx));
             if self.text_font_changed || self.layers[li].text_font_name.is_none() {
-                self.layers[li].text_font_name = text_font_names().get(font_idx).cloned();
+                self.layers[li].text_font_name = Some(font_name_for_index(font_idx));
             }
             self.text_font_changed = false;
             self.layers[li].text_runs = self.text_runs.clone();
@@ -9684,7 +9822,11 @@ impl PSTouchApp {
     fn retext_layer(&mut self, li: usize, text: &str) {
         let text = text.trim().to_string();
         if text.is_empty() { return; }
-        let Some((_, px, attrs, font_idx)) = self.layers[li].text.clone() else { return };
+        let Some((_, px, attrs, saved_font_idx)) = self.layers[li].text.clone() else { return };
+        // 用持久化的 text_font_name 反查当前字体下标，避免重启按文件名重排后旧索引错位串字体
+        let font_idx = self.layers[li].text_font_name.as_deref()
+            .and_then(|n| { let (i, ok) = best_font_index_for_name(n); if ok { Some(i) } else { None } })
+            .unwrap_or(saved_font_idx);
         let color = Color32::from_rgb(attrs.color[0], attrs.color[1], attrs.color[2]);
         let (tb, tw, th) = self.rasterize_text(&text, px, color, attrs, font_idx);
         let (w, h) = (doc_w(), doc_h());
@@ -9999,13 +10141,474 @@ impl PSTouchApp {
     }
 
     /// 从字体文件路径导入（桌面）；Android 走 import_font_bytes（字节）
+    // ───────────── 在线字体库（搜索 / 下载 / 缺字补齐 / 导出） ─────────────
+
+    /// 每帧驱动下载结果：下载字节回主线程统一落盘注册，按需自动切编辑器字体或批量重排缺字图层。
+    fn poll_online_fonts(&mut self) {
+        for job in crate::online_fonts::take_finished_jobs() {
+            match job.bytes {
+                Ok(bytes) => match register_online_font(&job.label, bytes) {
+                    Ok(font_idx) => match job.after {
+                        crate::online_fonts::AfterDownload::SelectInEditor => {
+                            self.text_font_idx = font_idx;
+                            self.text_font_changed = true;
+                            self.text_preview_dirty = true;
+                            self.say(format!("字体「{}」已下载并设为当前字体", job.label));
+                        }
+                        crate::online_fonts::AfterDownload::ApplyToLayers(lis) => {
+                            let n = self.apply_downloaded_font_to_layers(&lis, font_idx);
+                            if n > 0 {
+                                self.say(format!("已下载「{}」并替换 {n} 个文字图层（可撤销）", job.label));
+                            } else {
+                                self.say(format!("字体「{}」已下载到字体库", job.label));
+                            }
+                        }
+                    },
+                    Err(e) => self.say(format!("字体下载后注册失败：{e}")),
+                },
+                Err(e) => self.say(format!("「{}」下载失败：{e}", job.label)),
+            }
+        }
+    }
+
+    /// 用新下载的字体重排指定文字图层（保留原文字内容、字号、样式与左上角锚点位置），合并为一次撤销。
+    fn apply_downloaded_font_to_layers(&mut self, lis: &[usize], font_idx: usize) -> usize {
+        let valid: Vec<usize> = lis.iter().copied()
+            .filter(|&li| li < self.layers.len() && self.layers[li].text.is_some())
+            .collect();
+        if valid.is_empty() { return 0; }
+        let ps_name = font_name_for_index(font_idx);
+        let before = self.capture();
+        let mut changed = 0usize;
+        for li in valid {
+            let Some((txt, px, attrs, _)) = self.layers[li].text.clone() else { continue };
+            let color = Color32::from_rgb(attrs.color[0], attrs.color[1], attrs.color[2]);
+            let (tb, tw, th) = self.rasterize_text(&txt, px, color, attrs, font_idx);
+            let (w, h) = (doc_w(), doc_h());
+            let centered = [((w as i64 - tw as i64) / 2).max(0) as f32, ((h as i64 - th as i64) / 2).max(0) as f32];
+            let anchor = attrs.pos.unwrap_or(centered);
+            let ox = (anchor[0].round() as i64).clamp(0, w as i64) as usize;
+            let oy = (anchor[1].round() as i64).clamp(0, h as i64) as usize;
+            let mut out = vec![0u8; w * h * 4];
+            let copy_w = if ox < w { tw.min(w - ox) } else { 0 };
+            let copy_h = if oy < h { th.min(h - oy) } else { 0 };
+            for y in 0..copy_h {
+                let s = y * tw * 4;
+                let d = ((oy + y) * w + ox) * 4;
+                out[d..d + copy_w * 4].copy_from_slice(&tb[s..s + copy_w * 4]);
+            }
+            self.layers[li].strokes.clear();
+            self.layers[li].baked = Some(out);
+            self.layers[li].text = Some((txt, px, attrs, font_idx));
+            self.layers[li].text_font_name = Some(ps_name.clone());
+            self.mark_layer_pixels_dirty(li);
+            changed += 1;
+        }
+        if changed > 0 {
+            self.mark_composite_dirty();
+            self.push_undo("补齐缺失字体", before);
+            if self.text_open { self.text_preview_dirty = true; }
+        }
+        changed
+    }
+
+    /// 当前文档中本地缺失（无精确/同族匹配）的字体：PS 名 -> 使用该字体的文字图层索引列表。
+    fn missing_fonts_in_doc(&self) -> Vec<(String, Vec<usize>)> {
+        let mut map: std::collections::BTreeMap<String, (String, Vec<usize>)> = std::collections::BTreeMap::new();
+        for (li, l) in self.layers.iter().enumerate() {
+            let Some(name) = l.text_font_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            if l.text.is_none() { continue; }
+            if !best_font_index_for_name(name).1 {
+                let k = crate::online_fonts::normalize_font_key(name);
+                let e = map.entry(k).or_insert_with(|| (name.to_string(), Vec::new()));
+                if !e.1.contains(&li) { e.1.push(li); }
+            }
+        }
+        map.into_values().collect()
+    }
+
+    /// 为缺失的 PostScript 字体名找在线目录中可下载的家族与匹配字重；返回 (目录项, 字重, 是否近似替代)。
+    fn online_candidate_for_missing(&self, ps_name: &str) -> Option<(&'static crate::online_fonts::CatalogItem, u32, bool)> {
+        use crate::online_fonts as of;
+        let cat = of::catalog();
+        let lower = ps_name.to_ascii_lowercase();
+        let want_w = of::weight_from_font_name(ps_name);
+        let closest_w = |item: &crate::online_fonts::CatalogItem| -> u32 {
+            let target = want_w.unwrap_or(400);
+            item.weights.iter().copied().min_by_key(|w| (*w as i64 - target as i64).unsigned_abs()).unwrap_or(400)
+        };
+        let is_cjk_sans_approx = ["pingfang", "microsoftyahei", "msyh", "heiti", "hiragino", "harmonyos", "misans", "notosanscjk", "sourcehansansscn", "sourcehansanssc", "adobeheiti"]
+            .iter().any(|k| lower.contains(k));
+        let is_cjk_serif_approx = ["simsun", "nsimsun", "songti", "sourcehanserif", "notoserifcjk"]
+            .iter().any(|k| lower.contains(k));
+        if lower.contains("kaiti") || lower.contains("stkaiti") {
+            if let Some(it) = cat.iter().find(|i| i.id == "lxgw-wenkai-tc") {
+                return Some((it, closest_w(it), true));
+            }
+        }
+        if is_cjk_sans_approx {
+            if let Some(it) = cat.iter().find(|i| i.id == "noto-sans-sc") {
+                return Some((it, closest_w(it), true));
+            }
+        }
+        if is_cjk_serif_approx {
+            if let Some(it) = cat.iter().find(|i| i.id == "noto-serif-sc") {
+                return Some((it, closest_w(it), true));
+            }
+        }
+        // 同族精确匹配：目录 family 规范化键 == 缺失字体族名键，或互为前缀（思源/Noto 命名差异已走上面的映射）
+        let base = of::family_base_key(ps_name);
+        if !base.is_empty() {
+            if let Some(it) = cat.iter().find(|i| {
+                let fam = of::normalize_font_key(&i.family);
+                fam == base || (base.len() >= 6 && fam.starts_with(&base))
+            }) {
+                return Some((it, closest_w(it), false));
+            }
+        }
+        None
+    }
+
+    /// 在编辑器中选用某本地字体（只更新编辑器实时预览参数，不直接落盘覆盖图层像素）。
+    fn select_font_index_in_editor(&mut self, font_idx: usize) {
+        let names = text_font_names();
+        if font_idx >= names.len() { return; }
+        self.text_font_idx = font_idx;
+        self.text_font_changed = true;
+        self.text_preview_dirty = true;
+        if self.text_open && self.text_edit_layer.is_some() {
+            self.say(format!("已切换字体为「{}」，点「应用」写入图层", names[font_idx]));
+        } else if self.layers.get(self.current_layer).and_then(|l| l.text.as_ref()).is_some() {
+            self.open_text_editor_layer(self.current_layer);
+            self.text_font_idx = font_idx;
+            self.text_font_changed = true;
+            self.text_preview_dirty = true;
+            self.say(format!("已选用「{}」，点「应用」确认换字体", names[font_idx]));
+        } else {
+            self.text_open = true;
+            self.say(format!("已选用字体「{}」，输入文字即可使用", names[font_idx]));
+        }
+        self.online_fonts_open = false;
+    }
+
+    fn export_user_font(&mut self, user_pos: usize) {
+        let (path, stem) = {
+            ensure_user_fonts_loaded();
+            let Ok(v) = USER_FONTS.lock() else { return };
+            let Some(u) = v.get(user_pos) else { return };
+            (u.path.clone(), if u.ps_name.is_empty() { u.name.clone() } else { u.ps_name.clone() })
+        };
+        if path.as_os_str().is_empty() {
+            self.say("该字体没有可导出的缓存文件（可重新下载或导入一次）");
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.say("读取字体缓存文件失败，文件可能已被清理");
+            return;
+        };
+        let fname = format!("{stem}.ttf");
+        match pstouch_io::export_font_to_file(&fname, &bytes) {
+            Some(Ok(p)) => self.say(format!("字体已导出：{}（其它 App 可直接导入此 ttf）", p.display())),
+            Some(Err(e)) => self.say(format!("导出字体失败：{e}")),
+            None => {
+                self.pending_font_export = Some((fname, bytes));
+                self.say("请在系统弹窗中选择字体保存位置（如「下载」目录）");
+            }
+        }
+    }
+
+    /// 删除一款已下载/已导入的用户字体：删除缓存文件、移出注册表，
+    /// 并同步修正当前编辑器与所有文字层的字体下标，避免后续字体下标错位串字体。
+    fn delete_user_font(&mut self, user_pos: usize) {
+        ensure_user_fonts_loaded();
+        let removed = {
+            let Ok(mut v) = USER_FONTS.lock() else { return };
+            if user_pos >= v.len() { return }
+            v.remove(user_pos)
+        };
+        if !removed.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&removed.path);
+        }
+        let removed_gi = TEXT_FONTS.len() + user_pos;
+        let remap = |fi: usize| -> usize {
+            if fi == removed_gi { 0 } else if fi > removed_gi { fi - 1 } else { fi }
+        };
+        let new_cur = remap(self.text_font_idx);
+        if new_cur != self.text_font_idx {
+            self.text_font_idx = new_cur;
+            self.text_font_changed = true;
+        }
+        let mut affected_layers = 0usize;
+        for l in &mut self.layers {
+            if let Some(t) = &mut l.text {
+                let old = t.3;
+                let ni = remap(old);
+                if ni != old {
+                    t.3 = ni;
+                    if old == removed_gi {
+                        // 原图层像素保持不变；后续重新编辑文字时使用回退的默认字体
+                        l.text_font_name = None;
+                        affected_layers += 1;
+                    }
+                }
+            }
+        }
+        self.confirm_delete_font = None;
+        if affected_layers > 0 {
+            self.say(format!("已删除字体「{}」，{} 个引用它的文字层后续编辑将用默认字体（原像素不变）", removed.name, affected_layers));
+        } else {
+            self.say(format!("已删除字体「{}」", removed.name));
+        }
+    }
+
+    fn online_fonts_window(&mut self, ctx: &egui::Context) {
+        if !self.online_fonts_open { return; }
+        let screen = ctx.content_rect();
+        let mut window_open = true;
+        let mut close_by_button = false;
+        let mut actions: Vec<OnlineFontUiAction> = Vec::new();
+
+        // 预先收集不可变快照，避免闭包内借用冲突
+        let missing = self.missing_fonts_in_doc();
+        let user_fonts_snap: Vec<(usize, String, String, f64)> = {
+            ensure_user_fonts_loaded();
+            USER_FONTS.lock().map(|v| v.iter().enumerate().map(|(i, u)| {
+                let mb = std::fs::metadata(&u.path).map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
+                (i, u.name.clone(), u.ps_name.clone(), mb)
+            }).collect()).unwrap_or_default()
+        };
+        // 本地用户字体按 (family, weight) 查询索引，方便在线列表显示「已下载·选用」
+        let local_family_weight: Vec<(String, u32, usize)> = {
+            USER_FONTS.lock().map(|v| v.iter().enumerate().map(|(i, u)| {
+                (crate::online_fonts::normalize_font_key(&u.family), u.weight as u32, TEXT_FONTS.len() + i)
+            }).collect()).unwrap_or_default()
+        };
+
+        let tab = self.online_font_tab;
+        let mut win = Self::fit_window(ctx, "字体库（在线搜索下载 / 导入·导出·删除管理）");
+        win = win.open(&mut window_open).default_width((screen.width() * 0.90).max(280.0));
+        win.show(ctx, |ui| {
+            // 顶部两个大标签页：导出/删除不再被 80 条搜索结果压在底下
+            ui.horizontal(|ui| {
+                let b0 = egui::Button::new(egui::RichText::new("在线搜索下载").strong())
+                    .fill(if tab == 0 { Color32::from_rgb(46, 104, 190) } else { Color32::from_rgb(42, 46, 54) })
+                    .min_size(egui::vec2(self.sw(120.0), self.sw(32.0)));
+                if ui.add(b0).clicked() { self.online_font_tab = 0; }
+                let title1 = format!("已下载/导入管理 ({})", user_fonts_snap.len());
+                let b1 = egui::Button::new(egui::RichText::new(title1).strong())
+                    .fill(if tab == 1 { Color32::from_rgb(46, 104, 190) } else { Color32::from_rgb(42, 46, 54) })
+                    .min_size(egui::vec2(self.sw(150.0), self.sw(32.0)));
+                if ui.add(b1).clicked() { self.online_font_tab = 1; }
+            });
+            let running = crate::online_fonts::active_job_count();
+            if running > 0 {
+                ui.label(egui::RichText::new(format!("后台正在下载 {running} 项字体…（可继续浏览或关闭窗口，下好自动入库）")).color(Color32::from_rgb(120, 210, 245)).small());
+            }
+            ui.separator();
+
+            let body_h = (screen.height() - 175.0).max(220.0);
+            if self.online_font_tab == 1 {
+                // ══ 标签页二：导入 / 导出 / 删除 / 选用 ══
+                egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("＋ 导入本地字体文件（.ttf / .otf）").strong())
+                        .fill(Color32::from_rgb(44, 112, 82))
+                        .min_size(egui::vec2(ui.available_width(), self.sw(36.0)))).clicked() {
+                        actions.push(OnlineFontUiAction::ImportLocal);
+                    }
+                    ui.label(egui::RichText::new("导入、导出、删除都在这里：「导出」把字体存成 .ttf 给其他 App 用；「删除」移除本机字体文件。").small().color(Color32::from_gray(185)));
+                    ui.separator();
+                    ui.label(egui::RichText::new(format!("已下载 / 已导入字体（{} 款）", user_fonts_snap.len())).strong());
+                    for (u_pos, name, ps_name, mb) in &user_fonts_snap {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.label(egui::RichText::new(if ps_name != name && !ps_name.is_empty() { format!("{name}（{ps_name}）") } else { name.clone() }).small());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(if *mb > 0.0 { format!("{mb:.1} MB") } else { "已缓存".to_string() }).small().color(Color32::from_gray(175)));
+                                if ui.button("选用").clicked() {
+                                    actions.push(OnlineFontUiAction::SelectFont(TEXT_FONTS.len() + *u_pos));
+                                }
+                                if ui.button("导出字体 .ttf").clicked() {
+                                    actions.push(OnlineFontUiAction::ExportUser(*u_pos));
+                                }
+                                if self.confirm_delete_font == Some(*u_pos) {
+                                    if ui.button(egui::RichText::new("确认删除").color(Color32::from_rgb(255, 120, 110))).clicked() {
+                                        actions.push(OnlineFontUiAction::DeleteUser(*u_pos));
+                                    }
+                                    if ui.small_button("取消").clicked() {
+                                        self.confirm_delete_font = None;
+                                    }
+                                } else if ui.button("删除").clicked() {
+                                    self.confirm_delete_font = Some(*u_pos);
+                                }
+                            });
+                        });
+                    }
+                    if user_fonts_snap.is_empty() {
+                        ui.label(egui::RichText::new("还没有下载或导入额外字体：点上方绿色按钮导入本地 TTF，或去「在线搜索下载」标签页下载。").small());
+                    }
+                });
+            } else {
+                // ══ 标签页一：在线搜索下载与缺字补齐 ══
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("搜索").strong());
+                    let edit_w = (ui.available_width() - self.sw(120.0)).max(100.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.online_font_search)
+                        .hint_text("中文别名或英文名，如：思源、站酷、Inter")
+                        .desired_width(edit_w));
+                    ui.checkbox(&mut self.online_font_zh_only, "只看中文");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for kw in ["思源", "站酷", "书法", "手写", "楷", "Inter", "Roboto", "Montserrat"] {
+                        if ui.small_button(kw).clicked() {
+                            self.online_font_search = kw.to_string();
+                        }
+                    }
+                    if ui.small_button("清空").clicked() { self.online_font_search.clear(); }
+                });
+
+                egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
+                    // 一、当前文档缺失字体补齐
+                    if !missing.is_empty() {
+                        ui.label(egui::RichText::new(format!("当前文档缺失字体（{} 种）", missing.len())).strong().color(Color32::from_rgb(245, 196, 110)));
+                        ui.label(egui::RichText::new("原版多为商业字体时提供开源免费可商用近似替代；点「下载替换」后用新字体重排并支持撤销。").small().color(Color32::from_gray(185)));
+                        for (ps_name, lis) in &missing {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.label(egui::RichText::new(format!("缺：{ps_name}")).small());
+                                if let Some((item, w, approx)) = self.online_candidate_for_missing(ps_name) {
+                                    let tag = if approx { format!("推荐近似开源字体：{} {}", item.family, item.weights.iter().min_by_key(|&&ww| (ww as i64 - w as i64).unsigned_abs()).copied().map(crate::online_fonts::weight_label).unwrap_or_default()) } else { format!("匹配到在线字体：{}", item.family) };
+                                    ui.label(egui::RichText::new(tag).small().color(Color32::from_rgb(160, 215, 180)));
+                                    let st = crate::online_fonts::job_state(&item.family, w);
+                                    if matches!(st, Some(crate::online_fonts::JobState::Queued | crate::online_fonts::JobState::Downloading)) {
+                                        ui.add_enabled(false, egui::Button::new("下载替换中…"));
+                                    } else {
+                                        let btn_txt = if matches!(st, Some(crate::online_fonts::JobState::Failed(_))) { "重试下载替换" } else { "下载并替换到文字层" };
+                                        if ui.button(btn_txt).clicked() {
+                                            actions.push(OnlineFontUiAction::Enqueue {
+                                                label: item.family.clone(), family: item.family.clone(), weight: w,
+                                                after: crate::online_fonts::AfterDownload::ApplyToLayers(lis.clone()),
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    ui.label(egui::RichText::new("在线开源库无同名款，可在上方手动搜索相似字体下载后选用").small().color(Color32::from_gray(170)));
+                                }
+                            });
+                        }
+                        ui.separator();
+                    }
+
+                    // 二、在线字体搜索结果
+                    let results = crate::online_fonts::search_catalog(&self.online_font_search, self.online_font_zh_only, 80);
+                    ui.label(egui::RichText::new(format!("在线字体库（显示 {} 项；全库共 {} 款可搜索）", results.len(), crate::online_fonts::catalog().len())).strong());
+                    for item in &results {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            let zh_title = item.zh.split_whitespace().next().unwrap_or("");
+                            let generic_zh = matches!(zh_title, "无衬线" | "衬线" | "手写体" | "等宽代码");
+                            let title = if zh_title.is_empty() || generic_zh || item.family.contains(zh_title) { item.family.clone() } else { format!("{zh_title} · {}", item.family) };
+                            ui.label(egui::RichText::new(title).strong());
+                            let cur_w = *self.online_font_weight_sel.get(&item.id)
+                                .unwrap_or(&item.weights.iter().copied().find(|&w| w == 400).unwrap_or(item.weights.first().copied().unwrap_or(400)));
+                            let mut chosen_w = cur_w;
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt(("online_font_w", &item.id))
+                                    .selected_text(crate::online_fonts::weight_label(cur_w))
+                                    .width(self.sw(112.0))
+                                    .show_ui(ui, |ui| {
+                                        for &w in &item.weights {
+                                            ui.selectable_value(&mut chosen_w, w, crate::online_fonts::weight_label(w));
+                                        }
+                                    });
+                                if chosen_w != cur_w {
+                                    self.online_font_weight_sel.insert(item.id.clone(), chosen_w);
+                                }
+                                // 检查本地是否已有同 family + 同字重文件，避免重复下载
+                                let fam_key = crate::online_fonts::normalize_font_key(&item.family);
+                                let local_idx = local_family_weight.iter().find(|(fk, lw, _)| *fk == fam_key && *lw == chosen_w).map(|(_, _, idx)| *idx);
+                                let st = crate::online_fonts::job_state(&item.family, chosen_w);
+                                if let Some(li_idx) = local_idx {
+                                    if ui.button("已下载 · 选用").clicked() {
+                                        actions.push(OnlineFontUiAction::SelectFont(li_idx));
+                                    }
+                                } else if matches!(st, Some(crate::online_fonts::JobState::Queued | crate::online_fonts::JobState::Downloading)) {
+                                    ui.add_enabled(false, egui::Button::new("下载中…"));
+                                } else {
+                                    let label = match st {
+                                        Some(crate::online_fonts::JobState::Failed(_)) => "重试下载",
+                                        _ => "下载这款",
+                                    };
+                                    if ui.button(label).clicked() {
+                                        let wl = crate::online_fonts::weight_label(chosen_w);
+                                        actions.push(OnlineFontUiAction::Enqueue {
+                                            label: format!("{} ({wl})", item.family), family: item.family.clone(), weight: chosen_w,
+                                            after: crate::online_fonts::AfterDownload::SelectInEditor,
+                                        });
+                                    }
+                                }
+                            });
+                            if let Some(crate::online_fonts::JobState::Failed(err)) = crate::online_fonts::job_state(&item.family, chosen_w) {
+                                ui.label(egui::RichText::new(format!("上次下载失败：{err}")).small().color(Color32::from_rgb(235, 120, 110)));
+                            }
+                        });
+                    }
+                    if results.len() >= 80 {
+                        ui.label(egui::RichText::new("结果较多仅显示前 80 款，继续输入关键字可精确找到目标字体。").small().color(Color32::from_gray(175)));
+                    }
+                    // 兜底：目录外新上架字体可按输入的英文 Family 原名直接尝试拉取
+                    let raw_q = self.online_font_search.trim().to_string();
+                    if !raw_q.is_empty() && !crate::online_fonts::catalog().iter().any(|it| it.family.eq_ignore_ascii_case(&raw_q)) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("不在列表里的英文名，按原名直取：").small());
+                            for w in [400u32, 700u32] {
+                                if ui.small_button(format!("{raw_q} · {w}")).clicked() {
+                                    actions.push(OnlineFontUiAction::Enqueue {
+                                        label: format!("{raw_q} ({})", crate::online_fonts::weight_label(w)),
+                                        family: raw_q.clone(), weight: w,
+                                        after: crate::online_fonts::AfterDownload::SelectInEditor,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("完成并关闭").clicked() { close_by_button = true; }
+                if self.online_font_tab == 1 {
+                    if ui.button("去在线下载字体").clicked() { self.online_font_tab = 0; }
+                }
+            });
+        });
+
+        self.online_fonts_open = window_open && !close_by_button;
+        for act in actions {
+            match act {
+                OnlineFontUiAction::Enqueue { label, family, weight, after } => {
+                    crate::online_fonts::enqueue_download(label, family.clone(), weight, after);
+                    self.say(format!("已加入下载队列：{family} {weight}"));
+                }
+                OnlineFontUiAction::SelectFont(font_idx) => self.select_font_index_in_editor(font_idx),
+                OnlineFontUiAction::ExportUser(user_pos) => self.export_user_font(user_pos),
+                OnlineFontUiAction::DeleteUser(user_pos) => self.delete_user_font(user_pos),
+                OnlineFontUiAction::ImportLocal => {
+                    self.pending_pick_font = true;
+                    self.pending_pick_new_doc = false;
+                    if let Some(path) = pstouch_io::pick_open_font_file() {
+                        self.do_import_font_path(&path);
+                        self.pending_pick_font = false;
+                    }
+                }
+            }
+        }
+    }
+
     fn do_import_font_path(&mut self, path: &std::path::Path) {
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("字体").to_string();
         match std::fs::read(path) {
-            Ok(bytes) => match import_font_bytes(name, bytes) {
-                Ok(display) => {
-                    // 选中新导入的字体（清单=内置3+导入，取最后一个）
-                    self.text_font_idx = text_font_names().len().saturating_sub(1);
+            Ok(bytes) => match import_font_bytes_index(name, bytes) {
+                Ok(idx) => {
+                    self.text_font_idx = idx;
+                    self.text_font_changed = true;
+                    let display = text_font_names().get(idx).cloned().unwrap_or_default();
                     self.say(format!("已导入字体「{display}」"));
                 }
                 Err(e) => self.say(e),
@@ -10036,6 +10639,7 @@ impl PSTouchApp {
             ui.horizontal(|ui| {
                 ui.color_edit_button_srgba(&mut self.text_color);
                 let font_before = self.text_font_idx;
+                let mut open_font_tab: Option<u8> = None;
                 egui::ComboBox::from_id_salt("text_font_bar")
                     .selected_text(font_names.get(self.text_font_idx).cloned().unwrap_or_default())
                     .width(self.sw(110.0))
@@ -10043,7 +10647,20 @@ impl PSTouchApp {
                         for (i, name) in font_names.iter().enumerate() {
                             ui.selectable_value(&mut self.text_font_idx, i, name.clone());
                         }
+                        ui.separator();
+                        if ui.button("在线字体库（搜索下载）…").clicked() {
+                            open_font_tab = Some(0);
+                            ui.close();
+                        }
+                        if ui.button("已下载字体管理（导入/导出/删除）…").clicked() {
+                            open_font_tab = Some(1);
+                            ui.close();
+                        }
                     });
+                if let Some(tab) = open_font_tab {
+                    self.online_font_tab = tab;
+                    self.online_fonts_open = true;
+                }
                 if self.text_font_idx != font_before { self.text_font_changed = true; }
                 ui.label("字号");
                 let max_sz = (doc_w().max(doc_h()) as f32 * 0.5).max(200.0);
@@ -10508,6 +11125,9 @@ impl PSTouchApp {
                 let mode_txt = if self.transform_lift_front { "按图层效果" } else { "显示在前面" };
                 if ui.button(mode_txt).clicked() {
                     self.transform_lift_front = !self.transform_lift_front;
+                    // 「显示在前面」：保留其他图层作参照，但当前层默认按未裁切完整原图浮在最上面；
+                    // 剪贴层若想看遮罩效果，仍可在「更多」里点「预览:遮罩」手动切回。
+                    self.transform_show_full = self.transform_lift_front;
                     self.transform_tex_dirty = true;
                 }
                 if ui.button("应用").clicked() { self.transform_finish(true); }
@@ -10762,9 +11382,25 @@ impl PSTouchApp {
     }
 
     /// 复用原「文本」菜单入口的编辑初始化逻辑（浏览栏「编辑文字」按钮与原菜单完全同一实现）。
+    /// 新增文本图层并进入文字编辑底栏（点「✔ 创建」时才真正落新图层，像素与撤销走原 op_apply_text 流程）。
+    fn start_new_text_layer(&mut self) {
+        self.open_panel = None;
+        self.text_content.clear();
+        self.text_runs.clear();
+        self.text_runs_open = false;
+        self.text_edit_layer = None;
+        self.text_font_changed = false;
+        self.text_preview_dirty = true;
+        self.dismiss_modeless_popups();
+        self.layer_info_open = false;
+        self.text_open = true;
+        self.say("新增文本图层：输入内容后点「✔ 创建」");
+    }
+
     fn open_text_editor_layer(&mut self, li: usize) {
         if self.layers.get(li).and_then(|l| l.text.as_ref()).is_none() { return; }
         self.current_layer = li;
+        self.layer_info_open = false;
         if let Some((t, sz, attrs, fi)) = self.layers[self.current_layer].text.clone() {
             self.text_content = t;
             self.text_size = sz;
@@ -11929,6 +12565,7 @@ impl PSTouchApp {
         // 文字编辑/图层属性已改为底部控件条（工作模式），不再是模态窗口
         self.close_save_open || self.new_doc_open || self.export_open
             || self.rot_open || self.imgsz_open || self.cnvsz_open || self.view_aux_open || self.add_layer_open || self.material_lib_open || self.batch_more_open || self.text_runs_open
+            || self.online_fonts_open
             || self.psd_import_rx.is_some()
     }
 
@@ -12025,6 +12662,7 @@ impl PSTouchApp {
     }
 
     fn dismiss_modeless_popups(&mut self) {
+        self.fill_layer_open = false;
         self.mask_add_open = false;
         self.mask_from_layer_open = false;
         self.tool_picker_open = false;
@@ -12032,6 +12670,7 @@ impl PSTouchApp {
         self.brush_opts_open = false;
         self.layer_fx_open = false;
         self.adjust_layer_open = false;
+        self.fill_layer_open = false;
         self.color_open = false;
         self.fx_brush_pick_open = false;
         self.fill_stroke_open = false;
@@ -12053,7 +12692,7 @@ impl PSTouchApp {
         let any_open = self.tool_picker_open || self.open_panel.is_some() || self.tool_opts_open
             || self.brush_opts_open || self.color_open || self.fx_brush_pick_open
             || self.layer_panel_open || self.layer_info_open
-            || self.layer_fx_open || self.adjust_layer_open || self.any_modal_open()
+            || self.layer_fx_open || self.adjust_layer_open || self.fill_layer_open || self.any_modal_open()
             || self.new_doc_open || self.exit_confirm_open || self.log_open || self.gallery_rename.is_some()
             || self.cloud_win_open;
         if !any_open { return false; }
@@ -12096,11 +12735,12 @@ impl PSTouchApp {
         self.brush_opts_open = false;
         self.layer_fx_open = false;
         self.adjust_layer_open = false;
+        self.fill_layer_open = false;
         self.color_open = false;
         self.fx_brush_pick_open = false;
         let closed_layer_panel = self.layer_panel_open && !keep_layer_panel;
-        self.layer_panel_open = false;
-        if closed_layer_panel { self.layer_info_open = false; self.layer_fx_open = false; self.adjust_layer_open = false; }
+        if !keep_layer_panel { self.layer_panel_open = false; }
+        if closed_layer_panel { self.layer_info_open = false; self.layer_fx_open = false; self.adjust_layer_open = false; self.fill_layer_open = false; }
         self.open_panel = None;
 
         for p in closed_modeless {
@@ -14366,7 +15006,7 @@ impl PSTouchApp {
                     .or_else(|| {
                         let anc: Vec<u32> = cur_layer.group_path.iter().map(|g| g.id).collect();
                         if anc.is_empty() { None } else {
-                            rows.iter().position(|r| matches!(r, PanelRow::Head { gid, .. } if anc.contains(gid)))
+                            rows.iter().rposition(|r| matches!(r, PanelRow::Head { gid, collapsed: true, .. } if anc.contains(gid)))
                         }
                     });
                 if let Some(k) = target_row {
@@ -14598,6 +15238,13 @@ impl PSTouchApp {
         if let Some(l) = self.layers.get(self.current_layer) {
             for g in &l.group_path { hl_gids.push(g.id); }
         }
+        // 组头蓝底高亮只落在「最近一层可见的折叠祖先组头」：
+        // 子组折叠而外层展开时只亮子组头；外层也折叠时只亮可见的外层折叠组头；
+        // 祖先组全部展开时不亮任何组头，由选中图层行自身高亮指出具体是哪一张图。
+        let fold_hl_gid: Option<u32> = rows.iter().rev().find_map(|r| match r {
+            PanelRow::Head { gid, collapsed: true, .. } if hl_gids.contains(gid) => Some(*gid),
+            _ => None,
+        });
         let mut tree_segs: Vec<(Pos2, Pos2, Color32, f32)> = Vec::new();
         for hi in 0..(if any_armed { 0 } else { n_vis }) {
             if let PanelRow::Head { gid, depth, collapsed, .. } = &rows[hi] {
@@ -14614,26 +15261,20 @@ impl PSTouchApp {
                 let col = if active { guide_bright[(*depth).min(3)] } else { guide_palette[(*depth).min(3)] };
                 let w = if active { 3.2 * s } else { 2.0 * s };
                 let _ = gid;
+                // 父组竖线在自己的轨道 gx（父圆点中心列）从父圆点下沿一路连续贯穿到最后一个直属成员圆心，
+                // 中间隔着展开的子组内部行也不断开（gx 比子组内部圆点/子组橙线更靠左，平行穿过互不交叉）；
+                // 若最后一个直属成员本身是子组头，竖线到该子组头圆心即收口，不伸入其子组内部区间。
                 let mut prev_y = cy_p + tree_dot_r;
-                let mut prev_idx: Option<usize> = None;
                 for &m in &direct {
                     let cy_m = row_cy(m);
-                    let start_y_seg = if prev_idx.is_some_and(|pi| m == pi + 1) {
-                        prev_y
-                    } else if prev_idx.is_some() {
-                        start_y + m as f32 * row_h
-                    } else {
-                        cy_p + tree_dot_r
-                    };
-                    if cy_m > start_y_seg + 0.5 {
-                        tree_segs.push((Pos2::new(gx, start_y_seg), Pos2::new(gx, cy_m), col, w));
+                    if cy_m > prev_y + 0.5 {
+                        tree_segs.push((Pos2::new(gx, prev_y), Pos2::new(gx, cy_m), col, w));
                     }
                     let dot_left = dot_cx_of(m) - tree_dot_r;
                     if dot_left > gx + 1.0 {
                         tree_segs.push((Pos2::new(gx, cy_m), Pos2::new(dot_left, cy_m), col, w));
                     }
                     prev_y = cy_m;
-                    prev_idx = Some(m);
                 }
             }
         }
@@ -14680,21 +15321,19 @@ impl PSTouchApp {
                     let ind = ((*depth).min(6) as f32 * tree_indent_w).min(tree_max_ind);
                     let row_y = if any_armed { ui.ctx().animate_value_with_time(egui::Id::new("lp_head_y").with(*gid), y_base, 0.15) } else { y_base };
                     let row = Rect::from_min_size(Pos2::new(panel.left(), row_y), vec2(pw, row_h));
-                    let cur_in_group = hl_gids.contains(gid);
+                    let fold_hl = fold_hl_gid == Some(*gid);
                     let mut head_bg = match (*depth).min(3) {
                         0 => Color32::from_rgb(56, 60, 68),
                         1 => Color32::from_rgb(70, 80, 98),
                         2 => Color32::from_rgb(82, 95, 116),
                         _ => Color32::from_rgb(94, 108, 132),
                     };
-                    // 浏览点选落在折叠组内时：折叠组头用醒目的蓝底+亮青描边标示“选中层在这里面”
-                    if cur_in_group && *collapsed {
+                    // 仅最近一层可见的折叠组头用醒目的蓝底+亮青描边标示“选中层在这里面”；展开的组头不抢选中图层的高亮
+                    if fold_hl && *collapsed {
                         head_bg = Color32::from_rgb(36, 88, 128);
-                    } else if cur_in_group {
-                        head_bg = Color32::from_rgb(62, 84, 108);
                     }
                     lp.rect_filled(row, 0.0, head_bg);
-                    if cur_in_group && *collapsed {
+                    if fold_hl && *collapsed {
                         lp.rect_stroke(row, 0.0, egui::Stroke::new(2.2 * s, Color32::from_rgb(110, 215, 255)), egui::StrokeKind::Inside);
                     } else {
                         lp.rect_stroke(row, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(32, 34, 40)), egui::StrokeKind::Inside);
@@ -14880,6 +15519,12 @@ impl PSTouchApp {
                     if let Some(tex) = &self.layers[li].thumb {
                         lp.image(tex.id(), thumb, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
                     }
+                    if self.layers[li].adjust.is_some() {
+                        let bsz = 16.0 * s;
+                        let badge = Rect::from_min_size(Pos2::new(thumb.left() + 2.0 * s, thumb.top() + 2.0 * s), vec2(bsz, bsz));
+                        lp.rect_filled(badge, 4.0 * s, Color32::from_rgb(90, 105, 200));
+                        lp.text(badge.center(), egui::Align2::CENTER_CENTER, "调", egui::FontId::proportional(10.0 * s), Color32::WHITE);
+                    }
                     if self.layers[li].text.is_some() {
                         let bsz = 16.0 * s;
                         let badge = Rect::from_min_size(Pos2::new(thumb.right() - bsz - 2.0 * s, thumb.bottom() - bsz - 2.0 * s), vec2(bsz, bsz));
@@ -14924,7 +15569,8 @@ impl PSTouchApp {
                         let avail = row.right() - 8.0 * s - name_left;
                         if avail > 20.0 * s {
                             let max_c = (avail / (11.5 * s)).max(2.0) as usize;
-                            let full_name = &self.layers[li].name;
+                            let tag = if self.layers[li].adjust.is_some() { "[调整] " } else { "" };
+                            let full_name = format!("{}{}", tag, self.layers[li].name);
                             let mut shown: String = full_name.chars().take(max_c).collect();
                             if full_name.chars().count() > max_c { shown.push('…'); }
                             lp.text(Pos2::new(name_left, row.center().y), egui::Align2::LEFT_CENTER, shown,
@@ -15154,7 +15800,10 @@ impl PSTouchApp {
             painter.text(r.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(22.0 * s), Color32::from_gray(230));
             if ui.interact(r, egui::Id::new(id), egui::Sense::click()).clicked() {
                 if id == "layer_attr_btn" { self.layer_info_open = !self.layer_info_open; }
-                else { self.add_layer_open = !self.add_layer_open; }
+                else {
+                    self.add_layer_open = !self.add_layer_open;
+                    self.add_layer_pick_adjust = false;
+                }
             }
         }
 
@@ -17309,19 +17958,8 @@ impl PSTouchApp {
                                     "扭曲" => { self.open_panel = None; self.warp_enter(ctx); }
                                     "操控变形" => { self.open_panel = None; self.puppet_enter(); }
                                     "文本" => {
-                                        self.open_panel = None;
-                                        // 文本图层 → 编辑模式（与浏览栏「编辑文字」按钮共用同一入口）；否则新建
-                                        if self.layers[self.current_layer].text.is_some() {
-                                            self.open_text_editor_layer(self.current_layer);
-                                        } else {
-                                            self.text_content.clear();
-                                            self.text_runs.clear();
-                                            self.text_runs_open = false;
-                                            self.text_edit_layer = None;
-                                        }
-                                        self.text_preview_dirty = true;
-                                        self.dismiss_modeless_popups();
-                                        self.text_open = true;
+                                        // 「更多→文本」固定为新增文本图层；修改已有文字走图层属性里的「字体」按钮
+                                        self.start_new_text_layer();
                                     }
                                     "渐变" => {
                                         self.open_panel = None;
@@ -17381,6 +18019,7 @@ impl PSTouchApp {
         let mut action: u8 = 0; // 1=删除 2=向下合并 3=匹配颜色 4=合并可见 5=拼合图像 6=栅格化文字 7=切换剪贴 8=图层效果
         let has_text = self.layers[li].text.is_some();
         let has_adjust = self.layers[li].adjust.is_some();
+        let has_fill = self.layers[li].fill.is_some();
         let has_lm = self.layers[li].layer_mask.is_some();
         let (mut lm_den, mut lm_fea) = self.layers[li].layer_mask.as_ref().map(|m| (m.density as f32 * 100.0 / 255.0, m.feather as f32)).unwrap_or((100.0, 0.0));
         let lm_den0 = lm_den;
@@ -17431,57 +18070,78 @@ impl PSTouchApp {
                         });
                 });
             });
-            // 行3：操作按钮（横向排布）
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(n > 1, egui::Button::new("✖ 删除")).clicked() { action = 1; }
-                if n > 1 {
-                    if ui.button("向下合并").clicked() { action = 2; }
-                    if ui.button("合并可见").clicked() { action = 4; }
-                    if ui.button("拼合图像").clicked() { action = 5; }
-                    if li != 0 && ui.button("匹配颜色").clicked() { action = 3; }
-                    // 剪贴蒙版开关（对齐 PSD clipping 标志，导入/导出双向保留）
-                    if li > 0 {
-                        let on = self.layers[li].clipped;
-                        let label = if on { "✓ 剪贴" } else { "剪贴到下方" };
-                        if ui.button(label).clicked() { action = 7; }
-                    }
-                }
-                // 栅格化文字（两步确认）
-                if has_text {
-                    let label = if self.rasterize_confirm { "⚠ 确认栅格化" } else { "栅格化文字" };
-                    if ui.add(egui::Button::new(label).fill(if self.rasterize_confirm {
-                        Color32::from_rgb(160, 60, 50)
-                    } else {
-                        Color32::from_rgb(70, 70, 74)
-                    })).clicked() {
-                        if self.rasterize_confirm { action = 6; self.rasterize_confirm = false; }
-                        else { self.rasterize_confirm = true; self.say("栅格化后不能再改文字内容（撤销可恢复）"); }
-                    }
-                } else {
-                    self.rasterize_confirm = false;
-                }
-                let fx_label = if self.layers[li].fx.is_empty() { "图层效果" } else { "✨ 效果 ✓" };
-                if ui.button(fx_label).clicked() { action = 8; }
-                if has_adjust && ui.button(if self.adjust_layer_open { "✓ 调色参数" } else { "调色参数" }).clicked() {
-                    action = 9;
-                }
-                if let Some(g) = self.layers[li].group_path.last() {
-                    let glbl = if g.visible { "隐藏本组" } else { "显示本组" };
-                    if ui.button(glbl).clicked() { action = 10; }
-                    let label = if self.collapsed_groups.contains(&g.id) { "展开组" } else { "折叠组" };
-                    if ui.button(label).clicked() { action = 11; }
-                }
-                if ui.button("✕ 关闭").clicked() {
+            // 行3：左侧为操作按钮自动换行区，右侧独立固定一颗绿色「完成」按钮，绝不与操作按钮混排
+            ui.horizontal(|ui| {
+                let total_w = ui.available_width();
+                let done_w = self.sw(66.0).clamp(60.0, 88.0);
+                let left_w = (total_w - done_w - 8.0).max(80.0);
+                ui.allocate_ui(vec2(left_w, 28.0), |ui| {
+                    ui.set_max_width(left_w);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(n > 1, egui::Button::new(egui::RichText::new("✖ 删除").strong().color(Color32::WHITE)).fill(Color32::from_rgb(186, 52, 48))).clicked() { action = 1; }
+                        if has_text {
+                            // 文本图层的字体/内容/字号/颜色等修改入口：等同原「更多→文本（旧编辑）」/浏览栏「编辑文字」
+                            if ui.add(egui::Button::new("字体").fill(Color32::from_rgb(46, 92, 146))).clicked() {
+                                action = 32;
+                            }
+                        }
+                        if n > 1 {
+                            if ui.button("向下合并").clicked() { action = 2; }
+                            if ui.button("合并可见").clicked() { action = 4; }
+                            if ui.button("拼合图像").clicked() { action = 5; }
+                            if li != 0 && ui.button("匹配颜色").clicked() { action = 3; }
+                            // 剪贴蒙版开关（对齐 PSD clipping 标志，导入/导出双向保留）
+                            if li > 0 {
+                                let on = self.layers[li].clipped;
+                                let label = if on { "✓ 剪贴" } else { "剪贴到下方" };
+                                if ui.button(label).clicked() { action = 7; }
+                            }
+                        }
+                        // 栅格化文字（两步确认）
+                        if has_text {
+                            let label = if self.rasterize_confirm { "⚠ 确认栅格化" } else { "栅格化文字" };
+                            if ui.add(egui::Button::new(label).fill(if self.rasterize_confirm {
+                                Color32::from_rgb(160, 60, 50)
+                            } else {
+                                Color32::from_rgb(70, 70, 74)
+                            })).clicked() {
+                                if self.rasterize_confirm { action = 6; self.rasterize_confirm = false; }
+                                else { self.rasterize_confirm = true; self.say("栅格化后不能再改文字内容（撤销可恢复）"); }
+                            }
+                        } else {
+                            self.rasterize_confirm = false;
+                        }
+                        let fx_label = if self.layers[li].fx.is_empty() { "图层效果" } else { "✨ 效果 ✓" };
+                        if ui.button(fx_label).clicked() { action = 8; }
+                        if has_adjust {
+                            let lbl = if self.adjust_layer_open { "✓ 调色参数" } else { "调色参数" };
+                            if ui.button(lbl).clicked() { action = 9; }
+                        }
+                        if has_fill {
+                            if ui.button(if self.fill_layer_open { "✓ 填充参数" } else { "填充参数" }).clicked() { action = 33; }
+                        }
+                        if let Some(g) = self.layers[li].group_path.last() {
+                            let glbl = if g.visible { "隐藏本组" } else { "显示本组" };
+                            if ui.button(glbl).clicked() { action = 10; }
+                            let label = if self.collapsed_groups.contains(&g.id) { "展开组" } else { "折叠组" };
+                            if ui.button(label).clicked() { action = 11; }
+                        }
+                    });
+                });
+                if ui.add(egui::Button::new(egui::RichText::new("完成").strong().color(Color32::WHITE))
+                    .fill(Color32::from_rgb(42, 140, 78))
+                    .min_size(vec2(done_w, 32.0))).clicked() {
                     self.layer_info_open = false;
                     self.layer_fx_open = false;
                     self.adjust_layer_open = false;
+                    self.fill_layer_open = false;
                 }
             });
             // 蒙版控制组：追加在原图层属性按钮组末尾，不动上面任何原按钮位置。
             ui.horizontal_wrapped(|ui| {
                 ui.label("蒙版");
                 if !self.layers[li].layer_mask.is_some() {
-                    if !has_adjust && ui.button("添加图层蒙版").clicked() { action = 20; }
+                    if ui.button("添加图层蒙版").clicked() { action = 20; }
                     if !has_adjust && ui.button("从图层做蒙版").clicked() { action = 21; }
                 } else {
                     if ui.button("✎ 编辑蒙版").clicked() { action = 22; }
@@ -17585,6 +18245,15 @@ impl PSTouchApp {
             }
             9 => {
                 self.adjust_layer_open = !self.adjust_layer_open;
+                if self.adjust_layer_open { self.fill_layer_open = false; }
+            }
+            33 => {
+                self.fill_layer_open = !self.fill_layer_open;
+                if self.fill_layer_open { self.adjust_layer_open = false; }
+            }
+            32 => {
+                self.layer_info_open = false;
+                self.open_text_editor_layer(li);
             }
             20 => { self.mask_add_open = true; }
             21 => { self.mask_from_layer_open_for(); }
@@ -17865,6 +18534,244 @@ impl PSTouchApp {
 
     /// 文字分段样式窗口：底部弹出、贴在底栏上缘，编辑 PSD `StyleRun` 多段区间。
     /// 分段参数随层保存并在导出 PSD 时写入多个 `StyleRun.RunArray` 项。
+    /// 新建调整图层目录：12 种 PS 标准调整
+    fn new_adjust_catalog() -> Vec<(&'static str, &'static str, psd_composite::adjustments::AdjustmentSpec)> {
+        use psd_composite::adjustments::*;
+        vec![
+            ("色阶", "拉对比 / 调明暗", AdjustmentSpec::Levels(LevelsParams { gamma: 1.18, ..LevelsParams::default() })),
+            ("曲线", "S形提亮 / 对比曲线", AdjustmentSpec::Curves(CurvesParams { points: vec![(0.0, 0.0), (64.0, 80.0), (192.0, 204.0), (255.0, 255.0)], channels: [None, None, None] })),
+            ("色相/饱和度", "整体变色 / 增艳", AdjustmentSpec::HueSat(HueSatParams { saturation: 25.0, ..HueSatParams::default() })),
+            ("亮度/对比度", "提亮压暗调反差", AdjustmentSpec::BrightnessContrast(BrightnessContrastParams { brightness: 15.0, contrast: 12.0, use_legacy: false })),
+            ("曝光度", "模拟曝光强弱", AdjustmentSpec::Exposure(ExposureParams { exposure: 0.45, offset: 0.0, gamma: 1.0 })),
+            ("反相", "照片负片效果", AdjustmentSpec::Invert),
+            ("黑白", "彩色转黑白胶片", AdjustmentSpec::BlackAndWhite(BlackWhiteParams::default())),
+            ("色彩平衡", "偏暖 / 偏冷调色", AdjustmentSpec::ColorBalance(ColorBalanceParams { midtones: [14.0, 2.0, -14.0], ..ColorBalanceParams::default() })),
+            ("自然饱和度", "柔和增艳不伤肤色", AdjustmentSpec::Vibrance(VibranceParams { vibrance: 35.0, saturation: 0.0 })),
+            ("通道混合器", "通道交叉混色", AdjustmentSpec::ChannelMixer(ChannelMixerParams::default())),
+            ("色调分离", "色阶分层海报感", AdjustmentSpec::Posterize(6.0)),
+            ("阈值", "纯黑白版画效果", AdjustmentSpec::Threshold(128.0)),
+        ]
+    }
+
+    fn op_new_adjustment_layer(&mut self, spec: psd_composite::adjustments::AdjustmentSpec, label: &str) {
+        if self.layers.is_empty() {
+            self.layers.push(Layer::new(self.next_layer_id));
+            self.next_layer_id += 1;
+        }
+        self.current_layer = self.current_layer.min(self.layers.len() - 1);
+        let before = self.capture();
+        let id = self.next_layer_id;
+        self.next_layer_id += 1;
+        let cur = self.current_layer;
+        let gp = self.layers[cur].group_path.clone();
+        let mut nl = Layer::new(id);
+        nl.name = label.to_string();
+        nl.group_path = gp;
+        nl.adjust = Some(psd_composite::adjustments::AdjustmentLayerData { spec, mask: Vec::new() });
+        nl.packed = None;
+        nl.baked = None;
+        self.layers.insert(cur + 1, nl);
+        self.current_layer = cur + 1;
+        self.fill_layer_open = false;
+        self.layer_fx_open = false;
+        self.adjust_layer_open = true;
+        self.mark_dirty();
+        self.mark_composite_dirty();
+        self.push_undo("新建调整图层", before);
+        self.say(format!("已新建「{label}」调整图层：只影响下方图层，滑杆调完可撤销"));
+    }
+
+    fn op_new_fill_layer(&mut self, fill: psd_composite::paint::FillLayerData, label: &str) {
+        if self.layers.is_empty() {
+            self.layers.push(Layer::new(self.next_layer_id));
+            self.next_layer_id += 1;
+        }
+        self.current_layer = self.current_layer.min(self.layers.len() - 1);
+        let before = self.capture();
+        let id = self.next_layer_id;
+        self.next_layer_id += 1;
+        let cur = self.current_layer;
+        let gp = self.layers[cur].group_path.clone();
+        let mut nl = Layer::new(id);
+        nl.name = label.to_string();
+        nl.group_path = gp;
+        nl.fill = Some(fill);
+        render_fill_into_layer(&mut nl);
+        self.layers.insert(cur + 1, nl);
+        self.current_layer = cur + 1;
+        self.adjust_layer_open = false;
+        self.layer_fx_open = false;
+        self.fill_layer_open = true;
+        self.mark_dirty();
+        self.mark_composite_dirty();
+        self.push_undo("新建填充图层", before);
+        self.say(format!("已新建「{label}」图层：下方「填充参数」可改颜色，属性里可换混合模式"));
+    }
+
+    fn fill_layer_window(&mut self, ctx: &egui::Context) {
+        if !self.fill_layer_open { return; }
+        let n = self.layers.len();
+        if n == 0 { self.fill_layer_open = false; return; }
+        let li = self.current_layer.min(n - 1);
+        let Some(orig_fill) = self.layers[li].fill.clone() else {
+            self.fill_layer_open = false;
+            return;
+        };
+        let before_props = self.capture_props(&[li]);
+        let mut work = orig_fill.clone();
+        let mut changed = false;
+        let mut close_clicked = false;
+        let mut act_rasterize = false;
+        let mut open = true;
+        let ui_scale = self.ui_scale;
+        let max_h = (ctx.content_rect().height() - BAR_H - 28.0).min(self.sw(430.0)).max(240.0);
+        Self::fit_window(ctx, "填充图层 · 参数")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::LEFT_BOTTOM, vec2(0.0, -BAR_H) + Self::content_shift(ctx, egui::Align2::LEFT_BOTTOM))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(30, 30, 32)).corner_radius(6.0).inner_margin(8.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(self.sw(320.0));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("填充参数").strong().size(14.0 * ui_scale));
+                    if ui.button("完成").clicked() { close_clicked = true; }
+                });
+                ui.label(egui::RichText::new("实时作用于本层；配合混合模式/图层蒙版可只罩局部。").small().weak());
+                egui::ScrollArea::vertical().max_height(max_h - 64.0).show(ui, |ui| {
+                    use psd_composite::paint::{FillLayerData, GradientKind};
+                    let to_c32 = |c: [f32; 3]| Color32::from_rgb((c[0].clamp(0.0,1.0)*255.0) as u8, (c[1].clamp(0.0,1.0)*255.0) as u8, (c[2].clamp(0.0,1.0)*255.0) as u8);
+                    let from_c32 = |c: Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0];
+                    match &mut work {
+                        FillLayerData::Solid { rgb } => {
+                            let mut col = to_c32(*rgb);
+                            ui.horizontal(|ui| {
+                                ui.label("填充颜色");
+                                if ui.color_edit_button_srgba(&mut col).changed() {
+                                    *rgb = from_c32(col);
+                                    changed = true;
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                for hex_rgb in [[230,60,60], [245,170,40], [60,190,95], [40,130,235], [150,80,225], [245,245,245], [60,64,72]] {
+                                    let c = Color32::from_rgb(hex_rgb[0], hex_rgb[1], hex_rgb[2]);
+                                    if ui.add(egui::Button::new("　").fill(c).min_size(egui::vec2(28.0, 24.0))).clicked() {
+                                        *rgb = [hex_rgb[0] as f32/255.0, hex_rgb[1] as f32/255.0, hex_rgb[2] as f32/255.0];
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                        FillLayerData::Gradient(g) => {
+                            ui.horizontal(|ui| {
+                                ui.label("渐变类型");
+                                egui::ComboBox::from_id_salt("fill_grad_kind")
+                                    .selected_text(match g.kind { GradientKind::Linear => "线性", GradientKind::Radial => "径向", GradientKind::Angle => "角度", GradientKind::Reflected => "反射", GradientKind::Diamond => "菱形" })
+                                    .width(self.sw(96.0))
+                                    .show_ui(ui, |ui| {
+                                        for (k, nm) in [(GradientKind::Linear, "线性"), (GradientKind::Radial, "径向"), (GradientKind::Angle, "角度"), (GradientKind::Reflected, "反射"), (GradientKind::Diamond, "菱形")] {
+                                            ui.selectable_value(&mut g.kind, k, nm);
+                                        }
+                                    });
+                            });
+                            changed |= fx_slider(ui, "角度", &mut g.angle, 0.0, 360.0, 1.0);
+                            let mut scale_pct = g.scale * 100.0;
+                            if fx_slider(ui, "缩放%", &mut scale_pct, 20.0, 200.0, 1.0) { g.scale = scale_pct / 100.0; changed = true; }
+                            if ui.checkbox(&mut g.reverse, "反向渐变").changed() { changed = true; }
+                            if g.stops.is_empty() { g.stops = vec![(0.0, [0.0,0.0,0.0]), (1.0, [1.0,1.0,1.0])]; }
+                            let first_c = g.stops[0].1;
+                            let last_c = g.stops[g.stops.len()-1].1;
+                            let mut c0 = to_c32(first_c);
+                            let mut c1 = to_c32(last_c);
+                            ui.horizontal(|ui| {
+                                ui.label("起始色");
+                                if ui.color_edit_button_srgba(&mut c0).changed() { g.stops[0].1 = from_c32(c0); changed = true; }
+                                ui.label("末尾色");
+                                let last_i = g.stops.len() - 1;
+                                if ui.color_edit_button_srgba(&mut c1).changed() { g.stops[last_i].1 = from_c32(c1); changed = true; }
+                            });
+                            let has_mid = g.stops.iter().any(|s| s.0 > 0.05 && s.0 < 0.95);
+                            let mut want_mid = has_mid;
+                            if has_mid {
+                                if let Some(mid_idx) = g.stops.iter().position(|s| s.0 > 0.05 && s.0 < 0.95) {
+                                    let mut cm = to_c32(g.stops[mid_idx].1);
+                                    ui.horizontal(|ui| {
+                                        ui.label("中间色");
+                                        if ui.color_edit_button_srgba(&mut cm).changed() { g.stops[mid_idx].1 = from_c32(cm); changed = true; }
+                                    });
+                                }
+                            }
+                            if ui.checkbox(&mut want_mid, "启用中间色标（三色过渡）").changed() {
+                                if want_mid {
+                                    let c = [(first_c[0]+last_c[0])*0.5, (first_c[1]+last_c[1])*0.5, (first_c[2]+last_c[2])*0.5];
+                                    g.stops.push((0.5, c));
+                                } else {
+                                    g.stops.retain(|s| s.0 <= 0.05 || s.0 >= 0.95);
+                                    if g.stops.len() < 2 { g.stops = vec![(0.0, first_c), (1.0, last_c)]; }
+                                }
+                                g.stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                changed = true;
+                            }
+                            let mut op0 = g.opacity.first().map(|p| p.1).unwrap_or(1.0) * 100.0;
+                            let mut op1 = g.opacity.last().map(|p| p.1).unwrap_or(1.0) * 100.0;
+                            let orig_o0 = op0;
+                            let orig_o1 = op1;
+                            fx_slider(ui, "首端透明度%", &mut op0, 0.0, 100.0, 1.0);
+                            fx_slider(ui, "尾端透明度%", &mut op1, 0.0, 100.0, 1.0);
+                            if (op0 - orig_o0).abs() > 0.5 || (op1 - orig_o1).abs() > 0.5 {
+                                let p0 = g.opacity.first().map(|p| p.0).unwrap_or(0.0);
+                                let pn = g.opacity.last().map(|p| p.0).unwrap_or(1.0).max(p0 + 0.001).min(1.0);
+                                g.opacity = vec![(p0, (op0 / 100.0).clamp(0.0, 1.0)), (pn, (op1 / 100.0).clamp(0.0, 1.0))];
+                                changed = true;
+                            }
+                            ui.label(egui::RichText::new("快捷渐变配色：").small());
+                            ui.horizontal_wrapped(|ui| {
+                                let presets: [(&str, [f32;3], [f32;3]); 5] = [
+                                    ("青橙", [0.12,0.55,0.95], [1.0,0.45,0.2]),
+                                    ("落日", [1.0,0.3,0.2], [0.35,0.08,0.55]),
+                                    ("雾白", [1.0,1.0,1.0], [0.2,0.35,0.6]),
+                                    ("黑压角", [0.0,0.0,0.0], [0.4,0.4,0.45]),
+                                    ("翡翠", [0.05,0.65,0.45], [0.15,0.35,0.95]),
+                                ];
+                                for (nm, a, b) in presets {
+                                    if ui.small_button(nm).clicked() {
+                                        g.stops = vec![(0.0, a), (1.0, b)];
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("栅格化为普通像素图层（可撤销）").clicked() { act_rasterize = true; }
+                });
+            });
+        if changed {
+            self.layers[li].fill = Some(work);
+            render_fill_into_layer(&mut self.layers[li]);
+            self.mark_composite_dirty();
+            self.push_props_undo("填充参数", before_props, true);
+        }
+        if close_clicked || !open || act_rasterize {
+            self.fill_layer_open = false;
+        }
+        if act_rasterize {
+            let before_full = self.capture();
+            let rgba = self.layers[li].fill.as_ref().map(|f| f.render_rgba(doc_w(), doc_h())).unwrap_or_default();
+            let l = &mut self.layers[li];
+            l.baked = Some(rgba);
+            l.packed = None;
+            l.fill = None;
+            l.raster_cache = None;
+            l.styled_cache = None;
+            l.thumb_dirty = true;
+            self.push_undo("栅格化填充图层", before_full);
+            self.mark_composite_dirty();
+            self.say("已栅格化为普通像素图层（撤销可恢复填充参数）");
+        }
+    }
+
     fn text_runs_window(&mut self, ctx: &egui::Context) {
         if !self.text_runs_open { return; }
         let before = self.capture();
@@ -18034,7 +18941,7 @@ impl PSTouchApp {
                 let base = attrs.pos.unwrap_or([0.0, 0.0]);
                 psd_composite::text::TextLayerData {
                     text: txt.clone(),
-                    font_name: layer.text_font_name.clone().unwrap_or_else(|| text_font_names().get(*fi).cloned().unwrap_or_default()),
+                    font_name: layer.text_font_name.clone().unwrap_or_else(|| font_name_for_index(*fi)),
                     font_size: *px, color: attrs.color, bold: attrs.bold, italic: attrs.italic,
                     align: attrs.align, line_spacing: attrs.line_spacing, letter_spacing: attrs.letter_spacing,
                     wrap_w: attrs.wrap_w,
@@ -18045,6 +18952,7 @@ impl PSTouchApp {
             extras.push(pstouch_io::PsdxLayerExtra {
                 text, fx: layer.fx.clone(), clipped: layer.clipped,
                 adjustment: layer.adjust.clone(),
+                fill: layer.fill.clone(),
                 layer_mask: None,
                 groups: layer.group_path.iter().map(|g| pstouch_io::PsdxGroupTag {
                     id: g.id, name: g.name.clone(), visible: g.visible,
@@ -18157,7 +19065,8 @@ impl PSTouchApp {
             nl.clipped = il.clipped && k > 0;
             nl.group_path = il.groups;
             nl.fx = il.fx;
-            nl.adjust = il.adjustment;
+            nl.fill = il.fill.clone();
+                nl.adjust = il.adjustment;
             nl.layer_mask = il.layer_mask;
             nl.text_font_name = il.text.as_ref().map(|t| t.font_name.clone()).filter(|s| !s.is_empty());
             nl.text = il.text.as_ref().map(|t| {
@@ -18469,7 +19378,8 @@ impl PSTouchApp {
     fn add_layer_window(&mut self, ctx: &egui::Context) {
         if !self.add_layer_open { return; }
         let mut open = true;
-        let mut action: u8 = 0; // 1=照片 2=空白 3=复制 4=选区 6=导出到素材库 7=从素材库导入 5=完成
+        let mut action: u16 = 0;
+        let pick_sub = self.add_layer_pick_adjust;
         Self::fit_window(ctx, "添加图层") .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
@@ -18477,26 +19387,44 @@ impl PSTouchApp {
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -10.0) + Self::content_shift(ctx, egui::Align2::CENTER_CENTER))
             .frame(egui::Frame::new().fill(Color32::from_rgb(45, 45, 47)).corner_radius(6.0).inner_margin(12.0))
             .show(ctx, |ui| {
+                if pick_sub {
+                    ui.set_min_width(self.sw(280.0));
+                    let screen_h = ctx.content_rect().height();
+                    egui::ScrollArea::vertical().max_height((screen_h - 170.0).max(220.0)).show(ui, |ui| {
+                        if ui.button(egui::RichText::new("← 返回添加图层").strong()).clicked() { action = 10; }
+                        ui.label(egui::RichText::new("选择新建调整图层（只作用于下方图层，可撤销）").small().color(Color32::from_gray(190)));
+                        for (i, (label, desc, _)) in Self::new_adjust_catalog().iter().enumerate() {
+                            let b = egui::Button::new(egui::RichText::new(format!("{label}  ·  {desc}")).size(14.0 * self.ui_scale))
+                                .min_size(vec2(self.sw(280.0), 42.0 * self.ui_scale));
+                            if ui.add(b).clicked() { action = 20 + i as u16; }
+                        }
+                    });
+                    return;
+                }
                 ui.set_min_width(self.sw(280.0));
                 for (txt, code) in [
-                    ("照片图层", 1u8),
+                    ("照片图层", 1u16),
                     ("空白图层", 2),
                     ("复制图层", 3),
                     ("选区图层", 4),
                     ("导出到素材库", 6),
                     ("从素材库导入", 7),
+                    ("新增文本图层", 8),
+                    ("新建调整图层…", 9),
+                    ("新建渐变填充图层", 11),
+                    ("新建纯色填充图层", 12),
                     ("完成", 5),
                 ] {
-                    let b = egui::Button::new(egui::RichText::new(txt).size(15.0 * self.ui_scale))
-                        .min_size(vec2(self.sw(280.0), 48.0 * self.ui_scale));
+                    let is_new_entry = matches!(code, 9 | 11 | 12);
+                    let mut text = egui::RichText::new(txt).size(15.0 * self.ui_scale);
+                    if is_new_entry { text = text.color(Color32::from_rgb(255, 214, 130)); }
+                    let b = egui::Button::new(text).min_size(vec2(self.sw(280.0), 44.0 * self.ui_scale));
                     if ui.add(b).clicked() { action = code; }
                 }
             });
         match action {
             1 => {
                 self.add_layer_open = false;
-                // Android：pick_open_file() 触发系统文件选择器后返回 None，
-                // 结果由 ui() 的 take_android_pick() 异步导入——不要误报"不支持"。
                 let picked = pstouch_io::pick_open_file();
                 if let Some(path) = picked {
                     self.do_import_file(&path);
@@ -18508,18 +19436,35 @@ impl PSTouchApp {
             2 => { self.op_add_layer(); self.add_layer_open = false; }
             3 => { self.op_duplicate_layer(); self.add_layer_open = false; }
             4 => { self.op_selection_layer(); self.add_layer_open = false; }
-            6 => {
+            6 => { self.add_layer_open = false; self.export_targets_to_material_library(); }
+            7 => { self.add_layer_open = false; self.open_material_library(); }
+            8 => { self.add_layer_open = false; self.start_new_text_layer(); }
+            9 => { self.add_layer_pick_adjust = true; }
+            10 => { self.add_layer_pick_adjust = false; }
+            11 => {
                 self.add_layer_open = false;
-                self.export_targets_to_material_library();
+                self.add_layer_pick_adjust = false;
+                self.op_new_fill_layer(psd_composite::paint::FillLayerData::default_gradient(), "渐变填充");
             }
-            7 => {
+            12 => {
                 self.add_layer_open = false;
-                self.open_material_library();
+                self.add_layer_pick_adjust = false;
+                self.op_new_fill_layer(psd_composite::paint::FillLayerData::Solid { rgb: [0.92, 0.72, 0.36] }, "纯色填充");
             }
-            5 => { self.add_layer_open = false; }
+            code if (20..32).contains(&code) => {
+                self.add_layer_open = false;
+                self.add_layer_pick_adjust = false;
+                let cat = Self::new_adjust_catalog();
+                let item = &cat[(code - 20) as usize];
+                self.op_new_adjustment_layer(item.2.clone(), item.0);
+            }
             _ => {}
         }
-        if !open { self.add_layer_open = false; }
+        if action == 5 { self.add_layer_open = false; }
+        if !open {
+            self.add_layer_open = false;
+            self.add_layer_pick_adjust = false;
+        }
     }
 
     /// 选区工具参数弹层（模式/容差/连续/抗锯齿/羽化）——
@@ -20907,6 +21852,7 @@ impl PSTouchApp {
         for item in &mut self.popup_outside_dismissed { item.2 = item.2.saturating_sub(1); }
         self.popup_outside_dismissed.retain(|item| item.2 > 0);
         self.poll_ai_erase();
+        self.poll_online_fonts();
         self.poll_psd_import();
         self.poll_cloud_job();
         // 独立液化工具：选中即启用预览；切出液化工具或进入其它工作模式时先提交落盘，避免丢失
@@ -20943,6 +21889,9 @@ impl PSTouchApp {
         // Android SAF：异步文件选择结果（打开图片/文档，或保存到用户选的位置）
         if let Some(pick) = pstouch_io::take_android_pick() {
             if pick.uri.is_empty() {
+                self.pending_font_export = None;
+                self.pending_pick_font = false;
+                self.pending_pick_new_doc = false;
                 self.say("已取消文件选择");
             } else if pick.kind == 1 {
                 let ext = std::path::Path::new(&pick.name)
@@ -20951,9 +21900,11 @@ impl PSTouchApp {
                     // 导入字体（ttf/otf）：校验+注册+持久化到 fonts/
                     let name = std::path::Path::new(&pick.name).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("字体").to_string();
-                    match import_font_bytes(name, pick.bytes) {
-                        Ok(display) => {
-                            self.text_font_idx = text_font_names().len().saturating_sub(1);
+                    match import_font_bytes_index(name, pick.bytes) {
+                        Ok(idx) => {
+                            self.text_font_idx = idx;
+                            self.text_font_changed = true;
+                            let display = text_font_names().get(idx).cloned().unwrap_or_default();
                             self.say(format!("已导入字体「{display}」"));
                         }
                         Err(e) => self.say(e),
@@ -20981,7 +21932,12 @@ impl PSTouchApp {
                     }
                 }
             } else if pick.kind == 2 {
-                if let Some((src_path, _)) = self.gallery_export_doc.clone() {
+                if let Some((fname, data)) = self.pending_font_export.take() {
+                    match pstouch_io::write_file(std::path::Path::new(&pick.uri), &data) {
+                        Ok(()) => self.say(format!("字体「{fname}」已导出（可在其它 App 中选择导入此 ttf）")),
+                        Err(e) => self.say(format!("导出字体失败：{e}")),
+                    }
+                } else if let Some((src_path, _)) = self.gallery_export_doc.clone() {
                     let ok = self.do_export_gallery_file(&src_path, std::path::Path::new(&pick.uri), pick.format);
                     if ok {
                         self.export_open = false;
@@ -21055,7 +22011,9 @@ impl PSTouchApp {
         self.mask_add_window(&ctx);
         self.mask_from_layer_window(&ctx);
         self.adjust_layer_window(&ctx);
+        self.fill_layer_window(&ctx);
         self.text_runs_window(&ctx);
+        self.online_fonts_window(&ctx);
         self.color_window(&ctx);
         self.fx_brush_pick_window(&ctx);
         // fx_param_bar 已改为占据底栏（由 bottom_bar 绘制），不再弹窗。
@@ -22276,6 +23234,36 @@ fn rasterize_layer_ext_masked(layer: &Layer) -> ExtBuf {
         }
     }
     ext
+}
+
+/// 由填充参数重算图层像素并写入零拷贝共享的 packed（Arc<ExtBuf>），清掉旧 baked 保证参数立即生效
+fn render_fill_into_layer(l: &mut Layer) {
+    let Some(f) = &l.fill else { return };
+    let rgba = f.render_rgba(doc_w(), doc_h());
+    l.packed = Some(std::sync::Arc::new(ExtBuf::from_canvas(rgba)));
+    l.baked = None;
+    l.strokes.clear();
+    l.ext = None;
+    l.raster_cache = None;
+    l.styled_cache = None;
+    l.thumb_dirty = true;
+}
+
+/// 调整层与宿主图层蒙版的合并副本（adj.mask × layer_mask 有效灰度），供主合成栈让调整层响应自身图层蒙版
+fn adj_with_host_mask(l: &Layer) -> Option<psd_composite::adjustments::AdjustmentLayerData> {
+    let adj = l.adjust.as_ref()?;
+    let m = l.layer_mask.as_ref().filter(|m| m.enabled && m.density > 0)?;
+    let mut out = adj.clone();
+    let mp = m.effective_canvas(doc_w(), doc_h());
+    if out.mask.is_empty() {
+        out.mask = mp;
+    } else {
+        let len = out.mask.len().min(mp.len());
+        for i in 0..len {
+            out.mask[i] = ((out.mask[i] as u32 * mp[i] as u32 + 127) / 255) as u8;
+        }
+    }
+    Some(out)
 }
 
 fn rasterize_layer(layer: &Layer) -> Vec<u8> {
@@ -25639,6 +26627,101 @@ mod text_layer_batch2_tests {
         assert!(bad.is_err(), "非字体文件应被拒绝");
     }
 
+    #[test]
+    fn online_font_register_dedup_and_missing_replace_undo() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        // 1) 同磁盘路径重复下载注册原位更新、全局下标稳定
+        let i1 = register_online_font("Selawik 在线测试", SELAWIK.to_vec()).expect("首次注册应成功");
+        let i2 = register_online_font("Selawik 在线测试", SELAWIK.to_vec()).expect("重复注册应成功");
+        assert_eq!(i1, i2, "同 PS 名重复下载应原位更新并返回相同字体索引");
+        assert_eq!(font_name_for_index(i1), "Selawik-Regular", "用户字体写回应为标准 PS 名");
+        assert!(best_font_index_for_name("Selawik-Regular").1, "按 PS 名应严格匹配到本地字体");
+
+        // 2) 缺字收集与商业字近似开源候选映射
+        let mut app = PSTouchApp::new();
+        app.screen = Screen::Editor;
+        app.doc_buf = vec![255u8; doc_w() * doc_h() * 4];
+        let mut l = Layer::new(9001);
+        let mut attrs = TextAttrs::default();
+        attrs.pos = Some([4.0, 4.0]);
+        l.text = Some(("字体测试".to_string(), 24.0, attrs, 0));
+        l.text_font_name = Some("PingFangSC-Semibold".to_string());
+        l.baked = Some(vec![255u8; 64 * 64 * 4]);
+        app.layers = vec![l];
+        app.current_layer = 0;
+        let missing = app.missing_fonts_in_doc();
+        assert_eq!(missing.len(), 1, "苹方字体本地缺失应被收集: {missing:?}");
+        assert_eq!(missing[0].1, vec![0]);
+        let (cand, w, approx) = app.online_candidate_for_missing("PingFangSC-Semibold").expect("苹方应有推荐开源替代");
+        assert_eq!(cand.id, "noto-sans-sc");
+        assert!(approx, "苹方属商业字体应标记为近似开源替代");
+        assert_eq!(w, 600, "Semibold 应对应推荐 600 字重");
+
+        // 3) 下载完成后重排替换字体记录撤销、不改动图层锚点
+        app.undo_stack.clear();
+        app.undo_ptr = 0;
+        let n = app.apply_downloaded_font_to_layers(&[0], 1); // 用内置 Selawik(idx=1) 验证重排替换流程
+        assert_eq!(n, 1);
+        assert_eq!(app.layers[0].text.as_ref().unwrap().3, 1);
+        assert_eq!(app.layers[0].text.as_ref().unwrap().2.pos, Some([4.0, 4.0]), "换字体后左上角锚点位置必须保持不变");
+        assert_ne!(app.layers[0].text_font_name.as_deref(), Some("PingFangSC-Semibold"));
+        assert!(!app.undo_stack.is_empty(), "有实际变化时应记录撤销历史");
+        app.op_undo();
+        assert_eq!(app.layers[0].text_font_name.as_deref(), Some("PingFangSC-Semibold"), "撤销应恢复原字体标记");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn online_fonts_window_renders_and_closes_cleanly() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.online_fonts_open = true;
+        app.online_font_search = "思源".to_string();
+        let ctx = egui::Context::default();
+        for t in [1.0, 1.1] {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 860.0))), time: Some(t), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| app.online_fonts_window(ui.ctx()));
+            out.textures_delta.clear();
+        }
+        assert!(app.online_fonts_open);
+        app.online_fonts_open = false;
+        let raw2 = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 860.0))), ..Default::default() };
+        let mut out2 = ctx.run_ui(raw2, |ui| app.online_fonts_window(ui.ctx()));
+        out2.textures_delta.clear();
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn online_font_delete_removes_file_and_remaps_indices() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ia = register_user_font("zz_test_del_font_a", "测试删A", SELAWIK.to_vec()).unwrap();
+        let ib = register_user_font("zz_test_del_font_b", "测试删B", SELAWIK_BOLD.to_vec()).unwrap();
+        assert_eq!(ib, ia + 1, "连续注册的两款字体应相邻");
+        let pa = USER_FONTS.lock().unwrap()[ia - TEXT_FONTS.len()].path.clone();
+        assert!(pa.exists(), "注册后缓存文件应已落盘");
+
+        let mut app = PSTouchApp::new();
+        app.text_font_idx = ib; // 当前编辑器正使用排在后面的 B
+        let mut l = Layer::new(77701);
+        l.text = Some(("abc".to_string(), 16.0, TextAttrs::default(), ia)); // 图层引用 A
+        app.layers = vec![l];
+
+        // 删除 A：B 下标前移 1、text_font_idx 跟随前移；引用 A 的图层回退默认字体 0；A 文件被删除
+        app.delete_user_font(ia - TEXT_FONTS.len());
+        assert!(!pa.exists(), "删除后字体缓存文件应从磁盘移除");
+        assert_eq!(app.text_font_idx, ib - 1, "排在被删字体之后的字体下标应减 1");
+        assert_eq!(app.layers[0].text.as_ref().unwrap().3, 0, "引用被删字体的图层应回退默认字体索引");
+        assert!(app.layers[0].text_font_name.is_none());
+
+        // 再删除 B（当前编辑器正在用的那款）：text_font_idx 回退 0
+        app.delete_user_font(ib - 1 - TEXT_FONTS.len());
+        assert_eq!(app.text_font_idx, 0, "删除当前正在使用的字体后编辑器回退默认字体");
+    }
+
     // ── 第三批：字间距 / 段落折行 ──
 
     #[test]
@@ -27927,7 +29010,7 @@ mod layer_scroll_and_props_regress_tests {
     #[test]
     fn async_psd_import_applies_layers_on_poll() {
         let rgba = vec![200u8; 4 * 4 * 4];
-        let exp = [tracedraw_io::psd::PsdExportLayer {
+        let exp = [tracedraw_io::psd::PsdExportLayer { adjustment: None, fill: None,
             name: "层", rgba: &rgba, opacity: 255, visible: true, blend: 0,
             clipped: false, text: None, groups: &[],
          user_mask: None }];
@@ -28006,7 +29089,7 @@ mod layer_scroll_and_props_regress_tests {
 
         let mk_psd = |w: u32, h: u32| {
             let rgba = vec![80u8; (w*h*4) as usize];
-            tracedraw_io::psd::layers_to_psd(w, h, 72.0, &[tracedraw_io::psd::PsdExportLayer {
+            tracedraw_io::psd::layers_to_psd(w, h, 72.0, &[tracedraw_io::psd::PsdExportLayer { adjustment: None, fill: None,
                 name: "层", rgba: &rgba, opacity: 255, visible: true, blend: 0,
                 clipped: false, text: None, groups: &[],
              user_mask: None }], &rgba).unwrap()
@@ -28219,6 +29302,188 @@ mod layer_scroll_and_props_regress_tests {
 #[cfg(test)]
 mod narrow_bottom_bar_regress_tests {
     use super::*;
+
+    fn make_black_mask_for_test(w: u32, h: u32) -> psd_composite::masks::LayerMaskData {
+        psd_composite::masks::LayerMaskData {
+            x: 0, y: 0, w, h, default_color: 255,
+            data: std::sync::Arc::new(vec![0u8; (w * h) as usize]),
+            enabled: true, linked: true, density: 255, feather: 0.0, rev: 1,
+        }
+    }
+
+    #[test]
+    fn effect_layers_adjustment_new_undo_mask_and_psd_export_keeps_live_adjustment() {
+        use psd_composite::adjustments::AdjustmentSpec;
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.screen = Screen::Editor;
+        let mut base = Layer::new(5001);
+        base.baked = Some((0..64*64).flat_map(|_| [120u8, 180, 200, 255]).collect());
+        app.layers = vec![base];
+        app.current_layer = 0;
+        let base_comp = app.compute_full_composite_now();
+        assert_eq!(base_comp[0], 120);
+
+        // 1) 新建反相调整层：插在上方、自动开参数窗、合成实时变反色、撤销一步删除
+        app.op_new_adjustment_layer(AdjustmentSpec::Invert, "反相");
+        assert_eq!(app.layers.len(), 2);
+        assert_eq!(app.current_layer, 1);
+        assert!(app.adjust_layer_open && app.layers[1].adjust.is_some());
+        let inv_comp = app.compute_full_composite_now();
+        assert!((inv_comp[0] as i32 - 135).abs() <= 2 && (inv_comp[1] as i32 - 75).abs() <= 2 && (inv_comp[2] as i32 - 55).abs() <= 2, "反相调整层应把 [120,180,200] 精确反相为 [135,75,55]: {inv_comp:?}");
+
+        // 2) 给调整层挂全黑图层蒙版后效果被完全遮住（宿主 layer_mask 与 adj.mask 合并生效）
+        app.layers[1].layer_mask = Some(make_black_mask_for_test(64, 64));
+        let masked_comp = app.compute_full_composite_now();
+        assert_eq!(&masked_comp[..4], &base_comp[..4], "黑蒙版应完全遮住调整层效果: {masked_comp:?} vs {base_comp:?}");
+        app.layers[1].layer_mask = None;
+
+        // 3) 导出标准 PSD：调整层必须独立保留为原生调整层（不能被烘死消失）
+        let (psd_bytes, ext) = app.build_export(ExportFormat::Psd).expect("导出 PSD");
+        assert_eq!(ext, "psd");
+        let reimp = pstouch_io::import_psd(&psd_bytes).expect("重新导入导出的 PSD");
+        assert_eq!(reimp.len(), 2, "导出的 PSD 应包含底色层+独立调整层两层，实际 {}", reimp.len());
+        let adj_layers: Vec<_> = reimp.iter().filter_map(|l| l.adjustment.as_ref()).collect();
+        assert_eq!(adj_layers.len(), 1, "导出的 PSD 必须保留 1 个活调整层");
+        assert!(matches!(adj_layers[0].spec, AdjustmentSpec::Invert), "调整类型应仍为反相");
+
+        app.op_undo();
+        assert_eq!(app.layers.len(), 1, "撤销应一步删掉新建调整图层");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn effect_layers_fill_layer_renders_undo_props_and_psdx_psd_roundtrip() {
+        use psd_composite::paint::{FillLayerData, GradientSpec, GradientKind};
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(32, 24);
+        let mut app = PSTouchApp::new();
+        app.screen = Screen::Editor;
+        let mut base = Layer::new(5101);
+        base.baked = Some((0..32*24).flat_map(|_| [40u8, 50, 60, 255]).collect());
+        app.layers = vec![base];
+        app.current_layer = 0;
+
+        // 1) 纯色填充层覆盖画布，撤销新建回到一层
+        app.op_new_fill_layer(FillLayerData::Solid { rgb: [1.0, 0.0, 0.0] }, "纯色填充");
+        assert!(app.layers[1].fill.is_some() && app.fill_layer_open && !app.adjust_layer_open);
+        let comp_red = app.compute_full_composite_now();
+        assert!(comp_red[0] > 245 && comp_red[1] < 10, "纯色红填充应盖住下方: {comp_red:?}");
+        app.op_undo();
+        assert_eq!(app.layers.len(), 1, "撤销新建填充层应移除该层");
+
+        // 2) 改渐变参数 → packed 像素更新 → 属性撤销恢复旧参数与新像素同步
+        let grad_a = FillLayerData::Gradient(GradientSpec {
+            kind: GradientKind::Linear, angle: 0.0, scale: 1.0, reverse: false, offset_x: 0.0, offset_y: 0.0,
+            stops: vec![(0.0, [0.0, 1.0, 0.0]), (1.0, [0.0, 1.0, 0.0])], opacity: vec![(0.0, 1.0), (1.0, 1.0)],
+        });
+        app.op_new_fill_layer(grad_a, "渐变填充");
+        app.op_undo(); // 先清掉新建记录，模拟对已有填充层做参数撤销
+        // 直接在已有填充层上验证 props 撤销
+        app.layers[0].fill = Some(FillLayerData::Solid { rgb: [1.0, 0.0, 0.0] });
+        render_fill_into_layer(&mut app.layers[0]);
+        let before_props = app.capture_props(&[0]);
+        app.layers[0].fill = Some(FillLayerData::Solid { rgb: [0.0, 0.0, 1.0] });
+        render_fill_into_layer(&mut app.layers[0]);
+        app.push_props_undo("填充参数", before_props, false);
+        app.op_undo();
+        assert_eq!(app.layers[0].fill, Some(FillLayerData::Solid { rgb: [1.0, 0.0, 0.0] }));
+        let comp_after_undo = app.compute_full_composite_now();
+        assert!(comp_after_undo[0] > 245 && comp_after_undo[2] < 10, "撤销填充参数后像素也必须同步回红色: {comp_after_undo:?}");
+
+        // 3) PSDX 内部保存保留 fill 参数；导出 PSD 写入 GdFl 块可被解析回活渐变填充
+        app.layers[0].fill = Some(FillLayerData::Gradient(GradientSpec {
+            kind: GradientKind::Radial, angle: 45.0, scale: 1.2, reverse: false, offset_x: 0.0, offset_y: 0.0,
+            stops: vec![(0.0, [1.0, 0.0, 0.0]), (1.0, [0.0, 0.0, 1.0])], opacity: vec![(0.0, 1.0), (1.0, 0.8)],
+        }));
+        render_fill_into_layer(&mut app.layers[0]);
+        let (psdx, _) = app.build_export(ExportFormat::Psdx).expect("导出 PSDX");
+        let psdx_re = pstouch_io::import_psdx_compact(&psdx).expect("回读 PSDX");
+        assert!(psdx_re.layers[0].fill.is_some(), "PSDX 应无损保留 fill 参数");
+        assert!(matches!(psdx_re.layers[0].fill, Some(FillLayerData::Gradient(_))));
+
+        let (psd, _) = app.build_export(ExportFormat::Psd).expect("导出 PSD");
+        let psd_re = pstouch_io::import_psd(&psd).expect("回读 PSD");
+        assert!(psd_re[0].fill.is_some(), "导出 PSD 的 GdFl 填充块应被解析回活参数层");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn effect_layers_adjust_catalog_only_12_ps_standard() {
+        let cat = PSTouchApp::new_adjust_catalog();
+        assert_eq!(cat.len(), 12, "调整图层目录只保留 12 种 PS 标准调整（无模糊罩层）");
+        assert!(cat.iter().all(|(label, _, _)| !label.contains("模糊")));
+    }
+
+    #[test]
+    fn effect_layers_ui_windows_render_without_panic() {
+        use psd_composite::paint::FillLayerData;
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = PSTouchApp::new();
+        app.screen = Screen::Editor;
+        let mut base = Layer::new(5301);
+        base.baked = Some(vec![180u8; 64 * 64 * 4]);
+        app.layers = vec![base];
+        app.current_layer = 0;
+        app.op_new_fill_layer(FillLayerData::default_gradient(), "渐变填充");
+        app.fill_layer_open = true;
+        let ctx = egui::Context::default();
+        for t in [1.0, 1.1, 1.2] {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0))), time: Some(t), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                app.fill_layer_window(ctx);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(app.fill_layer_open, "填充参数窗正常渲染不应自动关闭");
+        app.fill_layer_open = false;
+        app.op_new_adjustment_layer(psd_composite::adjustments::AdjustmentSpec::Invert, "反相");
+        app.add_layer_open = true;
+        app.add_layer_pick_adjust = true;
+        for t in [1.3, 1.4] {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0))), time: Some(t), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                app.add_layer_window(ctx);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(app.add_layer_open && app.add_layer_pick_adjust);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn text_entry_split_more_is_new_and_layer_info_font_edits_existing() {
+        let mut app = PSTouchApp::new();
+        app.screen = Screen::Editor;
+        let mut l = Layer::new(8801);
+        let mut attrs = TextAttrs::default();
+        attrs.pos = Some([4.0, 4.0]);
+        l.text = Some(("原有文字".to_string(), 20.0, attrs, 0));
+        l.text_font_name = Some("Builtin".to_string());
+        app.layers = vec![l];
+        app.current_layer = 0;
+
+        // 1) 加号与「更多→文本」共用的新增入口：即便当前是文字图层也只进「新增」模式
+        app.layer_info_open = true;
+        app.start_new_text_layer();
+        assert!(app.text_open, "新增入口应打开文字编辑底栏");
+        assert_eq!(app.text_edit_layer, None, "新增入口绝不能把现有文字层当作编辑目标");
+        assert!(app.text_content.is_empty(), "新增入口应清空输入框内容");
+        assert!(!app.layer_info_open, "进入新增文字底栏后属性条应关闭");
+
+        // 2) 图层属性里的「字体」入口（action=32 对应函数）：进入当前文字层编辑模式
+        app.open_text_editor_layer(0);
+        assert!(app.text_open);
+        assert_eq!(app.text_edit_layer, Some(0), "图层属性字体入口应编辑当前文字层");
+        assert_eq!(app.text_content, "原有文字");
+    }
 
     #[test]
     fn layer_info_and_text_bars_never_exceed_narrow_screen_width() {
@@ -28723,7 +29988,7 @@ mod narrow_bottom_bar_regress_tests {
                 });
             }
             ils.push(pstouch_io::ImportedLayer {
-                name: format!("L{i}"), rgba, w: 200, h: 120, opacity: 1.0, visible: true,
+                name: format!("L{i}"), fill: None, rgba, w: 200, h: 120, opacity: 1.0, visible: true,
                 blend: if i % 5 == 0 { 2 } else { 0 }, clipped: i % 11 == 3,
                 x: (i % 4) as i32 * 40, y: (i % 3) as i32 * 30, canvas_w: cw, canvas_h: ch,
                 fx, adjustment: None, text: None,
@@ -28840,7 +30105,7 @@ mod narrow_bottom_bar_regress_tests {
         assert!(lt.chunks_exact(4).any(|p| p[3] == 255));
         // 同步验证 PSD 导出：含画布外像素的紧包围盒写出真 PSD 后重导入，负坐标与像素完整还原
         let lref = &app.layers[0];
-        let exp_t = [tracedraw_io::psd::PsdExportTightLayer {
+        let exp_t = [tracedraw_io::psd::PsdExportTightLayer { adjustment: None, fill: None,
             name: &lref.name, rgba: &lt, x: lx, y: 20, width: _lw, height: _lh,
             opacity: 255, visible: true, blend: 0, clipped: false, text: None, groups: &[],
          user_mask: None }];
@@ -30081,8 +31346,8 @@ mod group_visibility_tests {
         let groups = vec![outer];
         let rgba = vec![200u8, 50, 20, 255, 10, 20, 30, 0, 40, 50, 60, 255, 1, 2, 3, 4];
         let exp = [
-            PsdExportLayer { name: "组内自身可见A", rgba: &rgba, opacity: 255, visible: true, blend: 0, clipped: false, text: None, groups: &groups , user_mask: None },
-            PsdExportLayer { name: "组内自身隐藏B", rgba: &rgba, opacity: 255, visible: false, blend: 0, clipped: false, text: None, groups: &groups , user_mask: None },
+            PsdExportLayer { adjustment: None, fill: None, name: "组内自身可见A", rgba: &rgba, opacity: 255, visible: true, blend: 0, clipped: false, text: None, groups: &groups , user_mask: None },
+            PsdExportLayer { adjustment: None, fill: None, name: "组内自身隐藏B", rgba: &rgba, opacity: 255, visible: false, blend: 0, clipped: false, text: None, groups: &groups , user_mask: None },
         ];
         let comp = vec![0u8; 16];
         let bytes = tracedraw_io::psd::layers_to_psd(2, 2, 72.0, &exp, &comp).expect("导出 PSD");
@@ -30943,17 +32208,13 @@ mod group_visibility_tests {
         assert!((l2v[0].0.y - exp_y0_2).abs() < 1.0);
         assert!((l2v[0].1.y - exp_y1_2).abs() < 1.0);
 
+        // 外层组 gx1 竖线应为一根从父圆点下沿连续到最后一个直属成员（row 6）圆心的完整竖线，不被中间展开子组截断
         let l1v: Vec<_> = segs.iter().filter(|(p0, p1, c, _)| near(p0.x, gx1) && (p0.x - p1.x).abs() < 0.1 && *c == c_l1).collect();
-        let sub_inner_top = base_y + 3.0 * row_h;
-        let sub_inner_bot = base_y + 5.0 * row_h;
-        assert!(l1v.len() >= 2, "父组线被中间展开的子组分隔后应有上下两段，实际 {l1v:?}");
-        for (p0, p1, _, _) in &l1v {
-            let lo = p0.y.min(p1.y);
-            let hi = p0.y.max(p1.y);
-            assert!(hi <= sub_inner_top + 0.5 || lo >= sub_inner_bot - 0.5,
-                "子组内部区间不得有外层父组的竖线穿过：段 [{lo}, {hi}]");
-        }
-        assert!(l1v.iter().any(|(p0, p1, _, _)| (p1.y - (base_y + 2.5 * row_h)).abs() < 1.5 && p0.y < p1.y));
+        assert_eq!(l1v.len(), 1, "父组线穿过中间展开子组时应保持一根连续竖线，实际 {l1v:?}");
+        let lo = l1v[0].0.y.min(l1v[0].1.y);
+        let hi = l1v[0].0.y.max(l1v[0].1.y);
+        assert!((lo - (base_y + 0.5 * row_h + dot_r)).abs() < 1.5, "父线起点应接父圆点下沿，实际 {lo}");
+        assert!((hi - (base_y + 6.5 * row_h)).abs() < 1.5, "父线终点应在最后直属成员圆心收口，实际 {hi}");
 
         app.current_layer = 3;
         run_lp_frame(&mut app, &ctx, vec![], 5.0);
@@ -31344,6 +32605,72 @@ mod group_visibility_tests {
         app.layer_panel_open = true;
         let _ = full_tap_at(&mut app, &ctx, sp, 9);
         assert!(!app.layer_panel_open, "非浏览工具下点画布仍按原有点外即用收回面板");
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn browse_reveal_nested_highlight_only_folded_subhead_or_layer_row() {
+        let _guard = DOC_SIZE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(64, 64);
+        let mut app = layered_app();
+        app.layer_panel_open = true;
+        app.layer_panel_wide = true;
+        app.current_layer = 2; // li=2 位于 外组10 -> 子组20 内
+        app.view_canvas = Rect::from_min_size(Pos2::new(0.0, 50.0), vec2(420.0, 600.0));
+        app.layer_list_scroll = 0.0;
+        let ctx = egui::Context::default();
+
+        // 返回 (高亮折叠组头的蓝底矩形中心 y 列表, 选中图层行的亮青描边矩形中心 y 列表, 文本及其中心 y 列表)
+        fn probe(app: &mut PSTouchApp, ctx: &egui::Context, t: f64) -> (Vec<f32>, Vec<f32>, Vec<(String, f32)>) {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(460.0, 700.0)));
+            raw.time = Some(t);
+            let mut out = ctx.run_ui(raw, |ui| app.layer_panel(ui, app.view_canvas));
+            out.textures_delta.clear();
+            let mut fills = Vec::new();
+            let mut strokes = Vec::new();
+            let mut texts = Vec::new();
+            fn walk(sh: &egui::epaint::Shape, fills: &mut Vec<f32>, strokes: &mut Vec<f32>, texts: &mut Vec<(String, f32)>) {
+                match sh {
+                    egui::Shape::Rect(r) => {
+                        if r.fill == Color32::from_rgb(36, 88, 128) { fills.push(r.rect.center().y); }
+                        if r.stroke.color == Color32::from_rgb(110, 205, 255) { strokes.push(r.rect.center().y); }
+                    }
+                    egui::Shape::Text(tx) => texts.push((tx.galley.job.text.to_string(), tx.pos.y + tx.galley.size().y * 0.5)),
+                    egui::Shape::Vec(v) => for c in v { walk(c, fills, strokes, texts); },
+                    _ => {}
+                }
+            }
+            for c in &out.shapes { walk(&c.shape, &mut fills, &mut strokes, &mut texts); }
+            (fills, strokes, texts)
+        }
+        fn near_text(texts: &[(String, f32)], y: f32, name: &str) -> bool {
+            let ty = texts.iter().find(|(t, _)| t == name || t.starts_with(&format!("{name}（"))).map(|(_, y)| *y);
+            ty.is_some_and(|ty| (ty - y).abs() < 30.0)
+        }
+
+        // 1) 外层展开、子组折叠：只高亮子组头，外层组头不亮；选中图层不可见故无图层行描边
+        app.collapsed_groups = vec![20];
+        let (fills, strokes, texts) = probe(&mut app, &ctx, 1.0);
+        assert_eq!(fills.len(), 1, "子组折叠时应只有 1 个折叠组头蓝底高亮，实际={fills:?}");
+        assert!(near_text(&texts, fills[0], "子组"), "蓝底高亮应落在子组头上，而非外组头: fills={fills:?} texts={texts:?}");
+        assert!(strokes.is_empty(), "子组折叠时图层行不在列表中，不应有图层行高亮描边");
+
+        // 2) 外层与子组都展开：不亮任何组头蓝底，只高亮具体图层行（li=2 → L3）
+        app.collapsed_groups.clear();
+        let (fills, strokes, texts) = probe(&mut app, &ctx, 1.2);
+        assert!(fills.is_empty(), "祖先组全部展开时不应再刷任何组头蓝底，实际={fills:?}");
+        assert_eq!(strokes.len(), 1, "组全展开时应有且仅有选中图层行高亮描边");
+        assert!(near_text(&texts, strokes[0], &app.layers[2].name.clone()), "图层行高亮必须落在当前选中的具体图层上");
+
+        // 3) 外层也折叠：子组头不可见，只高亮最近一层可见的折叠祖先组头（外组10）
+        app.collapsed_groups = vec![10, 20];
+        let (fills, strokes, texts) = probe(&mut app, &ctx, 1.4);
+        assert_eq!(fills.len(), 1, "外层也折叠时应只亮 1 个可见折叠组头");
+        assert!(near_text(&texts, fills[0], "外组"), "外层折叠时应亮可见的外组折叠头");
+        assert!(strokes.is_empty());
+
         set_doc_size(prev.0, prev.1);
     }
 
@@ -31852,6 +33179,72 @@ mod transform_clip_preview_tests {
             assert!(plain_items.iter().any(|(txt, _)| txt == orig), "原底栏按钮「{orig}」保持不变");
         }
         app.transform_finish(false);
+        set_doc_size(prev.0, prev.1);
+    }
+
+    #[test]
+    fn browse_solo_enter_transform_restores_all_and_lift_front_unclipped() {
+        let _guard = TLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (doc_w(), doc_h());
+        set_doc_size(40, 40);
+        let mut app = PSTouchApp::new();
+
+        let mut base = Layer::new(1);
+        base.name = "文字基底".into();
+        let mut bpx = vec![0u8; 40 * 40 * 4];
+        for y in 0..40 { for x in 0..20 {
+            let i = (y * 40 + x) * 4;
+            bpx[i] = 255; bpx[i + 1] = 255; bpx[i + 2] = 255; bpx[i + 3] = 255;
+        } }
+        base.baked = Some(bpx);
+        let mut clip = Layer::new(2);
+        clip.name = "渐变剪贴".into();
+        clip.clipped = true;
+        clip.baked = Some((0..40 * 40).flat_map(|_| [255u8, 0, 0, 255]).collect());
+        app.layers = vec![base, clip];
+        app.current_layer = 1;
+
+        // 浏览开着「独显」进入变换：自动退出独显，恢复全部图层合成预览
+        app.browse_mode = true;
+        app.browse_solo = true;
+        app.browse_solo_dirty = true;
+        app.transform_enter();
+        assert!(app.transform.is_some());
+        assert!(!app.browse_solo, "进入变换应退出浏览独显");
+        assert!(app.browse_solo_tex.is_none() && !app.browse_solo_dirty, "独显临时纹理与脏标记应清空");
+        assert!(app.browse_mode, "仍保留浏览工具本身，取消变换后回到浏览底栏");
+        assert!(!app.transform_lift_front && !app.transform_show_full, "默认仍是按图层效果预览");
+
+        // 点击主行「显示在前面」：其他图层仍保留，但当前层默认切为完整不裁切原图浮在最前
+        let ctx = egui::Context::default();
+        let items = run_bar(&mut app, &ctx, vec![], 1.0);
+        let pos = items.iter().find(|(txt, _)| txt == "显示在前面").map(|(_, p)| *p).expect("底栏应有显示在前面按钮");
+        let mut t = 2.0;
+        click_pos(&mut app, &ctx, pos, &mut t);
+        assert!(app.transform_lift_front && app.transform_show_full, "切到显示在前面时默认完整原图不裁切");
+        app.rebuild_transform_tex(&ctx);
+        assert!(app.transform_tex.is_some() && app.transform_mask_tex.is_none(), "显示在前面默认走完整原图纹理而非遮罩纹理");
+
+        // 手动在「更多」里点 预览:遮罩 仍可切回基底遮罩预览
+        app.control_extra_open = true;
+        let items_more = run_bar(&mut app, &ctx, vec![], t + 0.2);
+        let pos_orig = items_more.iter().find(|(txt, _)| txt.contains("预览:原图")).map(|(_, p)| *p).expect("应显示预览:原图切换钮");
+        t += 0.2;
+        click_pos(&mut app, &ctx, pos_orig, &mut t);
+        assert!(!app.transform_show_full, "手动切遮罩后 transform_show_full 为 false");
+        app.rebuild_transform_tex(&ctx);
+        assert!(app.transform_mask_tex.is_some(), "手动切遮罩后仍可用基底遮罩预览");
+
+        // 切回「按图层效果」并取消变换：独显不残留，clipped 与原图像素完好
+        app.control_extra_open = false;
+        let items_back = run_bar(&mut app, &ctx, vec![], t + 0.2);
+        let pos_back = items_back.iter().find(|(txt, _)| txt == "按图层效果").map(|(_, p)| *p).unwrap();
+        t += 0.2;
+        click_pos(&mut app, &ctx, pos_back, &mut t);
+        assert!(!app.transform_lift_front && !app.transform_show_full);
+        app.transform_finish(false);
+        assert!(!app.browse_solo);
+        assert!(app.layers[1].clipped);
         set_doc_size(prev.0, prev.1);
     }
 }
@@ -32663,7 +34056,7 @@ mod layer_mask_feature_tests {
             full[i] = 255; full[i+1] = 40; full[i+2] = 30; full[i+3] = 255;
         }
         let comp = vec![0u8, 255, 0, 255].repeat(16);
-        let exp = [tracedraw_io::psd::PsdExportLayer {
+        let exp = [tracedraw_io::psd::PsdExportLayer { adjustment: None, fill: None,
             name: "带蒙版", rgba: &full, opacity: 255, visible: true, blend: 0,
             clipped: false, text: None, groups: &[], user_mask: Some(mask),
         }];

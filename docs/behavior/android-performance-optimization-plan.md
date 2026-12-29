@@ -612,3 +612,9 @@
   - 按住：满 0.25s 缓冲后，首次步进时刻 `start+0.30s`，此后每 `0.05s` 步进 1px（严格 **20px/秒**，按 `ctx.input(i.time)` 绝对时钟时间点结算，不受 `stable_dt` 预测值和帧率影响）；卡顿帧每帧最多补 4px 且 `next_step` 顺延防猛跳；
   - 松手、滑出按钮或收起「更多」/切换控制条时立即清 `nudge_hold` 停止（`bottom_bar` 顶部另有 `!control_extra_open || !primary_down()` 全局兜底清理）；按住期间 `request_repaint_after(16ms)` 持续驱动画面刷新。
 - **测试适配**：原 `clipped_transform_defaults_to_base_mask_and_bottom_button_toggles_full` 改为先展开 `control_extra_open=true` 再查找并真实点击紧凑文案「预览:遮罩」↔「预览:原图」（测试内断言顺序与 `control_extra_open` 状态对应，避免中途 panic 未恢复全局 `doc_size` 连带后续 `outside_canvas` 用例失败）。新增 `nudge_big_buttons_tests` 2 项（模拟时钟逐帧验证轻点=1px、按住 ~1.2s 移动约 20px 且速率吻合、松手/滑出后位移不再增长；普通层与剪贴层在 300/320/360/412px 宽下 More 展开底栏高 ≤BAR_H+1、全部文本横向不越界、方向键按钮高 ≥45px）。串行回归全绿：`transform` 50、`clipped` 5、`sel_transform` 6、`narrow_bottom_bar_regress_tests` 32、`selection` 102、`bottom_bar` 35、`view_aux_tests` 6、`browse_as_real_tool_tests` 2、`pending_undo_cancel_tests` 4、`nudge_big_buttons_tests` 2。本版连同 8.27 按用户「你先修改吧，最后打包」要求出 APK。未执行 `git commit/push/reset`。
+
+## 8.29 「显示在前面」默认完整不裁切与浏览独显进变换恢复全图（已实现，暂不打包）
+
+- **问题根因**：浏览「独显」（`compute_browse_solo_rgba`）跳过其他所有层、忽略剪贴遮罩；而变换「显示在前面」（`transform_lift_front=true`）只是在其他图层照常合成的底图上把当前层浮到最上面，且 `use_mask` 分支在置前模式下默认仍对剪贴层乘基底 alpha，所以既没有独显的干净背景，剪贴层也没能完整出来。另外开着独显进变换时 `browse_solo` 仍为 true，底图与「按图层效果」全栈预览叠加错乱。
+- **修改（按钮位置全部不变）**：①点击底栏主行「显示在前面」切到 `transform_lift_front=true` 时同步置 `transform_show_full=true`，当前层直接以完整未裁切原图 mesh 浮在其他图层之上；剪贴层若需要遮罩预览，仍可在「更多」里点「预览:原图」切回「预览:遮罩」。②`transform_enter` 进入变换时统一清 `browse_solo/browse_solo_tex/browse_solo_dirty`（保留 `browse_mode`），开着独显点变换即恢复全部图层正常预览，取消变换仍回到浏览底栏。
+- **验证**：新增 `browse_solo_enter_transform_restores_all_and_lift_front_unclipped`（独显进变换清空独显、点击「显示在前面」走 `transform_tex` 而非 `transform_mask_tex`、手动切遮罩与切回按图层效果均正常）；`transform` 52、`clipping` 2、`browse` 34 回归全部通过。按约定未打包 APK、未 git 提交。

@@ -38,6 +38,8 @@ pub struct ImportedLayer {
     pub fx: psd_composite::effects::LayerEffects,
     /// 非破坏调整图层参数（色阶/曲线/色相饱和度等），作用于其下方图层
     pub adjustment: Option<psd_composite::adjustments::AdjustmentLayerData>,
+    /// 非破坏动态填充图层参数（纯色/渐变）
+    pub fill: Option<psd_composite::paint::FillLayerData>,
     /// 可编辑文字参数（PSD TySh 解析得到；未编辑前仍显示原栅格像素）
     pub text: Option<psd_composite::text::TextLayerData>,
     /// 所属图层组祖先路径（外→内）
@@ -60,6 +62,10 @@ pub struct ExportLayer {
     pub groups: Vec<tracedraw_io::psd::GroupTag>,
     /// 非破坏图层蒙版（导出 PSD 时写 -2 通道）。
     pub user_mask: Option<psd_composite::masks::LayerMaskData>,
+    /// 非破坏标准调整层参数（导出 PSD 时作为独立调整层写出）
+    pub adjustment: Option<psd_composite::adjustments::AdjustmentLayerData>,
+    /// 非破坏动态填充层参数（导出 PSD 时写 SoCo/GdFl 块）
+    pub fill: Option<psd_composite::paint::FillLayerData>,
 }
 
 /// PSDX 导出用图层（含整幅 RGBA、混合模式、透明度、显隐）
@@ -112,6 +118,7 @@ fn import_bitmap(bytes: &[u8]) -> Result<Vec<ImportedLayer>, String> {
         x: 0, y: 0, canvas_w: w as usize, canvas_h: h as usize,
         fx: psd_composite::effects::LayerEffects::default(),
         adjustment: None,
+        fill: None,
         text: None,
         groups: Vec::new(),
         layer_mask: None,
@@ -146,6 +153,7 @@ pub fn import_psd(bytes: &[u8]) -> Result<Vec<ImportedLayer>, String> {
             canvas_h: imported.px_size.1 as usize,
             fx: imported.layer_effects.get(i).cloned().unwrap_or_default(),
             adjustment: imported.layer_adjustments.get(i).cloned().unwrap_or(None),
+            fill: imported.layer_fills.get(i).cloned().unwrap_or(None),
             text: imported.layer_texts.get(i).cloned().unwrap_or(None),
             groups: imported.layer_groups.get(i).cloned().unwrap_or_default(),
             layer_mask: imported.layer_masks.get(i).cloned().unwrap_or(None),
@@ -343,6 +351,15 @@ mod android_pick {
         }
     }
 
+    pub fn begin_save_font(name: &str) {
+        let req = crate::android::documents::next_request();
+        SAVE_REQ.store(req, Ordering::SeqCst);
+        SAVE_FMT.store(ExportFormat::Png.to_u8(), Ordering::SeqCst); // 占位；字体结果由 pending_font_export 处理
+        if !crate::android::documents::create(req, "application/octet-stream", name) {
+            SAVE_REQ.store(0, Ordering::SeqCst);
+        }
+    }
+
     pub fn take() -> Option<PickResult> {
         for answer in crate::android::documents::take_answers() {
             let req = OPEN_REQ.load(Ordering::SeqCst);
@@ -374,6 +391,22 @@ pub fn pick_open_file() -> Option<std::path::PathBuf> {
     None
 }
 
+/// 选择本地字体文件：桌面弹 ttf/otf 过滤器对话框；安卓发起 SAF 读取并返回 None（结果走 take_android_pick）。
+#[cfg(not(target_os = "android"))]
+pub fn pick_open_font_file() -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("PSTOUCH_IMPORT_FILE") {
+        return Some(std::path::PathBuf::from(path));
+    }
+    rfd::FileDialog::new()
+        .add_filter("字体文件 (TTF/OTF)", &["ttf", "otf", "ttc"])
+        .pick_file()
+}
+
+#[cfg(target_os = "android")]
+pub fn pick_open_font_file() -> Option<std::path::PathBuf> {
+    pick_open_file()
+}
+
 /// 弹出保存文件对话框（桌面用 rfd；Android 暂不支持）。
 #[cfg(not(target_os = "android"))]
 pub fn pick_save_file(name: &str, format: ExportFormat) -> Option<std::path::PathBuf> {
@@ -395,6 +428,24 @@ pub fn pick_save_file(name: &str, format: ExportFormat) -> Option<std::path::Pat
 #[cfg(target_os = "android")]
 pub fn take_android_pick() -> Option<PickResult> { android_pick::take() }
 
+/// 导出字体 TTF/OTF 供其它 App 使用：Android 弹 SAF「另存为」到用户指定位置（异步返回 `take_android_pick` kind=2）；
+/// 桌面直接弹系统另存对话框并立即写入，返回保存后的路径（供同步提示）。
+#[cfg(not(target_os = "android"))]
+pub fn export_font_to_file(name: &str, data: &[u8]) -> Option<Result<std::path::PathBuf, String>> {
+    let path = if let Ok(p) = std::env::var("PSTOUCH_EXPORT_FILE") {
+        std::path::PathBuf::from(p)
+    } else {
+        rfd::FileDialog::new().set_file_name(name).add_filter("字体文件", &["ttf", "otf"]).save_file()?
+    };
+    Some(std::fs::write(&path, data).map(|_| path).map_err(|e| e.to_string()))
+}
+
+#[cfg(target_os = "android")]
+pub fn export_font_to_file(name: &str, _data: &[u8]) -> Option<Result<std::path::PathBuf, String>> {
+    android_pick::begin_save_font(name);
+    None
+}
+
 /// 导出分层 PSD：统一走 tracedraw_io::psd::layers_to_psd（RLE + luni + 混合模式）。
 pub fn export_psd(
     layers: &[ExportLayer], composite: &[u8], w: usize, h: usize, dpi: f64,
@@ -410,6 +461,8 @@ pub fn export_psd(
             text: l.text.as_ref(),
             groups: &l.groups,
             user_mask: l.user_mask.as_ref(),
+            adjustment: l.adjustment.as_ref(),
+            fill: l.fill.as_ref(),
         }
     }).collect();
     tracedraw_io::psd::layers_to_psd(w as u32, h as u32, dpi, &exp, composite)
@@ -634,6 +687,8 @@ pub struct PsdxLayerExtra {
     pub groups: Vec<PsdxGroupTag>,
     #[serde(default)]
     pub layer_mask: Option<PsdxLayerMaskExtra>,
+    #[serde(default)]
+    pub fill: Option<psd_composite::paint::FillLayerData>,
 }
 
 /// LMET 中单个图层蒙版的紧凑序列化（原始灰度 zlib 压缩后 base64，避免 JSON 数字数组膨胀）。
@@ -722,7 +777,7 @@ fn rle_decode_mask(data: &[u8], expected: usize) -> Option<Vec<u8>> {
 }
 
 fn extras_to_json(extras: &[PsdxLayerExtra], canvas_pixels: usize) -> Option<Vec<u8>> {
-    if extras.iter().all(|e| e.text.is_none() && e.fx.is_empty() && !e.clipped && e.adjustment.is_none() && e.groups.is_empty() && e.layer_mask.is_none()) {
+    if extras.iter().all(|e| e.text.is_none() && e.fx.is_empty() && !e.clipped && e.adjustment.is_none() && e.groups.is_empty() && e.layer_mask.is_none() && e.fill.is_none()) {
         return None;
     }
     let items: Vec<PsdxLayerExtra> = extras.iter().map(|e| {
@@ -1280,6 +1335,7 @@ fn import_psdx_impl(bytes: &[u8], compact: bool) -> Result<PsdxDoc, String> {
             canvas_w: doc_w, canvas_h: doc_h,
             fx: psd_composite::effects::LayerEffects::default(),
             adjustment: None,
+            fill: None,
             text: None,
             groups: Vec::new(),
             layer_mask: None,
@@ -1292,6 +1348,7 @@ fn import_psdx_impl(bytes: &[u8], compact: bool) -> Result<PsdxDoc, String> {
                 l.fx = ex.fx;
                 l.clipped = ex.clipped;
                 l.adjustment = ex.adjustment;
+                l.fill = ex.fill;
                 l.layer_mask = ex.layer_mask.as_ref().and_then(|m| m.to_mask());
                 l.groups = ex.groups.into_iter().map(|g| tracedraw_io::psd::GroupTag {
                     id: g.id, name: g.name, visible: g.visible,
@@ -1606,8 +1663,7 @@ mod tests {
         // 2x1 红色图层 + 合成，导出后再用 tracedraw 的 psd::parse 回读
         let layer_rgba = vec![255u8, 0, 0, 255, 0, 255, 0, 255];
         let comp = layer_rgba.clone();
-        let layers = vec![ExportLayer {
-            name: "测试层".into(), rgba: layer_rgba, opacity: 255, visible: true, blend: 0,
+        let layers = vec![ExportLayer { adjustment: None, fill: None, name: "测试层".into(), rgba: layer_rgba, opacity: 255, visible: true, blend: 0,
             clipped: false,
             text: None,
             groups: Vec::new(),
@@ -1627,12 +1683,10 @@ mod tests {
     fn psd_and_psdx_preserve_clipping_and_extended_blend() {
         let rgba = vec![[255, 0, 0, 255]; 4].concat();
         let layers = vec![
-            ExportLayer {
-                name: "基底".into(), rgba: rgba.clone(), opacity: 255,
+            ExportLayer { adjustment: None, fill: None, name: "基底".into(), rgba: rgba.clone(), opacity: 255,
                 visible: true, blend: 0, clipped: false, text: None, groups: Vec::new(),
                 user_mask: None },
-            ExportLayer {
-                name: "柔光剪贴".into(), rgba: rgba.clone(), opacity: 200,
+            ExportLayer { adjustment: None, fill: None, name: "柔光剪贴".into(), rgba: rgba.clone(), opacity: 200,
                 visible: true, blend: 14, clipped: true, text: None, groups: Vec::new(),
                 user_mask: None },
         ];

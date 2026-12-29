@@ -24,6 +24,36 @@ pub struct GradientSpec {
     pub opacity: Vec<(f32, f32)>,
 }
 
+/// 非破坏动态填充图层参数（纯色 / 多色标渐变），可直接渲染为全画布 RGBA。
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum FillLayerData {
+    Solid { rgb: [f32; 3] },
+    Gradient(GradientSpec),
+}
+
+impl FillLayerData {
+    pub fn render_rgba(&self, w: usize, h: usize) -> Vec<u8> {
+        match self {
+            FillLayerData::Solid { rgb } => render_solid_rgba(w, h, *rgb),
+            FillLayerData::Gradient(spec) => render_gradient_rgba(w, h, spec),
+        }
+    }
+
+    /// 预设的默认双色调渐变（线性、微透明尾部，方便叠加或直接看效果）
+    pub fn default_gradient() -> Self {
+        FillLayerData::Gradient(GradientSpec {
+            kind: GradientKind::Linear,
+            angle: 45.0,
+            scale: 1.0,
+            reverse: false,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            stops: vec![(0.0, [0.12, 0.55, 0.95]), (1.0, [1.0, 0.45, 0.2])],
+            opacity: vec![(0.0, 1.0), (1.0, 1.0)],
+        })
+    }
+}
+
 pub fn render_solid_rgba(w: usize, h: usize, rgb: [f32; 3]) -> Vec<u8> {
     let px = [
         (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,

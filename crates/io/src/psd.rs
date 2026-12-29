@@ -143,6 +143,8 @@ pub struct Imported {
     pub layer_effects: Vec<psd_composite::effects::LayerEffects>,
     /// Non-destructive adjustment layer data (parallel to `shapes`).
     pub layer_adjustments: Vec<Option<psd_composite::adjustments::AdjustmentLayerData>>,
+    /// 非破坏填充层参数（纯色 SoCo / 渐变 GdFl；图案填充仍按像素，与 shapes 平行）
+    pub layer_fills: Vec<Option<psd_composite::paint::FillLayerData>>,
     /// Editable text metadata parsed from `TySh` (parallel to `shapes`).
     /// Raster pixels stay intact until the user edits the text.
     pub layer_texts: Vec<Option<psd_composite::text::TextLayerData>>,
@@ -200,6 +202,7 @@ fn parse_inner(bytes: &[u8], ids: &mut IdSource, want_png: bool) -> Result<Impor
     let mut clipped = Vec::new();
     let mut layer_effects = Vec::new();
     let mut layer_adjustments = Vec::new();
+    let mut layer_fills = Vec::new();
     let mut layer_texts = Vec::new();
     let mut layer_groups = Vec::new();
     let mut layer_self_visible = Vec::new();
@@ -364,6 +367,14 @@ fn parse_inner(bytes: &[u8], ids: &mut IdSource, want_png: bool) -> Result<Impor
         rects.push((left, top, px_w, px_h));
         clipped.push(rec.clipping != 0);
         layer_effects.push(dj.fx);
+        let fill_param = if dj.adj_out.is_some() {
+            None
+        } else if let Some(c) = crate::psd_adjust::parse_solid_fill(rec) {
+            Some(psd_composite::paint::FillLayerData::Solid { rgb: c })
+        } else {
+            crate::psd_adjust::parse_gradient_fill(rec).map(psd_composite::paint::FillLayerData::Gradient)
+        };
+        layer_fills.push(fill_param);
         layer_adjustments.push(dj.adj_out);
         layer_texts.push(dj.ty);
         layer_groups.push(gpath);
@@ -409,6 +420,7 @@ fn parse_inner(bytes: &[u8], ids: &mut IdSource, want_png: bool) -> Result<Impor
                 clipped.push(false);
                 layer_effects.push(psd_composite::effects::LayerEffects::default());
                 layer_adjustments.push(None);
+                layer_fills.push(None);
                 layer_texts.push(None);
                 layer_groups.push(Vec::new());
                 layer_self_visible.push(true);
@@ -428,6 +440,7 @@ fn parse_inner(bytes: &[u8], ids: &mut IdSource, want_png: bool) -> Result<Impor
         clipped,
         layer_effects,
         layer_adjustments,
+        layer_fills,
         layer_texts,
         layer_groups,
         layer_self_visible,
@@ -691,6 +704,60 @@ fn bake_vector_mask_local(
 }
 
 /// A layer to write into a PSD file (straight RGBA8, full canvas size).
+fn apply_adjustment_or_fill_blocks(
+    spec: &mut rust_motion_psd::LayerSpec,
+    _w: u32,
+    _h: u32,
+    adj: Option<&psd_composite::adjustments::AdjustmentLayerData>,
+    fill: Option<&psd_composite::paint::FillLayerData>,
+) {
+    use psd_composite::adjustments::AdjustmentSpec;
+    use psd_composite::paint::FillLayerData;
+    if let Some(a) = adj {
+        for b in crate::psd_adjust::adjustment_tag_blocks(&a.spec) {
+            spec.extra_blocks.push(b);
+        }
+    }
+    let _ = AdjustmentSpec::Invert;
+    if let Some(f) = fill {
+        let block = match f {
+            FillLayerData::Solid { rgb } => crate::psd_adjust::solid_fill_block(*rgb),
+            FillLayerData::Gradient(g) => crate::psd_adjust::gradient_fill_block(g),
+        };
+        spec.extra_blocks.push(block);
+    }
+}
+
+/// 把调整层自身 PSD 蒙版权重（adj.mask）与宿主用户图层蒙版（layer_mask）合并为一张 PSD `-2` 蒙版
+pub fn merged_adjustment_mask(
+    w: u32,
+    h: u32,
+    user_mask: Option<&psd_composite::masks::LayerMaskData>,
+    adj: &psd_composite::adjustments::AdjustmentLayerData,
+) -> Option<rust_motion_psd::MaskSpec> {
+    let n = w as usize * h as usize;
+    if n == 0 { return None; }
+    let mut plane = match user_mask {
+        Some(m) => m.effective_canvas(w as usize, h as usize),
+        None => vec![255u8; n],
+    };
+    if !adj.mask.is_empty() {
+        for i in 0..n {
+            let mw = adj.mask.get(i).copied().unwrap_or(255) as u32;
+            plane[i] = ((plane[i] as u32 * mw + 127) / 255) as u8;
+        }
+    }
+    if user_mask.is_none() && plane.iter().all(|&v| v == 255) {
+        return None;
+    }
+    Some(rust_motion_psd::MaskSpec {
+        rect: rust_motion_psd::layer::Rect::from_xywh(0, 0, w, h),
+        data: plane,
+        default_color: 255,
+        disabled: user_mask.map(|m| !m.enabled).unwrap_or(false),
+    })
+}
+
 pub struct PsdExportLayer<'a> {
     pub name: &'a str,
     pub rgba: &'a [u8],
@@ -705,6 +772,10 @@ pub struct PsdExportLayer<'a> {
     pub groups: &'a [GroupTag],
     /// 非破坏图层蒙版（写入标准 -2 通道；layer rgba 应保持未乘用户蒙版的原始像素）。
     pub user_mask: Option<&'a psd_composite::masks::LayerMaskData>,
+    /// 非破坏标准调整层数据（写入 levl/curv 等原生块，独立成层不烘像素）
+    pub adjustment: Option<&'a psd_composite::adjustments::AdjustmentLayerData>,
+    /// 非破坏动态填充参数（写入 SoCo / GdFl 原生块，同时保留像素画面）
+    pub fill: Option<&'a psd_composite::paint::FillLayerData>,
 }
 
 /// Write layered RGBA buffers + a flattened composite as a Photoshop PSD.
@@ -788,8 +859,14 @@ pub fn layers_to_psd(
         spec.opacity = l.opacity;
         spec.visible = l.visible;
         spec.clipping = l.clipped;
+        apply_adjustment_or_fill_blocks(&mut spec, w, h, l.adjustment, l.fill);
         if let Some(m) = l.user_mask {
             spec.mask = Some(m.to_psd_mask_spec());
+        }
+        if let Some(adj) = l.adjustment {
+            if let Some(ms) = merged_adjustment_mask(w, h, l.user_mask, adj) {
+                spec.mask = Some(ms);
+            }
         }
         if let Some(t) = l.text {
             spec.extra_blocks.push(rust_motion_psd::TaggedBlock::new(
@@ -825,6 +902,10 @@ pub struct PsdExportTightLayer<'a> {
     pub groups: &'a [GroupTag],
     /// 非破坏图层蒙版（写入标准 -2 通道；layer rgba 应保持未乘用户蒙版的原始像素）。
     pub user_mask: Option<&'a psd_composite::masks::LayerMaskData>,
+    /// 非破坏标准调整层数据（写入 levl/curv 等原生块，独立成层不烘像素）
+    pub adjustment: Option<&'a psd_composite::adjustments::AdjustmentLayerData>,
+    /// 非破坏动态填充参数（写入 SoCo / GdFl 原生块，同时保留像素画面）
+    pub fill: Option<&'a psd_composite::paint::FillLayerData>,
 }
 
 pub fn layers_to_psd_tight(
@@ -867,8 +948,14 @@ pub fn layers_to_psd_tight(
         spec.opacity = l.opacity;
         spec.visible = l.visible;
         spec.clipping = l.clipped;
+        apply_adjustment_or_fill_blocks(&mut spec, w, h, l.adjustment, l.fill);
         if let Some(m) = l.user_mask {
             spec.mask = Some(m.to_psd_mask_spec());
+        }
+        if let Some(adj) = l.adjustment {
+            if let Some(ms) = merged_adjustment_mask(w, h, l.user_mask, adj) {
+                spec.mask = Some(ms);
+            }
         }
         if let Some(t) = l.text {
             spec.extra_blocks.push(rust_motion_psd::TaggedBlock::new(*b"TySh", psd_composite::text::build_tysh(t)));
@@ -936,7 +1023,7 @@ pub fn page_to_psd(doc: &tracedraw_core::Document, page_index: usize, dpi: f64) 
     let comp = unpremultiply(&composite);
     let exp: Vec<PsdExportLayer<'_>> = rgba_layers
         .iter()
-        .map(|(name, rgba)| PsdExportLayer {
+        .map(|(name, rgba)| PsdExportLayer { adjustment: None, fill: None,
             name,
             rgba,
             opacity: 255,
@@ -1038,8 +1125,7 @@ mod tests {
     #[test]
     fn layers_to_psd_encodes_blend_and_luni() {
         let rgba = vec![[255, 0, 0, 255]; 4].concat();
-        let exp = [PsdExportLayer {
-            name: "滤色层",
+        let exp = [PsdExportLayer { adjustment: None, fill: None, name: "滤色层",
             rgba: &rgba,
             opacity: 128,
             visible: true,
@@ -1126,8 +1212,7 @@ mod tests {
         let imp1 = parse(&src, &mut ids).unwrap();
         assert_eq!(imp1.shapes.len(), 1);
         assert_eq!(imp1.shapes[0].name.as_deref(), Some("背景"));
-        let exp = [PsdExportLayer {
-            name: imp1.shapes[0].name.as_deref().unwrap(), rgba: &comp, opacity: 255,
+        let exp = [PsdExportLayer { adjustment: None, fill: None, name: imp1.shapes[0].name.as_deref().unwrap(), rgba: &comp, opacity: 255,
             visible: true, blend: BLEND_NORMAL, clipped: false, text: None, groups: &[],
          user_mask: None }];
         let out = layers_to_psd(2, 2, 72.0, &exp, &comp).unwrap();
@@ -1142,8 +1227,8 @@ mod tests {
         rgba[p..p + 4].copy_from_slice(&[255, 0, 0, 255]);
         let empty = vec![0u8; 10 * 10 * 4];
         let exp = [
-            PsdExportLayer { name: "点", rgba: &rgba, opacity: 255, visible: true, blend: BLEND_NORMAL, clipped: false, text: None, groups: &[] , user_mask: None },
-            PsdExportLayer { name: "空", rgba: &empty, opacity: 255, visible: false, blend: BLEND_NORMAL, clipped: false, text: None, groups: &[] , user_mask: None },
+            PsdExportLayer { adjustment: None, fill: None, name: "点", rgba: &rgba, opacity: 255, visible: true, blend: BLEND_NORMAL, clipped: false, text: None, groups: &[] , user_mask: None },
+            PsdExportLayer { adjustment: None, fill: None, name: "空", rgba: &empty, opacity: 255, visible: false, blend: BLEND_NORMAL, clipped: false, text: None, groups: &[] , user_mask: None },
         ];
         let bytes = layers_to_psd(10, 10, 72.0, &exp, &rgba).unwrap();
         let file = PsdFile::from_bytes(&bytes).unwrap();
@@ -1167,9 +1252,9 @@ mod tests {
         let p1 = [ga.clone(), gb.clone()];
         let p2 = [ga.clone()];
         let exp = [
-            PsdExportLayer { name: "内层像素", rgba: &rgba, opacity: 128, visible: false, blend: BLEND_NORMAL, clipped: false, text: None, groups: &p1 , user_mask: None },
-            PsdExportLayer { name: "外层像素", rgba: &rgba, opacity: 200, visible: true, blend: BLEND_NORMAL, clipped: false, text: None, groups: &p2 , user_mask: None },
-            PsdExportLayer { name: "根层像素", rgba: &rgba, opacity: 255, visible: true, blend: BLEND_NORMAL, clipped: false, text: None, groups: &[] , user_mask: None },
+            PsdExportLayer { adjustment: None, fill: None, name: "内层像素", rgba: &rgba, opacity: 128, visible: false, blend: BLEND_NORMAL, clipped: false, text: None, groups: &p1 , user_mask: None },
+            PsdExportLayer { adjustment: None, fill: None, name: "外层像素", rgba: &rgba, opacity: 200, visible: true, blend: BLEND_NORMAL, clipped: false, text: None, groups: &p2 , user_mask: None },
+            PsdExportLayer { adjustment: None, fill: None, name: "根层像素", rgba: &rgba, opacity: 255, visible: true, blend: BLEND_NORMAL, clipped: false, text: None, groups: &[] , user_mask: None },
         ];
         let bytes = layers_to_psd(2, 2, 72.0, &exp, &rgba).unwrap();
         let file = PsdFile::from_bytes(&bytes).unwrap();
@@ -1203,8 +1288,7 @@ mod tests {
             font_name: "NotoSansSC".into(),
             runs: Vec::new(),
         };
-        let exp = [PsdExportLayer {
-            name: "导出文字 Test",
+        let exp = [PsdExportLayer { adjustment: None, fill: None, name: "导出文字 Test",
             rgba: &rgba,
             opacity: 255,
             visible: true,
@@ -1232,8 +1316,7 @@ mod tests {
         let base = vec![[255, 0, 0, 255]; 4].concat();
         let top = vec![[0, 0, 255, 255]; 4].concat();
         let exp = [
-            PsdExportLayer {
-                name: "基底",
+            PsdExportLayer { adjustment: None, fill: None, name: "基底",
                 rgba: &base,
                 opacity: 255,
                 visible: true,
@@ -1242,8 +1325,7 @@ mod tests {
                 text: None,
                 groups: &[],
              user_mask: None },
-            PsdExportLayer {
-                name: "剪贴层",
+            PsdExportLayer { adjustment: None, fill: None, name: "剪贴层",
                 rgba: &top,
                 opacity: 255,
                 visible: true,

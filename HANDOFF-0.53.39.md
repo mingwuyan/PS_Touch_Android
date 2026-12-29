@@ -73,3 +73,10 @@
 2. 跑 `cargo test -p tracedraw --lib group_visibility_tests -- --test-threads=1` 和 `cargo test -p tracedraw --lib layer_reorder_tests -- --test-threads=1`。
 3. 修 `browse_mode_canvas_tap_keeps_panel_open`（按 3.需求二 的 3 个排查点查 `layer_panel_open = false` 残留分支）。注意 `pstouch` 全量测试一起跑有全局 `doc_w/doc_h` 并发串扰和个别基线失败（`outside_canvas_tests`、单个 `nudge_big_buttons_tests` 单独跑就失败，属历史遗留），按模块分开跑即可。
 4. 打 0.53.39 测试包验证真机手感：①宽屏合并含隐藏层组、双击组高亮组头；②浏览模式开面板点画布/上一层下一层不收面板且折叠组头亮起；③长按图层和组看空位让位动画与落点一致。
+
+## 5. 接手收尾记录（0.53.39 完成）
+- 工作台已同步到 `handoff/0.53.39-wip`（`3f691df`），旧 `_Test` 仓库 main（`de788fb`）保留在本地 `main` 分支与远端 `origin` 备份，新远端以 `mainrepo` 指向 `PS_Touch_Android`。
+- `browse_mode_canvas_tap_keeps_panel_open` 失败根因：`dismiss_popups_on_outside_press` 中虽已计算 `keep_layer_panel` 与 `closed_layer_panel`，但下一行仍无条件执行 `self.layer_panel_open = false`，把浏览模式下点画布/点底栏「下层」时的面板保留逻辑抵消（且因此 `closed_layer_panel=false`，`popup_outside_dismissed` 为空）。
+- 修复：仅将该行改为 `if !keep_layer_panel { self.layer_panel_open = false; }`；保留 `dismiss_modeless_popups` 原语义，确保浏览模式下底栏「图层」按钮与面板右上 `✕` 仍可手动关闭面板。
+- 测试（`--test-threads=1` 按模块跑）全绿：`group_visibility_tests` 22/22、`layer_reorder_tests` 1/1、`merge` 42/42、`popup_dismiss_tests` 5/5、`popup_exclusive_tests` 3/3、`narrow_bottom_bar_regress_tests` 32/32（含 `merge_group_force_includes_hidden_dissolves_group_and_undo`）、`outside_canvas_tests` 12/12、`browse_as_real_tool_tests` 2/2、`browse_tool_and_quick_preview_tests` 2/2。
+- 打包签名：使用本仓库根目录 `debug.keystore`（已同步至 `~/.android/debug.keystore`，原 keystore 已备份），SHA-256 指纹 `8F:06:1A:83:A0:85:38:EB:FB:A2:D9:A9:26:11:A2:98:6A:5D:A7:4D:BB:A5:B6:57:CB:AA:22:4D:56:86:6E:58`。未推送 GitHub main，未改线上 Release。

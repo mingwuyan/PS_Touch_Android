@@ -50,6 +50,7 @@ egui.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff"] }
 # 文本图层：TTF 光栅化（中文用 assets 里的 NotoSansSC 子集字体）
 fontdue = "0.9"
+ttf-parser.workspace = true
 # Reading CMYK TIFF files with their inks (Edit Bitmap, #1834); the same
 # version the image crate reads TIFF with.
 tiff = "0.11"
@@ -145,7 +146,6 @@ vaam_webp = { package = "vaam-image-webp", version = "0.1" }
 vaam_webp = { package = "vaam-image-webp", version = "0.1" }
 lopdf = { version = "0.46", default-features = false }
 roxmltree = "0.21"
-ttf-parser.workspace = true
 tracedraw-core = { workspace = true, features = ["test-profiles"] }
 
 [package.metadata.deb]
